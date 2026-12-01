@@ -47,6 +47,11 @@ test('timingSafeTokenEqual handles unequal lengths cleanly', () => {
 });
 
 test('Read-only Widget HTTP server enforces token auth, rejects writes, serves dual-brand active data & sips thumbnail', async (t) => {
+  // [FORK-FIX]: This fixture uses the Swift CLI's --seed-extended-accounts flag and sips.
+  if (process.platform === 'win32') {
+    t.skip('The extended-accounts and sips fixture requires macOS');
+    return;
+  }
   const cfg = loadConfig();
   if (!isExecutableFile(cfg.inchwiseBin)) {
     t.skip('Build Inchwise or set INCHWISE_BIN to run the native widget integration');

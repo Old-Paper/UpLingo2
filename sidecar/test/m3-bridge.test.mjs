@@ -150,6 +150,11 @@ test('config and environment take the Inchwise names first and still read the Cu
 });
 
 test('collectBrandTelemetry puts browser-read followers into effect at once', async (t) => {
+  // [FORK-FIX]: This fixture uses the Swift CLI's --seed-extended-accounts flag.
+  if (process.platform === 'win32') {
+    t.skip('The extended-accounts seed fixture requires the Swift CLI');
+    return;
+  }
   const cfg = loadConfig();
   if (!isExecutableFile(cfg.inchwiseBin)) {
     t.skip('Build Inchwise or set INCHWISE_BIN to run the native bridge integration');
