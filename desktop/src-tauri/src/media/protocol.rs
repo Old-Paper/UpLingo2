@@ -151,7 +151,7 @@ fn has_valid_percent_escapes(raw: &str) -> bool {
 }
 
 struct ResolvedMediaFile {
-    path: PathBuf,
+    file: tokio::fs::File,
     content_type: &'static str,
     total_len: u64,
 }
@@ -258,10 +258,25 @@ async fn resolve_controlled_media_file(
         return Err((StatusCode::FORBIDDEN, "path escapes controlled media directory"));
     }
 
+    // [FORK-FIX]: Read metadata and content from the same handle across Windows file replacements.
+    let file = tokio::fs::File::open(&canon_target).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            (StatusCode::NOT_FOUND, "media file not found")
+        } else {
+            (StatusCode::FORBIDDEN, "unable to open media file")
+        }
+    })?;
+    let open_meta = file
+        .metadata()
+        .await
+        .map_err(|_| (StatusCode::FORBIDDEN, "unable to inspect open media file"))?;
+    if !open_meta.is_file() {
+        return Err((StatusCode::FORBIDDEN, "non-regular file rejected"));
+    }
     Ok(ResolvedMediaFile {
-        path: canon_target,
+        file,
         content_type,
-        total_len: file_meta.len(),
+        total_len: open_meta.len(),
     })
 }
 
@@ -370,7 +385,7 @@ pub async fn handle_media_request(
             .expect("valid 405 response");
     }
 
-    let resolved = match resolve_controlled_media_file(workspace_root, &request).await {
+    let mut resolved = match resolve_controlled_media_file(workspace_root, &request).await {
         Ok(r) => r,
         Err((status, _msg)) => return empty_response(status),
     };
@@ -407,15 +422,16 @@ pub async fn handle_media_request(
                 .expect("valid 206 HEAD response");
         }
 
-        let mut file = match tokio::fs::File::open(&resolved.path).await {
-            Ok(f) => f,
-            Err(_) => return empty_response(StatusCode::NOT_FOUND),
-        };
-        if file.seek(SeekFrom::Start(start)).await.is_err() {
+        if resolved.file.seek(SeekFrom::Start(start)).await.is_err() {
             return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
         let mut buf = Vec::with_capacity((chunk_len as usize).min(MAX_RANGE_CHUNK_BYTES as usize));
-        if (&mut file).take(chunk_len).read_to_end(&mut buf).await.is_err() {
+        if (&mut resolved.file)
+            .take(chunk_len)
+            .read_to_end(&mut buf)
+            .await
+            .is_err()
+        {
             return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
         if buf.is_empty() {
@@ -468,13 +484,10 @@ pub async fn handle_media_request(
             .expect("valid 200 HEAD response");
     }
 
-    let mut file = match tokio::fs::File::open(&resolved.path).await {
-        Ok(f) => f,
-        Err(_) => return empty_response(StatusCode::NOT_FOUND),
-    };
     let mut buf = Vec::with_capacity(resolved.total_len as usize);
-    if (&mut file)
-        .take(MAX_FULL_RESPONSE_BYTES)
+    if resolved
+        .file
+        .take(resolved.total_len)
         .read_to_end(&mut buf)
         .await
         .is_err()
