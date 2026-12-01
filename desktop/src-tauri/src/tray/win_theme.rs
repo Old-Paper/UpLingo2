@@ -30,7 +30,7 @@ pub fn parse_apps_use_light_theme_dword(
 ) -> WindowsTrayTheme {
     const REG_DWORD_TYPE: u32 = 4;
     match (reg_type, data) {
-        (Some(REG_DWORD_TYPE), Some(bytes)) if bytes.len() >= 4 => {
+        (Some(REG_DWORD_TYPE), Some(bytes)) if bytes.len() == 4 => {
             let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             if value == 0 {
                 WindowsTrayTheme::Dark
@@ -58,13 +58,16 @@ mod windows_impl {
     };
     use crate::commands::EVENT_SYSTEM_THEME_CHANGED;
     use crate::tray::TRAY_ID;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use tauri::{AppHandle, Emitter, Runtime};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW, HKEY,
         HKEY_CURRENT_USER, KEY_NOTIFY, KEY_QUERY_VALUE, REG_NOTIFY_CHANGE_LAST_SET, REG_VALUE_TYPE,
     };
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
     struct HKeyGuard(HKEY);
 
@@ -132,6 +135,12 @@ mod windows_impl {
         let _ = std::thread::Builder::new()
             .name("inchwise-win-theme-watcher".to_string())
             .spawn(move || {
+                // [FORK-FIX]: Keep an auto-reset event armed while reading and applying the theme.
+                let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+                if event.is_null() {
+                    return;
+                }
+                let event = unsafe { OwnedHandle::from_raw_handle(event) };
                 let subkey_wide = to_wide_null(PERSONALIZE_SUBKEY);
                 let mut hkey = HKEY::default();
                 let open_err = unsafe {
@@ -143,35 +152,32 @@ mod windows_impl {
                         &mut hkey,
                     )
                 };
-                if open_err == ERROR_FILE_NOT_FOUND || open_err != ERROR_SUCCESS {
+                if open_err != ERROR_SUCCESS {
                     return;
                 }
                 let guard = HKeyGuard(hkey);
                 let mut last_theme = initial_theme;
 
-                let current_theme = read_apps_use_light_theme_from_hkey(guard.0);
-                if current_theme != last_theme {
-                    last_theme = current_theme;
-                    apply_theme_update(&app, current_theme);
-                }
-
                 loop {
-                    let wait_err = unsafe {
+                    let notify_err = unsafe {
                         RegNotifyChangeKeyValue(
                             guard.0,
                             false,
                             REG_NOTIFY_CHANGE_LAST_SET,
-                            None,
-                            false,
+                            Some(HANDLE(event.as_raw_handle())),
+                            true,
                         )
                     };
-                    if wait_err != ERROR_SUCCESS {
+                    if notify_err != ERROR_SUCCESS {
                         break;
                     }
                     let next_theme = read_apps_use_light_theme_from_hkey(guard.0);
                     if next_theme != last_theme {
                         last_theme = next_theme;
                         apply_theme_update(&app, next_theme);
+                    }
+                    if unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+                        break;
                     }
                 }
             });

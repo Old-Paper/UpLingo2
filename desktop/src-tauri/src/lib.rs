@@ -617,6 +617,9 @@ pub fn run() {
             tray::set_tray_visible,
             tray::show_main_window,
             tray::open_account_from_tray,
+            // [FORK-FIX]: Register Windows tray readiness and initial app theme.
+            tray::tray_card_ready,
+            tray::get_windows_system_theme,
             tray::hide_tray_card
         ])
         .build(tauri::generate_context!())

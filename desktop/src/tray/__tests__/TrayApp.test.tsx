@@ -311,6 +311,45 @@ describe('TrayCard (FI-13) TrayApp, TraySparkline & Cross-Window Integration', (
     expect(document.documentElement.getAttribute('data-system-theme')).toBe('light');
   });
 
+  it('prepares the themed Windows tray before acknowledging that it can open', async () => {
+    const platform = vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('Win32');
+    try {
+      vi.mocked(tauriCore.isTauri).mockReturnValue(true);
+      const snapshot = new InMemoryDesktopBridge().buildWorkspaceSnapshot();
+      const observeReadiness = vi.fn();
+      vi.mocked(tauriCore.invoke).mockImplementation(async (command) => {
+        if (command === 'get_workspace_snapshot') return snapshot;
+        if (command === 'get_windows_system_theme') return 'dark';
+        if (command === 'tray_card_ready') {
+          observeReadiness({
+            theme: document.documentElement.getAttribute('data-system-theme'),
+            shell: document.querySelector('.tray-shell--windows'),
+            listeners: vi.mocked(tauriEvent.listen).mock.calls.map(([name]) => name),
+          });
+          return undefined;
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      });
+
+      const { container } = render(
+        <WorkspaceProvider>
+          <TrayApp />
+        </WorkspaceProvider>,
+      );
+      await waitFor(() => expect(observeReadiness).toHaveBeenCalledWith({
+        theme: 'dark',
+        shell: container.querySelector('.tray-shell--windows'),
+        listeners: expect.arrayContaining(['tray://opened', 'tray://closed']),
+      }));
+      const shell = container.querySelector('.tray-shell--windows');
+      expect(shell).toBeInTheDocument();
+      act(() => window.dispatchEvent(new Event('blur')));
+      expect(container.querySelector('.tray-shell--windows')).toBe(shell);
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it('deduplicates paired focus and tray://opened events so one open triggers a single smooth presentation', async () => {
     vi.mocked(tauriCore.isTauri).mockReturnValue(true);
     const baseBridge = new InMemoryDesktopBridge();

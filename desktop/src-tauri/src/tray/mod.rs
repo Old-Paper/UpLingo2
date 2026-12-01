@@ -4,7 +4,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime, Window, WindowEvent};
+#[cfg(not(target_os = "windows"))]
 use tauri_plugin_positioner::{Position, WindowExt};
+
+#[cfg(target_os = "windows")]
+mod win_popup;
 
 pub mod win_theme;
 
@@ -112,6 +116,8 @@ pub fn decide_main_close_action(is_fullscreen: Result<bool, ()>) -> MainCloseAct
 pub struct ManagedTrayState {
     pub debounce: Mutex<TrayDebounceGuard>,
     pub visible: AtomicBool,
+    #[cfg(target_os = "windows")]
+    windows_popup: Mutex<win_popup::Presentation>,
 }
 
 impl Default for ManagedTrayState {
@@ -125,11 +131,22 @@ impl ManagedTrayState {
         Self {
             debounce: Mutex::new(TrayDebounceGuard::new(TRAY_DEBOUNCE_WINDOW)),
             visible: AtomicBool::new(true),
+            #[cfg(target_os = "windows")]
+            windows_popup: Mutex::new(win_popup::Presentation::default()),
         }
     }
 }
 
+#[cfg(target_os = "windows")]
+fn cancel_pending_windows_popup<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(state) = app.try_state::<ManagedTrayState>() {
+        state.windows_popup.lock().unwrap().pending = None;
+    }
+}
+
 pub fn wake_and_focus_main_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    cancel_pending_windows_popup(app);
     let main_win = app
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or_else(|| "main window is not available".to_string())?;
@@ -166,6 +183,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     builder
         .on_tray_icon_event(|tray, event| {
             let app = tray.app_handle();
+            #[cfg(not(target_os = "windows"))]
             tauri_plugin_positioner::on_tray_event(app, &event);
 
             #[cfg(target_os = "macos")]
@@ -192,6 +210,10 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                     return;
                 };
                 let is_visible = tray_win.is_visible().unwrap_or(false);
+                // [FORK-FIX]: A second click can cancel a presentation awaiting WebView startup.
+                #[cfg(target_os = "windows")]
+                let is_visible = is_visible || app.state::<ManagedTrayState>()
+                    .windows_popup.lock().unwrap().pending.is_some();
                 let action = if let Some(state) = app.try_state::<ManagedTrayState>() {
                     if let Ok(mut guard) = state.debounce.lock() {
                         guard.on_left_click_up(is_visible, Instant::now())
@@ -208,16 +230,25 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
                 match action {
                     TrayClickAction::Hide => {
+                        #[cfg(target_os = "windows")]
+                        cancel_pending_windows_popup(app);
                         let _ = app.emit_to(TRAY_WINDOW_LABEL, EVENT_TRAY_CLOSED, ());
                         let _ = tray_win.hide();
                     }
                     TrayClickAction::Show => {
-                        let _ = tray_win
-                            .move_window_constrained(Position::TrayCenter)
-                            .or_else(|_| tray_win.move_window(Position::TrayCenter));
-                        let _ = tray_win.show();
-                        let _ = tray_win.set_focus();
-                        let _ = app.emit_to(TRAY_WINDOW_LABEL, EVENT_TRAY_OPENED, ());
+                        #[cfg(target_os = "windows")]
+                        if let TrayIconEvent::Click { position, rect, .. } = event {
+                            win_popup::request_open(&tray_win, position, rect);
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let _ = tray_win
+                                .move_window_constrained(Position::TrayCenter)
+                                .or_else(|_| tray_win.move_window(Position::TrayCenter));
+                            let _ = tray_win.show();
+                            let _ = tray_win.set_focus();
+                            let _ = app.emit_to(TRAY_WINDOW_LABEL, EVENT_TRAY_OPENED, ());
+                        }
                     }
                     TrayClickAction::IgnoreDebounced | TrayClickAction::Noop => {}
                 }
@@ -239,6 +270,9 @@ fn is_cursor_over_tray_icon<R: Runtime>(window: &Window<R>) -> Option<bool> {
     let cursor = window.cursor_position().ok()?;
     let tray = window.app_handle().tray_by_id(TRAY_ID)?;
     let rect = tray.rect().ok()??;
+    #[cfg(target_os = "windows")]
+    let scale = 1.0;
+    #[cfg(not(target_os = "windows"))]
     let scale = window.scale_factor().unwrap_or(1.0);
     let pos = rect.position.to_physical::<f64>(scale);
     let size = rect.size.to_physical::<f64>(scale);
@@ -278,7 +312,8 @@ pub fn handle_tray_window_event<R: Runtime>(window: &Window<R>, event: &WindowEv
     }
     if let WindowEvent::Focused(false) = event {
         if window.is_visible().unwrap_or(false) {
-            let over_tray = is_cursor_over_tray_icon(window).unwrap_or(true);
+            // [FORK-FIX]: Only suppress reopening on Windows when the tray hit is confirmed.
+            let over_tray = is_cursor_over_tray_icon(window).unwrap_or(!cfg!(target_os = "windows"));
             if let Some(state) = window.app_handle().try_state::<ManagedTrayState>() {
                 if let Ok(mut guard) = state.debounce.lock() {
                     guard.on_focus_lost_with_origin(Instant::now(), over_tray);
@@ -287,6 +322,33 @@ pub fn handle_tray_window_event<R: Runtime>(window: &Window<R>, event: &WindowEv
             let _ = window.app_handle().emit_to(TRAY_WINDOW_LABEL, EVENT_TRAY_CLOSED, ());
             let _ = window.hide();
         }
+    }
+}
+
+// [FORK-FIX]: The Windows popup stays hidden until React and its event listeners are ready.
+#[tauri::command]
+pub fn tray_card_ready<R: Runtime>(window: tauri::WebviewWindow<R>) -> Result<(), String> {
+    if window.label() != TRAY_WINDOW_LABEL {
+        return Err("command is only available to the tray card".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ready_window = window.clone();
+        window.run_on_main_thread(move || win_popup::mark_ready(&ready_window))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_windows_system_theme() -> Option<WindowsTrayTheme> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(win_theme::read_apps_use_light_theme())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
@@ -301,6 +363,8 @@ pub fn set_tray_visible<R: Runtime>(
         tray.set_visible(visible).map_err(|e| e.to_string())?;
     }
     if !visible {
+        #[cfg(target_os = "windows")]
+        cancel_pending_windows_popup(&app);
         if let Some(tray_win) = app.get_webview_window(TRAY_WINDOW_LABEL) {
             let _ = tray_win.hide();
         }
@@ -336,6 +400,8 @@ pub fn open_account_from_tray<R: Runtime>(
 
 #[tauri::command]
 pub fn hide_tray_card<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    cancel_pending_windows_popup(&app);
     if let Some(tray_win) = app.get_webview_window(TRAY_WINDOW_LABEL) {
         let _ = app.emit_to(TRAY_WINDOW_LABEL, EVENT_TRAY_CLOSED, ());
         tray_win.hide().map_err(|e| e.to_string())?;

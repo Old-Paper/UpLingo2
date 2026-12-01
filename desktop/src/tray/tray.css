@@ -41,6 +41,27 @@ body.tray-body #root {
   will-change: transform, opacity;
 }
 
+/* [FORK-FIX]: Keep the rendered card beside the taskbar even with few rows,
+   and allow it to scroll when DPI leaves a short Windows work area. */
+.tray-viewport--windows {
+  height: 100%;
+}
+
+.tray-shell--windows {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  will-change: auto;
+}
+
+.tray-shell--windows .tray-content {
+  flex: 1 0 auto;
+}
+
+.tray-shell--windows .tray-footer {
+  margin-top: auto;
+}
+
 .tray-shell--closed {
   opacity: 0;
   transform: translate3d(0, -7px, 0) scale(0.968);
