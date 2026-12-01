@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import { formatPrimaryShortcut } from '../../domain/shortcuts';
 import { useNavigation } from '../../state/navigation';
 import {
   DEFAULT_UI_PREFERENCES,
@@ -14,18 +15,20 @@ interface NavEntry {
 }
 
 const PRIMARY_NAV_ITEMS: readonly NavEntry[] = [
-  { tab: 'today', label: '今天', shortcut: '⌘1' },
-  { tab: 'schedule', label: '排期', shortcut: '⌘2' },
-  { tab: 'review', label: '复盘', shortcut: '⌘3' },
-  { tab: 'accounts', label: '账号', shortcut: '⌘4' },
-  { tab: 'benchmarks', label: '对标', shortcut: '⌘5' },
+  { tab: 'today', label: '今天', shortcut: formatPrimaryShortcut('1') },
+  { tab: 'schedule', label: '排期', shortcut: formatPrimaryShortcut('2') },
+  { tab: 'review', label: '复盘', shortcut: formatPrimaryShortcut('3') },
+  { tab: 'accounts', label: '账号', shortcut: formatPrimaryShortcut('4') },
+  { tab: 'benchmarks', label: '对标', shortcut: formatPrimaryShortcut('5') },
 ];
 
 const SETTINGS_NAV_ITEM: NavEntry = {
   tab: 'settings',
   label: '设置',
-  shortcut: '⌘,',
+  shortcut: formatPrimaryShortcut(','),
 };
+
+const SEARCH_SHORTCUT = formatPrimaryShortcut('K');
 
 export interface SidebarProps {
   macOverlay?: boolean;
@@ -162,13 +165,13 @@ export function Sidebar({ macOverlay = false }: SidebarProps) {
           </div>
         )}
 
-        {/* Quick ⌘K Search & Link Drop Trigger */}
+        {/* Search & Link Drop Trigger */}
         <div style={{ marginBottom: 6 }}>
           <button
             type="button"
             className="sketch-sidebar-cmdk-btn"
-            aria-label="打开命令与搜索面板 (⌘K)"
-            title="搜索作品、账号、命令或粘贴链接加入拉片库 (⌘K)"
+            aria-label={`打开命令与搜索面板 (${SEARCH_SHORTCUT})`}
+            title={`搜索作品、账号、命令或粘贴链接加入拉片库 (${SEARCH_SHORTCUT})`}
             onClick={openCommandPalette}
             data-testid="sidebar-command-palette-btn"
           >
@@ -186,7 +189,7 @@ export function Sidebar({ macOverlay = false }: SidebarProps) {
             </span>
             {!collapsed ? (
               <kbd className="sketch-kbd tabular-nums" aria-hidden="true">
-                ⌘K
+                {SEARCH_SHORTCUT}
               </kbd>
             ) : null}
           </button>

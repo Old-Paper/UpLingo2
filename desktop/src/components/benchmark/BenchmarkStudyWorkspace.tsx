@@ -12,6 +12,7 @@ import {
   extractBenchmarkTimestamps,
   formatClock,
 } from '../../domain/benchmark';
+import { formatPrimaryShortcut } from '../../domain/shortcuts';
 
 export type StudyTab = 'notes' | 'transcript' | 'ai';
 export type StudySaveStatus = 'idle' | 'typing' | 'saving' | 'saved' | 'error';
@@ -367,7 +368,7 @@ export function BenchmarkStudyWorkspace({
               ref={notesTextareaRef}
               className="wb-textarea"
               style={{ minHeight: 220 }}
-              placeholder="边看边记（⌘T / Ctrl+T 插入当前时间码，点击上方或时间轴上的打点可跳播）…"
+              placeholder={`边看边记（${formatPrimaryShortcut('T')} 插入当前时间码，点击上方或时间轴上的打点可跳播）…`}
               value={notesDraft}
               onChange={(e) => onNotesChange(e.target.value)}
               onBlur={onBlurFlush}

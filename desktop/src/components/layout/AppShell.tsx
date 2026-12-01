@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
-import { isTauriRuntime, setTrayVisible, subscribeSystemThemeChanged } from '../../api';
+import { isTauriRuntime, setTrayVisible } from '../../api';
+import { formatPrimaryShortcut } from '../../domain/shortcuts';
 import { isMacOverlayRuntime, useDesktopWindowPolish } from '../../hooks/useDesktopWindowPolish';
 import { AccountsPage } from '../../pages/AccountsPage';
 import { BenchmarkPage } from '../../pages/BenchmarkPage';
@@ -9,9 +10,9 @@ import { SettingsPage } from '../../pages/SettingsPage';
 import { TodayPage } from '../../pages/TodayPage';
 import { useAccountUndo } from '../../state/accountUndo';
 import { useNavigation } from '../../state/navigation';
-import { readUiPreferences, useUiPreferences, type NavTab } from '../../state/preferences';
+import { useUiPreferences, type NavTab } from '../../state/preferences';
 import { useWorkspace } from '../../state/workspace';
-import { applyBackendSystemTheme, setThemeOverride } from '../../styles/theme';
+import { startDesktopSystemThemeSync } from '../../styles/desktopSystemTheme';
 import { ByokWizardModal } from '../onboarding';
 import { PageBackdrop, SketchButton } from '../sketchbook';
 import { CommandPaletteModal } from './CommandPaletteModal';
@@ -55,28 +56,7 @@ export function AppShell() {
     }
   }, [preferences.trayIconEnabled]);
 
-  // Sync system theme changes pushed by Windows registry watcher when following system theme
-  useEffect(() => {
-    let cancelled = false;
-    let stopBackendTheme: (() => void) | undefined;
-    void subscribeSystemThemeChanged((payload) => {
-      applyBackendSystemTheme(payload.theme);
-      const latest = readUiPreferences();
-      if (latest.themeOverride === 'system') {
-        setThemeOverride('system');
-      }
-    }).then((unlisten) => {
-      if (cancelled) {
-        unlisten();
-      } else {
-        stopBackendTheme = unlisten;
-      }
-    });
-    return () => {
-      cancelled = true;
-      stopBackendTheme?.();
-    };
-  }, []);
+  useEffect(() => startDesktopSystemThemeSync().stop, []);
 
   // Auto-open 2-step BYOK onboarding wizard on first launch when neither gateway is configured
   useEffect(() => {
@@ -162,7 +142,7 @@ export function AppShell() {
                   disabled={undoing}
                   data-testid="account-undo-btn"
                 >
-                  {undoing ? '撤销中…' : '撤销 (⌘Z)'}
+                  {undoing ? '撤销中…' : `撤销 (${formatPrimaryShortcut('Z')})`}
                 </SketchButton>
                 <SketchButton
                   variant="quiet"

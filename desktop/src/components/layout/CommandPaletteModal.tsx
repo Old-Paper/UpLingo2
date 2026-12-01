@@ -14,6 +14,7 @@ import {
 } from '../../api';
 import { fallbackBenchmarkTitle } from '../../domain/benchmark';
 import { buildPublishedWorks } from '../../domain/followerTrends';
+import { formatPrimaryShortcut } from '../../domain/shortcuts';
 import { REFRESH_REQUEST_EVENT } from '../../hooks/useDesktopWindowPolish';
 import { useNavigation } from '../../state/navigation';
 import { useUiPreferences } from '../../state/preferences';
@@ -139,7 +140,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         group: '快捷操作',
         title: '同步全部账号最新数据',
         subtitle: '自动编排网关或已登录账号采集',
-        shortcut: '⌘R',
+        shortcut: formatPrimaryShortcut('R'),
         navTab: 'today',
         onSelect: () => {
           onClose();
@@ -154,7 +155,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         group: '工作台导航',
         title: '前往「今天」总览看板',
         subtitle: '全平台粉丝增长趋势与今日动态',
-        shortcut: '⌘1',
+        shortcut: formatPrimaryShortcut('1'),
         navTab: 'today',
         onSelect: () => {
           onClose();
@@ -166,7 +167,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         group: '工作台导航',
         title: '前往「排期」发布日历',
         subtitle: '月历与双周选题排期、拖拽改期与自动对账',
-        shortcut: '⌘2',
+        shortcut: formatPrimaryShortcut('2'),
         navTab: 'schedule',
         onSelect: () => {
           onClose();
@@ -178,7 +179,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         group: '工作台导航',
         title: '前往「复盘」作品诊断',
         subtitle: '中位数基线、同龄曲线与观众评论洞察',
-        shortcut: '⌘3',
+        shortcut: formatPrimaryShortcut('3'),
         navTab: 'review',
         onSelect: () => {
           onClose();
@@ -190,7 +191,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         group: '工作台导航',
         title: '前往「账号」品牌矩阵',
         subtitle: '管理 8 平台连接、手工录入与 CSV 导入',
-        shortcut: '⌘4',
+        shortcut: formatPrimaryShortcut('4'),
         navTab: 'accounts',
         onSelect: () => {
           onClose();
@@ -202,7 +203,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         group: '工作台导航',
         title: '前往「对标」视频拉片台',
         subtitle: '倍速逐帧打点、交互逐字稿与 AI 5 模块拆解',
-        shortcut: '⌘5',
+        shortcut: formatPrimaryShortcut('5'),
         navTab: 'benchmarks',
         onSelect: () => {
           onClose();
@@ -235,7 +236,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         group: '快捷操作',
         title: '配置数据源与 AI 密钥',
         subtitle: 'Monid / TikHub 额度与 DeepSeek 模型设置',
-        shortcut: '⌘,',
+        shortcut: formatPrimaryShortcut(','),
         navTab: 'settings',
         onSelect: () => {
           onClose();
@@ -517,7 +518,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
 
       <div className="sketch-palette-footer">
         <span>↑↓ 选择 · ↵ 执行 · 粘贴抖音/B站/小红书/YouTube 链接直达拉片</span>
-        <span className="tabular-nums">⌘K</span>
+        <span className="tabular-nums">{formatPrimaryShortcut('K')}</span>
       </div>
     </dialog>
   );
