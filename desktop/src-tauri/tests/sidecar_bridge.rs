@@ -726,6 +726,55 @@ fn headless_cli_rejects_unprefixed_and_traversal_sources_without_modifying_state
         .any(|s| s.source == "agent:maitian-chrome" && s.status == AccountSnapshotStatus::Pending));
 }
 
+// [FORK-FIX]: overlapping starts share one process and stop cancels startup before readiness.
+#[cfg(windows)]
+#[tokio::test]
+async fn widget_serializes_start_and_cancels_before_ready() {
+    use std::time::Duration;
+
+    let _env_guard = ENV_LOCK.lock().await;
+    let NodeLocateOutcome::Found { path: node, .. } = locate_node(None) else { return; };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("widget-lifecycle");
+    let dir = tmp.path().join("mock-sidecar");
+    write_mock_sidecar_dir(&dir);
+    let paths = SidecarPaths::resolve(&make_isolated_config(&root).paths, &dir);
+    let cli = tmp.path().join("unused-cli.exe");
+    let cfg = ensure_sidecar_config(&paths, &dir, &cli).unwrap();
+    let script = dir.join("src/widget-server.mjs");
+    let marker = root.join("starts.txt");
+    fs::write(&script, r#"
+import fs from 'node:fs';
+import path from 'node:path';
+const root = process.env.INCHWISE_ROOT;
+fs.appendFileSync(path.join(root, 'starts.txt'), process.pid + '\n');
+if (!fs.existsSync(path.join(root, 'hold-start'))) {
+  setTimeout(() => console.log('小组件网关已启动'), 300);
+}
+setInterval(() => {}, 1000);
+"#).unwrap();
+
+    let state = ManagedSidecarState::new();
+    let start = || state.start_widget_server(&node, &dir, &paths, &cfg, &cli);
+    let (first, second) = tokio::join!(start(), start());
+    assert_eq!(first.unwrap(), second.unwrap());
+    assert_eq!(fs::read_to_string(&marker).unwrap().lines().count(), 1);
+    assert!(state.stop_widget_server().await);
+    fs::remove_file(&marker).unwrap();
+    fs::write(root.join("hold-start"), "").unwrap();
+
+    let (starting, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(start(), async {
+            while !marker.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            state.stop_widget_server().await;
+        })
+    }).await.expect("stop should interrupt readiness wait");
+    assert!(starting.is_err());
+    assert!(state.widget_runtime_info().await.is_none());
+}
+
 #[test]
 fn stop_widget_server_blocking_from_plain_os_thread_terminates_widget() {
     let _guard = ENV_LOCK.blocking_lock();

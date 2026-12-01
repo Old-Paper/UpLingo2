@@ -1,7 +1,7 @@
 use super::emit_state_updated;
 use crate::sidecar::{
     build_install_url, ensure_brand_profile, ensure_sidecar_config, locate_node, mask_token,
-    parse_collect_report, parse_comments_report, probe_browser_ready, redact_token,
+    parse_collect_report, parse_comments_report, redact_token,
     resolve_inchwise_bin_for_sidecar, resolve_sidecar_dir, run_hub_command, ManagedSidecarState,
     NodeLocateOutcome, SidecarPaths,
 };
@@ -496,7 +496,14 @@ pub async fn build_widget_status_impl(
         NodeLocateOutcome::TooOld { version, .. } => (false, Some(version.clone())),
         NodeLocateOutcome::Missing => (false, None),
     };
-    let (browser_ready, browser_name) = probe_browser_ready();
+    #[cfg(not(windows))]
+    let (browser_ready, browser_name) = crate::sidecar::probe_browser_ready();
+    #[cfg(windows)]
+    let (browser_ready, browser_name) = {
+        let (config, dir) = crate::sidecar::windows_browser_probe_paths(&app_config.paths, resource_dir);
+        let browser = crate::commands::environment::discover_windows_browser(&config, &dir);
+        (browser.is_some(), browser.map(|(name, _, _)| name))
+    };
 
     let sidecar_dir_res = resolve_sidecar_dir(resource_dir);
     let sidecar_ready = sidecar_dir_res.is_ok();

@@ -7,6 +7,7 @@ pub mod scheduler;
 pub mod sidecar;
 pub mod state;
 pub mod tray;
+mod process_tree;
 
 use serde::Serialize;
 use state::{validate_workspace_root, EnvRoots};
@@ -628,6 +629,8 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 let sidecar_state = app_handle.state::<sidecar::ManagedSidecarState>();
                 sidecar_state.stop_widget_server_blocking();
+                #[cfg(windows)]
+                process_tree::close_login_jobs();
             }
             _ => {}
         });

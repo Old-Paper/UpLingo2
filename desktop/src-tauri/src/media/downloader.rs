@@ -1,3 +1,4 @@
+use crate::process_tree::{self, Command};
 use super::image_cache::detect_and_validate_raster_image;
 use super::{
     atomic_move_file_sync, atomic_write_bytes_sync, ensure_controlled_subdir_0700_sync,
@@ -1801,109 +1802,6 @@ struct CommandOutcome {
     stderr_tail: String,
 }
 
-#[cfg(windows)]
-struct WindowsJobGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-#[cfg(windows)]
-unsafe impl Send for WindowsJobGuard {}
-#[cfg(windows)]
-unsafe impl Sync for WindowsJobGuard {}
-
-#[cfg(windows)]
-impl WindowsJobGuard {
-    fn create_and_assign(child: &tokio::process::Child) -> Option<Self> {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-
-        let raw_proc = child.raw_handle()?;
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set_ok = unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const info).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if set_ok == 0 {
-            unsafe {
-                CloseHandle(job);
-            }
-            return None;
-        }
-        let assigned = unsafe { AssignProcessToJobObject(job, raw_proc) };
-        if assigned == 0 {
-            unsafe {
-                CloseHandle(job);
-            }
-            return None;
-        }
-        Some(Self { handle: job })
-    }
-
-    fn terminate(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe {
-            TerminateJobObject(self.handle, 1);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WindowsJobGuard {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        unsafe {
-            CloseHandle(self.handle);
-        }
-    }
-}
-
-async fn kill_process_tree(
-    child: &mut tokio::process::Child,
-    #[cfg(windows)] job: Option<&WindowsJobGuard>,
-) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id() {
-            if let Ok(pgid) = libc::pid_t::try_from(pid) {
-                if pgid > 0 {
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                }
-            }
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(j) = job {
-            j.terminate();
-        }
-        if let Some(pid) = child.id() {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .output();
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-}
-
 async fn run_ytdlp_with_process_tree_kill(
     executable: &Path,
     args: &[String],
@@ -1911,38 +1809,19 @@ async fn run_ytdlp_with_process_tree_kill(
     cancel: &DownloadCancelToken,
     progress: &Arc<dyn Fn(BenchmarkDownloadProgress) + Send + Sync>,
 ) -> Result<CommandOutcome, MediaError> {
-    let mut cmd = tokio::process::Command::new(executable);
+    let mut cmd = Command::new(executable);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
 
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd.spawn().map_err(|err| {
+    // [FORK-FIX]: stop yt-dlp and its FFmpeg descendants together.
+    let (mut child, mut tree) = process_tree::spawn(&mut cmd).map_err(|err| {
         MediaError::ExternalTool(format!(
             "failed to launch '{}': {err}",
             executable.display()
         ))
     })?;
-
-    #[cfg(windows)]
-    let job_guard = WindowsJobGuard::create_and_assign(&child);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -2000,19 +1879,13 @@ async fn run_ytdlp_with_process_tree_kill(
 
     let status = tokio::select! {
         _ = cancel.cancelled() => {
-            #[cfg(windows)]
-            kill_process_tree(&mut child, job_guard.as_ref()).await;
-            #[cfg(not(windows))]
-            kill_process_tree(&mut child).await;
+            tree.kill(&mut child, false).await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             return Err(MediaError::Cancelled);
         }
         _ = &mut sleep_timeout => {
-            #[cfg(windows)]
-            kill_process_tree(&mut child, job_guard.as_ref()).await;
-            #[cfg(not(windows))]
-            kill_process_tree(&mut child).await;
+            tree.kill(&mut child, false).await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             return Err(MediaError::Timeout("下载超时，请检查网络后重试。".into()));
@@ -2022,6 +1895,7 @@ async fn run_ytdlp_with_process_tree_kill(
         }
     };
 
+    tree.finish();
     let _ = stdout_task.await;
     let stderr_tail = stderr_task.await.unwrap_or_default();
 

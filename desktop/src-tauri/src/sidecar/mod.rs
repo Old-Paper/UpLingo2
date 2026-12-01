@@ -1,23 +1,24 @@
 pub mod cli;
 
 use crate::commands::environment::{
-    discover_browser_install, discover_node_candidates, is_node_version_supported,
+    discover_node_candidates, is_node_version_supported,
     parse_semver_tuple, run_cli_with_timeout,
 };
 use crate::AppPaths;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use crate::process_tree::{self, Child, Command, ProcessTree};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,14 +135,22 @@ struct WidgetProcessHandle {
     port: u16,
     base_url: String,
     config_path: PathBuf,
-    #[cfg(windows)]
-    job: Option<WindowsJobGuard>,
-    _drain_task: tokio::task::JoinHandle<()>,
+    tree: ProcessTree,
+    drain_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WidgetProcessHandle {
+    fn drop(&mut self) {
+        self.drain_task.abort();
+    }
 }
 
 pub struct ManagedSidecarState {
     widget: Arc<AsyncMutex<Option<WidgetProcessHandle>>>,
     last_message: Mutex<Option<String>>,
+    widget_stop: Notify,
+    widget_generation: AtomicU64,
+    exiting: AtomicBool,
 }
 
 impl Default for ManagedSidecarState {
@@ -155,6 +164,9 @@ impl ManagedSidecarState {
         Self {
             widget: Arc::new(AsyncMutex::new(None)),
             last_message: Mutex::new(None),
+            widget_stop: Notify::new(),
+            widget_generation: AtomicU64::new(0),
+            exiting: AtomicBool::new(false),
         }
     }
 
@@ -196,9 +208,21 @@ impl ManagedSidecarState {
         cfg: &EnsureConfigOutcome,
         inchwise_bin: &Path,
     ) -> Result<(u16, String), String> {
-        if let Some((port, base_url, _)) = self.widget_runtime_info().await {
-            return Ok((port, base_url));
+        // [FORK-FIX]: serialize startup and cancel it before stopping or exiting.
+        let stop = self.widget_stop.notified();
+        let generation = self.widget_generation.load(Ordering::Acquire);
+        let is_stopping = || self.exiting.load(Ordering::Acquire)
+            || self.widget_generation.load(Ordering::Acquire) != generation;
+        let mut guard = self.widget.lock().await;
+        if is_stopping() {
+            return Err("Widget startup canceled".into());
         }
+        if let Some(handle) = guard.as_mut() {
+            if matches!(handle.child.try_wait(), Ok(None)) {
+                return Ok((handle.port, handle.base_url.clone()));
+            }
+        }
+        *guard = None;
 
         let script = sidecar_dir.join("src").join("widget-server.mjs");
         if !script.is_file() {
@@ -213,17 +237,11 @@ impl ManagedSidecarState {
             .envs(env_pairs)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
 
-        configure_subprocess_platform(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
+        // [FORK-FIX]: the widget and its helpers stop as one process tree.
+        let (mut child, mut tree) = process_tree::spawn(&mut cmd)
             .map_err(|e| format!("启动小组件网关失败：{e}"))?;
-
-        #[cfg(windows)]
-        let job = WindowsJobGuard::create_and_assign(&child);
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -234,7 +252,7 @@ impl ManagedSidecarState {
         let token_for_drain = cfg.widget_token.clone();
         let tx_out = Arc::clone(&ready_tx);
         let lines_out = Arc::clone(&recent_lines);
-        let stdout_task = tokio::spawn(async move {
+        let stdout_task = async move {
             if let Some(out) = stdout {
                 let mut reader = BufReader::new(out).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
@@ -253,11 +271,11 @@ impl ManagedSidecarState {
                     }
                 }
             }
-        });
+        };
 
         let token_for_err = cfg.widget_token.clone();
         let lines_err = Arc::clone(&recent_lines);
-        let stderr_task = tokio::spawn(async move {
+        let stderr_task = async move {
             if let Some(err) = stderr {
                 let mut reader = BufReader::new(err).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
@@ -273,19 +291,23 @@ impl ManagedSidecarState {
                     }
                 }
             }
-        });
+        };
 
         let drain_task = tokio::spawn(async move {
-            let _ = tokio::join!(stdout_task, stderr_task);
+            tokio::join!(stdout_task, stderr_task);
         });
 
         let deadline = tokio::time::sleep(Duration::from_secs(8));
         tokio::pin!(deadline);
-        tokio::pin!(ready_rx);
+        tokio::pin!(ready_rx, stop);
 
         let mut wait_err: Option<String> = None;
         loop {
             tokio::select! {
+                _ = &mut stop => {
+                    wait_err = Some("Widget startup canceled".into());
+                    break;
+                }
                 res = &mut ready_rx => {
                     match res {
                         Ok(Ok(())) => break,
@@ -327,11 +349,14 @@ impl ManagedSidecarState {
             }
         }
 
+        if is_stopping() {
+            wait_err = Some("Widget startup canceled".into());
+        }
+        if wait_err.is_none() && !matches!(child.try_wait(), Ok(None)) {
+            wait_err = Some("Widget stopped before startup completed".into());
+        }
         if let Some(err) = wait_err {
-            #[cfg(windows)]
-            kill_child_tree(&mut child, job.as_ref()).await;
-            #[cfg(not(windows))]
-            kill_child_tree(&mut child).await;
+            tree.kill(&mut child, true).await;
             drain_task.abort();
             let clean_err = redact_token(&err, &cfg.widget_token);
             self.set_last_message(&clean_err);
@@ -342,36 +367,34 @@ impl ManagedSidecarState {
         let msg = format!("iPhone 只读小组件网关运行中：{base_url}");
         self.set_last_message(&msg);
 
-        let mut guard = self.widget.lock().await;
         *guard = Some(WidgetProcessHandle {
             child,
             port: cfg.port,
             base_url: base_url.clone(),
             config_path: cfg.config_path.clone(),
-            #[cfg(windows)]
-            job,
-            _drain_task: drain_task,
+            tree,
+            drain_task,
         });
         Ok((cfg.port, base_url))
     }
 
     async fn stop_widget_handle(widget: &AsyncMutex<Option<WidgetProcessHandle>>) -> bool {
-        let handle = {
-            let mut guard = widget.lock().await;
-            guard.take()
-        };
-        let Some(mut h) = handle else {
+        let mut guard = widget.lock().await;
+        let Some(mut h) = guard.take() else {
             return false;
         };
-        #[cfg(windows)]
-        kill_child_tree(&mut h.child, h.job.as_ref()).await;
-        #[cfg(not(windows))]
-        kill_child_tree(&mut h.child).await;
-        h._drain_task.abort();
+        h.tree.kill(&mut h.child, true).await;
+        drop(h);
         true
     }
 
+    fn cancel_widget_start(&self) {
+        self.widget_generation.fetch_add(1, Ordering::AcqRel);
+        self.widget_stop.notify_waiters();
+    }
+
     pub async fn stop_widget_server(&self) -> bool {
+        self.cancel_widget_start();
         let stopped = Self::stop_widget_handle(&self.widget).await;
         if stopped {
             self.set_last_message("已停止 iPhone 小组件只读网关");
@@ -380,6 +403,8 @@ impl ManagedSidecarState {
     }
 
     pub fn stop_widget_server_blocking(&self) {
+        self.exiting.store(true, Ordering::Release);
+        self.cancel_widget_start();
         if tokio::runtime::Handle::try_current().is_ok() {
             let widget = Arc::clone(&self.widget);
             let stopped = std::thread::spawn(move || {
@@ -590,11 +615,19 @@ fn probe_unix_login_shell_node() -> Option<PathBuf> {
     Some(PathBuf::from(line))
 }
 
+#[cfg(not(windows))]
 pub fn probe_browser_ready() -> (bool, Option<String>) {
-    match discover_browser_install() {
+    match crate::commands::environment::discover_browser_install() {
         Some((name, _path, _ver)) => (true, Some(name)),
         None => (false, None),
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_browser_probe_paths(app_paths: &AppPaths, resource_dir: Option<&Path>) -> (PathBuf, PathBuf) {
+    let dir = resolve_sidecar_dir(resource_dir).unwrap_or_else(|_| app_paths.root_dir.join("sidecar"));
+    let config = SidecarPaths::resolve(app_paths, &dir).config_path;
+    (config, dir)
 }
 
 fn generate_widget_token() -> String {
@@ -1124,17 +1157,10 @@ pub async fn run_hub_command(
         .envs(env_pairs)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
 
-    configure_subprocess_platform(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
+    let (mut child, mut tree) = process_tree::spawn(&mut cmd)
         .map_err(|e| format!("启动浏览器助手失败：{e}"))?;
-
-    #[cfg(windows)]
-    let job = WindowsJobGuard::create_and_assign(&child);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1163,10 +1189,7 @@ pub async fn run_hub_command(
     tokio::select! {
         _ = &mut sleep_fut => {
             timed_out = true;
-            #[cfg(windows)]
-            kill_child_tree(&mut child, job.as_ref()).await;
-            #[cfg(not(windows))]
-            kill_child_tree(&mut child).await;
+            tree.kill(&mut child, true).await;
             exit_code = 124;
         }
         wait_res = child.wait() => {
@@ -1175,8 +1198,36 @@ pub async fn run_hub_command(
         }
     }
 
-    let raw_out = stdout_task.await.unwrap_or_default();
-    let raw_err = stderr_task.await.unwrap_or_default();
+    // [FORK-FIX]: the interactive browser has ignored stdio and stays open for login.
+    #[cfg(windows)]
+    let mut stdout_task = stdout_task;
+    #[cfg(windows)]
+    let mut stderr_task = stderr_task;
+    #[cfg(windows)]
+    let early_output = if exit_code == 0 && args.first().is_some_and(|arg| arg == "login") {
+        let drains = async { tokio::join!(&mut stdout_task, &mut stderr_task) };
+        match tokio::time::timeout(Duration::from_secs(1), drains).await {
+            Ok((out, err)) => {
+                tree.keep_login_browser();
+                Some((out.unwrap_or_default(), err.unwrap_or_default()))
+            }
+            Err(_) => {
+                stdout_task.abort();
+                stderr_task.abort();
+                tree.finish();
+                return Err("浏览器助手退出后未关闭输出流，已停止".into());
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let early_output: Option<(String, String)> = None;
+    tree.finish();
+    let (raw_out, raw_err) = match early_output {
+        Some(output) => output,
+        None => (stdout_task.await.unwrap_or_default(), stderr_task.await.unwrap_or_default()),
+    };
 
     let clean_out = redact_token(raw_out.trim(), widget_token);
     let clean_err_lines: Vec<String> = raw_err
@@ -1416,135 +1467,6 @@ pub fn build_install_url(port: u16, widget_token: &str) -> String {
         })
         .collect();
     format!("http://{host}:{port}/widget?t={encoded}")
-}
-
-fn configure_subprocess_platform(cmd: &mut Command) {
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let _ = OsStr::new("");
-}
-
-#[cfg(windows)]
-struct WindowsJobGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-#[cfg(windows)]
-unsafe impl Send for WindowsJobGuard {}
-#[cfg(windows)]
-unsafe impl Sync for WindowsJobGuard {}
-
-#[cfg(windows)]
-impl WindowsJobGuard {
-    fn create_and_assign(child: &Child) -> Option<Self> {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-
-        let raw_proc = child.raw_handle()?;
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set_ok = unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const info).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if set_ok == 0 {
-            unsafe {
-                CloseHandle(job);
-            }
-            return None;
-        }
-        if unsafe { AssignProcessToJobObject(job, raw_proc) } == 0 {
-            unsafe {
-                CloseHandle(job);
-            }
-            return None;
-        }
-        Some(Self { handle: job })
-    }
-
-    fn terminate(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe {
-            TerminateJobObject(self.handle, 1);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WindowsJobGuard {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        unsafe {
-            CloseHandle(self.handle);
-        }
-    }
-}
-
-async fn kill_child_tree(
-    child: &mut Child,
-    #[cfg(windows)] job: Option<&WindowsJobGuard>,
-) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id() {
-            if let Ok(pgid) = libc::pid_t::try_from(pid) {
-                if pgid > 0 {
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGTERM);
-                    }
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                }
-            }
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(j) = job {
-            j.terminate();
-        }
-        if let Some(pid) = child.id() {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
 }
 
 #[cfg(test)]

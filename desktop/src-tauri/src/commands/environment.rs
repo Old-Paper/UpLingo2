@@ -4,7 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
+#[cfg(windows)]
+use tauri::Manager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,7 +48,10 @@ pub trait EnvironmentProbeHost: Send + Sync {
     fn find_browser(&self) -> Option<(String, PathBuf, Option<String>)>;
 }
 
-struct SystemProbeHost;
+struct SystemProbeHost {
+    #[cfg(windows)]
+    sidecar: (PathBuf, PathBuf),
+}
 
 impl EnvironmentProbeHost for SystemProbeHost {
     fn find_binary_path(&self, name: &str) -> Option<PathBuf> {
@@ -95,6 +102,9 @@ impl EnvironmentProbeHost for SystemProbeHost {
     }
 
     fn find_browser(&self) -> Option<(String, PathBuf, Option<String>)> {
+        #[cfg(windows)]
+        return discover_windows_browser(&self.sidecar.0, &self.sidecar.1);
+        #[cfg(not(windows))]
         discover_browser_install()
     }
 }
@@ -396,45 +406,39 @@ fn check_browser(
 
 pub(crate) fn run_cli_with_timeout(executable: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     let mut cmd = std::process::Command::new(executable);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.args(args).stdin(std::process::Stdio::null());
 
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = child.wait_with_output().ok()?;
-                if !status.success() && output.stdout.is_empty() {
-                    return None;
-                }
-                let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if out.is_empty() {
-                    let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    return (!err.is_empty()).then_some(err);
-                }
-                return Some(out);
+    let output = crate::process_tree::run_probe(cmd, timeout).ok()?;
+    #[cfg(not(windows))]
+    let output = {
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if child.try_wait().ok()?.is_some() {
+                break child.wait_with_output().ok()?;
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
-            Err(_) => return None,
+            std::thread::sleep(Duration::from_millis(20));
         }
+    };
+
+    if !output.status.success() && output.stdout.is_empty() {
+        return None;
     }
+    let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !out.is_empty() {
+        return Some(out);
+    }
+    let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    (!err.is_empty()).then_some(err)
 }
 
 fn is_exec_file(path: &Path) -> bool {
@@ -588,6 +592,7 @@ pub(crate) fn discover_node_candidates() -> Vec<PathBuf> {
     candidates.into_iter().filter(|p| is_exec_file(p)).collect()
 }
 
+#[cfg(not(windows))]
 fn read_sidecar_chrome_bin() -> Option<PathBuf> {
     let mut config_dirs = Vec::new();
     for env_key in ["INCHWISE_SIDECAR_DIR", "CUTLOOM_SIDECAR_DIR"] {
@@ -617,10 +622,7 @@ fn read_sidecar_chrome_bin() -> Option<PathBuf> {
                 .join("sidecar"),
         );
     }
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        config_dirs.push(PathBuf::from(appdata).join("Inchwise").join("sidecar"));
-    }
+
 
     for dir in config_dirs {
         let cfg_path = dir.join("config.json");
@@ -687,6 +689,7 @@ pub fn extract_windows_browser_dir_version(exe_path: &Path) -> Option<String> {
         .map(|(_, name)| name)
 }
 
+#[cfg(not(windows))]
 pub(crate) fn discover_browser_install() -> Option<(String, PathBuf, Option<String>)> {
     if let Some(custom) = read_sidecar_chrome_bin() {
         let ver = if cfg!(target_os = "macos") {
@@ -730,45 +733,83 @@ pub(crate) fn discover_browser_install() -> Option<(String, PathBuf, Option<Stri
         }
     }
 
-    #[cfg(windows)]
+    None
+}
+
+// [FORK-FIX]: match the Sidecar's configured browser and Windows Chrome/Edge priority.
+#[cfg(windows)]
+pub(crate) fn discover_windows_browser(
+    config: &Path,
+    sidecar_dir: &Path,
+) -> Option<(String, PathBuf, Option<String>)> {
+    let describe = |p: PathBuf| {
+        let name = if p.file_name().is_some_and(|name| {
+            name.to_string_lossy().to_ascii_lowercase().contains("edge")
+        }) { "Microsoft Edge" } else { "Google Chrome" };
+        let version = extract_windows_browser_dir_version(&p);
+        (name.to_string(), p, version)
+    };
+    let resolve = |raw: &str| {
+        if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+            if let Some(home) = std::env::var_os("USERPROFILE") {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+        sidecar_dir.join(raw)
+    };
+    if let Some(path) = ["INCHWISE_CHROME_BIN", "CHROME_BIN"].into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.trim().is_empty())
     {
-        let mut bases = Vec::new();
-        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-            if let Ok(val) = std::env::var(var) {
-                bases.push(PathBuf::from(val));
+        let path = resolve(&path);
+        return path.is_file().then(|| describe(path));
+    }
+    let example_config = sidecar_dir.join("config.example.json");
+    let fallback_config = sidecar_dir.join("config.json");
+    if let Some(cfg) = [config, &fallback_config, &example_config].into_iter().find(|p| p.is_file()) {
+        let text = std::fs::read_to_string(cfg).ok()?;
+        let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+        if let Some(bin) = value.get("chromeBin").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let path = resolve(bin);
+            if path.is_file() {
+                return Some(describe(path));
             }
-        }
-        for base in &bases {
-            let chrome = base
-                .join("Google")
-                .join("Chrome")
-                .join("Application")
-                .join("chrome.exe");
-            if chrome.is_file() {
-                let ver = extract_windows_browser_dir_version(&chrome);
-                return Some(("Google Chrome".into(), chrome, ver));
-            }
-        }
-        for base in &bases {
-            let edge = base
-                .join("Microsoft")
-                .join("Edge")
-                .join("Application")
-                .join("msedge.exe");
-            if edge.is_file() {
-                let ver = extract_windows_browser_dir_version(&edge);
-                return Some(("Microsoft Edge".into(), edge, ver));
+            let normalized = bin.replace('\\', "/").to_ascii_lowercase();
+            if !normalized.starts_with("/applications/") && !normalized.contains(".app/contents/macos/") {
+                return None;
             }
         }
     }
-
+    for (components, keys) in [
+        (["Google", "Chrome", "Application", "chrome.exe"], ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]),
+        (["Microsoft", "Edge", "Application", "msedge.exe"], ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]),
+    ] {
+        let relative: PathBuf = components.into_iter().collect();
+        for base in keys.into_iter().filter_map(std::env::var_os).filter(|path| !path.is_empty()) {
+            let path = PathBuf::from(base).join(&relative);
+            if path.is_file() {
+                return Some(describe(path));
+            }
+        }
+    }
     None
 }
 
 #[tauri::command]
-pub async fn check_local_environment() -> Result<LocalEnvironmentReportDto, String> {
-    tokio::task::spawn_blocking(|| {
-        let host = SystemProbeHost;
+pub async fn check_local_environment<R: tauri::Runtime>(
+    _app: tauri::AppHandle<R>,
+    _app_config: tauri::State<'_, crate::AppConfig>,
+) -> Result<LocalEnvironmentReportDto, String> {
+    #[cfg(windows)]
+    let sidecar = crate::sidecar::windows_browser_probe_paths(
+        &_app_config.paths,
+        _app.path().resource_dir().ok().as_deref(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let host = SystemProbeHost {
+            #[cfg(windows)]
+            sidecar,
+        };
         check_local_environment_with_host(&host)
     })
     .await

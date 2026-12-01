@@ -2,6 +2,7 @@ use super::client::validate_wav_container;
 use super::{AiError, DeepSeekClient};
 use crate::media::downloader::find_binary;
 use crate::media::DownloadCancelToken;
+use crate::process_tree::{self, Command};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
@@ -223,145 +224,20 @@ where
     Ok(segments.join("\n\n"))
 }
 
-#[cfg(windows)]
-struct WindowsJobGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-#[cfg(windows)]
-unsafe impl Send for WindowsJobGuard {}
-#[cfg(windows)]
-unsafe impl Sync for WindowsJobGuard {}
-
-#[cfg(windows)]
-impl WindowsJobGuard {
-    fn create_and_assign(child: &tokio::process::Child) -> Option<Self> {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-
-        let raw_proc = child.raw_handle()?;
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set_ok = unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const info).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if set_ok == 0 {
-            unsafe {
-                CloseHandle(job);
-            }
-            return None;
-        }
-        if unsafe { AssignProcessToJobObject(job, raw_proc) } == 0 {
-            unsafe {
-                CloseHandle(job);
-            }
-            return None;
-        }
-        Some(Self { handle: job })
-    }
-
-    fn terminate(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe {
-            TerminateJobObject(self.handle, 1);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WindowsJobGuard {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        unsafe {
-            CloseHandle(self.handle);
-        }
-    }
-}
-
-async fn kill_ffmpeg_tree(
-    child: &mut tokio::process::Child,
-    #[cfg(windows)] job: Option<&WindowsJobGuard>,
-) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id() {
-            if let Ok(pgid) = libc::pid_t::try_from(pid) {
-                if pgid > 0 {
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                }
-            }
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(j) = job {
-            j.terminate();
-        }
-        if let Some(pid) = child.id() {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-}
-
 async fn run_ffmpeg_segment(
     executable: &Path,
     args: &[String],
     cancel: &DownloadCancelToken,
 ) -> Result<(), AiError> {
-    let mut cmd = tokio::process::Command::new(executable);
+    let mut cmd = Command::new(executable);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
 
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd
-        .spawn()
+    // [FORK-FIX]: FFmpeg and its helpers share a process tree.
+    let (mut child, mut tree) = process_tree::spawn(&mut cmd)
         .map_err(|err| AiError::ExternalTool(format!("无法启动 FFmpeg：{err}")))?;
-
-    #[cfg(windows)]
-    let job_guard = WindowsJobGuard::create_and_assign(&child);
 
     let stderr = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
@@ -378,18 +254,12 @@ async fn run_ffmpeg_segment(
 
     let status = tokio::select! {
         _ = cancel.cancelled() => {
-            #[cfg(windows)]
-            kill_ffmpeg_tree(&mut child, job_guard.as_ref()).await;
-            #[cfg(not(windows))]
-            kill_ffmpeg_tree(&mut child).await;
+            tree.kill(&mut child, false).await;
             let _ = stderr_task.await;
             return Err(AiError::Cancelled);
         }
         _ = &mut sleep_timeout => {
-            #[cfg(windows)]
-            kill_ffmpeg_tree(&mut child, job_guard.as_ref()).await;
-            #[cfg(not(windows))]
-            kill_ffmpeg_tree(&mut child).await;
+            tree.kill(&mut child, false).await;
             let _ = stderr_task.await;
             return Err(AiError::Timeout("FFmpeg 音频切分超时。".into()));
         }
@@ -398,6 +268,7 @@ async fn run_ffmpeg_segment(
         }
     };
 
+    tree.finish();
     let stderr_msg = stderr_task.await.unwrap_or_default();
     if !status.success() {
         let code = status.code().unwrap_or(-1);
