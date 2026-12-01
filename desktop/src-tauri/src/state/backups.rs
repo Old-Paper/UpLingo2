@@ -1,7 +1,7 @@
 use super::lock::StateLock;
 use super::model::{decode_state_object, CoreSnapshot, WorkspaceState};
 use super::persistence::{
-    atomic_write_bytes, ensure_dir_0700, persist_state, set_file_0600, PersistArgs,
+    atomic_write_bytes, ensure_dir_0700, persist_state, rename_with_retry, set_file_0600, PersistArgs,
 };
 use super::{BackupInfo, StateError, WorkspacePaths};
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
@@ -88,7 +88,7 @@ fn write_staging_and_rename(
     })?;
     drop(file);
     set_file_0600(staging_path)?;
-    std::fs::rename(staging_path, target_path).map_err(|err| {
+    rename_with_retry(staging_path, target_path).map_err(|err| {
         StateError::Io(format!(
             "unable to finalize backup '{}': {err}",
             target_path.display()

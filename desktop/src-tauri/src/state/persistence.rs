@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), StateError> {
@@ -58,31 +58,41 @@ fn fsync_dir(dir: &Path) {
 #[cfg(not(unix))]
 fn fsync_dir(_dir: &Path) {}
 
-fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        let mut last_err = None;
-        for attempt in 0..4 {
-            match std::fs::rename(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 =>
-                {
-                    last_err = Some(err);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
-        }))
+        retry_windows_file_op(|| std::fs::rename(src, dst))
     }
     #[cfg(not(windows))]
     {
-        let _ = Duration::from_millis(0);
         std::fs::rename(src, dst)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn retry_windows_file_op<T>(
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    // [FORK-FIX]: Windows scanners and readers can temporarily block replacement or removal.
+    for delay_ms in [10, 20, 40, 80, 160] {
+        match operation() {
+            Err(err)
+                if matches!(
+                    err.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    operation()
 }
 
 struct TempFileCleanup(Option<PathBuf>);
@@ -113,7 +123,7 @@ pub(crate) fn atomic_write_bytes(
         std::process::id()
     );
     let tmp_path = parent.join(tmp_name);
-    let mut cleanup = TempFileCleanup(Some(tmp_path.clone()));
+    let mut cleanup = TempFileCleanup(None);
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -128,6 +138,7 @@ pub(crate) fn atomic_write_bytes(
             tmp_path.display()
         ))
     })?;
+    cleanup.0 = Some(tmp_path.clone());
 
     file.write_all(bytes).map_err(|err| {
         StateError::Io(format!(
@@ -544,4 +555,44 @@ pub(crate) fn persist_state(
 
     let _ = prune_backups(paths);
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    #[test]
+    fn windows_file_operation_retries_sharing_and_lock_violations() {
+        let mut errors = [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].into_iter();
+        retry_windows_file_op(|| match errors.next() {
+            Some(code) => Err(std::io::Error::from_raw_os_error(code as i32)),
+            None => Ok(()),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn atomic_write_preserves_previous_state_while_windows_blocks_replacement() {
+        let tmp = tempfile::Builder::new().prefix("积微 状态-").tempdir().unwrap();
+        let target = tmp.path().join("state.json");
+        let previous = br#"{"schemaVersion":2,"revision":1}"#;
+        let next = br#"{"schemaVersion":2,"revision":2}"#;
+        atomic_write_bytes(&target, ".state-", previous).unwrap();
+
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&target)
+            .unwrap();
+        assert!(atomic_write_bytes(&target, ".state-", next).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), previous);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        drop(blocker);
+        atomic_write_bytes(&target, ".state-", next).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), next);
+    }
 }
