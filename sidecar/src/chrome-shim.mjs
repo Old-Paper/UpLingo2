@@ -341,7 +341,16 @@ export function createChromeShim(profileCfg, deps = {}) {
     });
     ws = sock;
     ws.onmessage = (ev) => {
-      const m = JSON.parse(ev.data);
+      // A malformed or non-JSON frame must never escape this handler: an exception here
+      // would abort the listener and leave every in-flight `waiting` promise pending
+      // forever, which looks like the whole sidecar freezing.
+      let m;
+      try {
+        m = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (!m || typeof m !== 'object') return;
       if (m.id && waiting.has(m.id)) {
         const w = waiting.get(m.id);
         waiting.delete(m.id);
