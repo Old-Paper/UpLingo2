@@ -749,6 +749,26 @@ test('loadConfig and ensureBrandProfile tolerate UTF-8 BOM in config.json (Power
   }
 });
 
+test('a broken config.json names the file instead of surfacing a bare JSON syntax error', () => {
+  // A hand-edited or half-written config used to fail with `Unexpected token } in JSON at
+  // position 812`, which says nothing about which file to open.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inchwise-m13-badjson-'));
+  try {
+    const cfgPath = path.join(dir, 'config.json');
+    fs.writeFileSync(cfgPath, '{ "defaultBrand": "纸巾Paper", ', 'utf8');
+    assert.throws(
+      () => loadConfig(cfgPath, { supportRoot: path.join(dir, 'support') }),
+      (err) => {
+        assert.match(err.message, /配置文件不是合法的 JSON/);
+        assert.ok(err.message.includes(cfgPath), 'the message must name the offending file');
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a malformed CDP frame never wedges the connection: later frames still resolve', async () => {
   // A non-JSON frame used to throw out of `ws.onmessage`. The listener stayed dead, every
   // in-flight `waiting` promise hung until its 180s timeout, and the sidecar looked frozen.

@@ -302,7 +302,12 @@ function nextSyncPort(usedPorts, startPort = 9335) {
 
 function readJsonFile(filePath) {
   const rawText = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-  return JSON.parse(rawText);
+  try {
+    return JSON.parse(rawText);
+  } catch (err) {
+    // A bare `Unexpected token } in JSON at position 812` tells nobody which file to go fix.
+    throw new Error(`配置文件不是合法的 JSON：${filePath}（${err && err.message ? err.message : err}）`);
+  }
 }
 
 export function loadConfig(configPath = process.env.SIDECAR_CONFIG, options = {}) {
