@@ -12,11 +12,128 @@ UpLingo2 是 [Moyang1412/inchwise](https://github.com/Moyang1412/inchwise) 的�
 
 ## 工作副本与上游
 
-- 本地开发分支为 `fork/windows-stabilization`，跟踪 `upstream/main`。上游是 [Moyang1412/inchwise](https://github.com/Moyang1412/inchwise)，基线提交为 `19810fb699ec034efee1a50227ccf7aa8f948c80`，当前已合入上游 `3fde97b`（v1.1.2）。
-- 当前副本的历史从上述基线开始。需要更早的提交或完整历史时，从 `upstream` 补取历史后再操作。
+- **本地只有 `main` 一个分支**，跟踪 `origin/main`（origin 指向 [Old-Paper/UpLingo2](https://github.com/Old-Paper/UpLingo2)）。远端只有 `origin` 与 `upstream` 两个 remote，`upstream` 指向 [Moyang1412/inchwise](https://github.com/Moyang1412/inchwise)。
+- 上游基线为 `3fde97b999dd80cddd8caf5b04c327b4c1e50610`（v1.1.2，2026-12-03），即 `git merge-base main upstream/main` 的当前值。Windows 适配工作最初从 `19810fb` 起步，已在 v1.1.2 合并中一并带入。
+- 本仓库是 shallow clone（历史截至 `2a43bb9`）。需要更早的提交或完整历史时，先 `git fetch --unshallow upstream` 再操作。
 - 开始每次任务先读本指南。Windows 修复在原入口做最小修改，用 `// [FORK-FIX]:` 标注，更新指南并通过验证后作独立的语义化提交。未经用户要求，保持 `macos/` 原生实现。
 - Fork 自定义功能放在 `desktop/src/extensions/<feature-name>/` 和 `desktop/src-tauri/src/extensions/<feature-name>/`，在既有入口用 `// [FORK-EXT]:` 标注挂载点。新增或重构的代码文件最多 300 行。
-- 合并上游时优先保留本仓库的 Windows 进程树与托盘实现。上游在 `a4797cc` 自行实现了一版 Job Object 与托盘菜单（`WindowsJobGuard`、`HubJobRegistry`、`kill_child_tree`、`decide_main_close_action`），与本地 `process_tree` 职责重叠，合并时以上游的 `WindowsJobPolicy` 语义（只有 `login` 脱离 Job）为准，但执行体继续走 `process_tree`。
+- 合并上游的取舍细节见下一节「上游合并规程」，那里的表格是唯一权威来源；本节不再重复。
+
+## 上游合并规程
+
+用户请求「同步上游」时按下述步骤执行，不跳步、不合并到未验证的状态。
+
+### 步骤 1：先建备份分支
+
+```powershell
+git fetch upstream --prune
+git switch -c sync/upstream-<YYYYMMDD> main
+git push -u origin sync/upstream-<YYYYMMDD>
+```
+
+任何一步判断失误、验证失败，都可以 `git switch main` 后删除该分支退回原状。**没有可回滚分支时不要开始合并。**
+
+### 步骤 2：评估范围
+
+```powershell
+git log --oneline main..upstream/main
+git diff --stat main...upstream/main
+```
+
+上游若未推进（`git rev-list --count main..upstream/main` 为 0），直接报告「无更新」并结束，不制造空提交。
+
+### 步骤 3：按取舍表解决冲突
+
+在 `sync/upstream-<YYYYMMDD>` 分支上执行合并，**冲突一律在该分支内解决**：
+
+```powershell
+git merge --no-ff upstream/main
+```
+
+下表按文件归类。**表内没有的文件走第 4 类默认规则。**
+
+**第 1 类 · 必须保留 fork 实现**（上游同名文件一律不动，冲突时取 fork 版本）
+
+| 文件 | 保留理由 |
+| --- | --- |
+| [process_tree.rs](desktop/src-tauri/src/process_tree.rs) | Windows 控制台隐藏与 Job Object 回收的唯一执行体 |
+| [tray/win_popup.rs](desktop/src-tauri/src/tray/win_popup.rs) | 通知区图标坐标 + 显示器 DPI 定位 |
+| [tray/win_theme.rs](desktop/src-tauri/src/tray/win_theme.rs) | `AppsUseLightTheme` 实时切换与重复注册修复 |
+| [domain/shortcuts.ts](desktop/src/domain/shortcuts.ts) | 按平台显示 `Ctrl` / `⌘` |
+| [styles/desktopSystemTheme.ts](desktop/src/styles/desktopSystemTheme.ts) | 系统主题订阅 + 回读 |
+| [sidecar/src/login-window.mjs](sidecar/src/login-window.mjs) | 登录窗口租约与探活标记 |
+| [hooks/usePreloadableLazy.ts](desktop/src/hooks/usePreloadableLazy.ts) | 元素类型恒定的两级结构，避免重挂清空草稿 |
+| [tsconfig.e2e.json](desktop/tsconfig.e2e.json) | e2e 类型检查入口 |
+
+**第 2 类 · 冲突时两侧都保留，按「上游新增 + fork 平台适配」合并**
+
+| 文件 | 合并要点 |
+| --- | --- |
+| [sidecar/mod.rs](desktop/src-tauri/src/sidecar/mod.rs)、[commands/sidecar.rs](desktop/src-tauri/src/commands/sidecar.rs) | 进程启动走 `process_tree`，但对外保留上游 `terminate_active_hub_jobs_blocking` 的调用契约；上游 `WindowsJobGuard` / `HubJobRegistry` / `kill_child_tree` 不引入 |
+| [tray/mod.rs](desktop/src-tauri/src/tray/mod.rs) | 采用上游 `decide_main_close_action` 分支，退出统一走单个 `quit_application`：先 `process_tree::terminate_all_jobs` 再退出 |
+| [media/protocol.rs](desktop/src-tauri/src/media/protocol.rs)、[state/persistence.rs](desktop/src-tauri/src/state/persistence.rs)、[state/backups.rs](desktop/src-tauri/src/state/backups.rs)、[credentials/local_file.rs](desktop/src-tauri/src/credentials/local_file.rs) | 保留 fork 的单句柄读取与同目录暂存 + 重试；上游新增的字段/逻辑一并在其外层追加 |
+| [sidecar/src/platform-rules.json](sidecar/src/platform-rules.json)、[platform-rules.mjs](sidecar/src/platform-rules.mjs) | 保留 8 平台 `loginCheck` 与 `sessionCookieHits`；上游新增平台或字段时合并进同一结构 |
+| [chrome-shim.mjs](sidecar/src/chrome-shim.mjs)、[collectors.mjs](sidecar/src/collectors.mjs)、[hub.mjs](sidecar/src/hub.mjs) | 保留显式导航、租约与登录窗口跳过；上游新命令照常接入 |
+| [BenchmarkVideoStage.tsx](desktop/src/components/benchmark/BenchmarkVideoStage.tsx)、[AppShell.tsx](desktop/src/components/layout/AppShell.tsx) | 采用上游交互，保留 fork 的 `TIMESTAMP_SHORTCUT` 与平台快捷键提示 |
+
+**第 3 类 · 通用缺陷修复，可独立回提上游**
+
+这些缺陷**上游同样存在**，与本分支的 Windows 目标无关。合并时保留 fork 修复；上游若已自行修好，取上游实现并删掉本地那份。
+
+| 文件 | 缺陷 |
+| --- | --- |
+| [gateway/parser.rs](desktop/src-tauri/src/gateway/parser.rs) | B站 `pn * ps` / `pn + 1` 的 i64 溢出 |
+| [gateway/cdn.rs](desktop/src-tauri/src/gateway/cdn.rs) | `&raw[7..]` 多字节 panic；6to4 / Teredo SSRF 绕过 |
+| [ai/asr.rs](desktop/src-tauri/src/ai/asr.rs) | `parse_clock_token_secs` 的 u64 溢出 |
+| [ai/comments.rs](desktop/src-tauri/src/ai/comments.rs) | `keywordLimit` 直传 `Vec::with_capacity` |
+| [e2e/helpers/mockHarness.ts](desktop/e2e/helpers/mockHarness.ts) | 调用不存在的 `nextSeq()` |
+
+**第 4 类 · 默认跟上游走**
+
+前端页面与组件、`__tests__` / `e2e` 用例、`vite.config.ts`、`package.json`、`Cargo.toml`、`ci.yml`、`sidecar/test/*.mjs`（`m16` / `m17` 除外，那是 fork 新增用例）——除非上面几类明确点名，一律取上游版本，再补 fork 新增的用例。
+
+### 步骤 4：停下来问用户的三种情况
+
+不要自己猜，暂停并说明具体文件与两侧差异，等用户回答：
+
+1. 上游重构了第 1 类文件的入口（例如移动了 `process_tree` 的调用点或改了函数签名）
+2. 上游删除了第 2 类文件，或把该功能整体搬到新位置
+3. 冲突涉及 `state.json` v2 协议字段、数据目录路径或凭据存储格式——**任何影响老工作区可打开性的改动**
+
+### 步骤 5：验证清单
+
+全部在仓库根目录跑，任一失败即视为合并未完成。
+
+```powershell
+# Rust
+cargo test --locked --offline --manifest-path desktop/src-tauri/Cargo.toml
+cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+# 前端（两条 tsc 都要跑，e2e 不跑等于没检查）
+cd desktop; npx tsc --noEmit; npx tsc --noEmit -p tsconfig.e2e.json; npm test
+
+# Sidecar
+cd ../sidecar; npm test
+```
+
+- `npm test` 直接裸跑，**不要加 `-- --run`**（重复传参会产生假失败），也不要用 `--reporter=basic`（该 reporter 未安装）。
+- Sidecar 允许 4 项跳过（环境守卫），跳过数变化时说明原因。
+- 涉及托盘、媒体协议或进程树的改动，另按下方「Windows 开发与验证」的实机步骤走一遍。
+
+### 步骤 6：收尾
+
+验证通过后把合并结果送回 `main` 并推送：
+
+```powershell
+git switch main
+git merge --no-ff sync/upstream-<YYYYMMDD> -m "merge: 合入上游 <基线>..<新提交>"
+git push origin main
+```
+
+- 合并提交用 `--no-ff`，保留上游历史边界。
+- 同步更新本文件「工作副本与上游」里的基线提交与版本号。
+- 合并完成后删除 `sync/upstream-<YYYYMMDD>` 分支（本地 + 远端）。
+- 若验证中有项目被判定为「预期内的跳过」或「上游已修」，在合并提交信息里写明，不要只留在对话里。
 
 ## Windows 修复
 
