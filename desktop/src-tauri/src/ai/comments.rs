@@ -405,6 +405,9 @@ impl LocalCommentInsights {
 
         let mut candidates: Vec<(String, usize)> =
             counts.into_iter().filter(|(_, c)| *c >= 2).collect();
+        // `keyword_limit` arrives from the renderer, so it is not a trusted bound: a huge value
+        // would make `Vec::with_capacity` abort with "capacity overflow". The kept list can never
+        // be longer than the candidate list anyway.
         candidates.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| b.0.chars().count().cmp(&a.0.chars().count()))
@@ -412,8 +415,13 @@ impl LocalCommentInsights {
         });
 
         // Suppress shorter CJK n-grams that are strict substrings of an equally frequent longer keyword.
-        let mut kept: Vec<KeywordCount> = Vec::with_capacity(keyword_limit);
+        let mut kept: Vec<KeywordCount> = Vec::with_capacity(keyword_limit.min(candidates.len()));
         for (word, count) in &candidates {
+            // Checked before pushing: `keyword_limit` is a caller-supplied bound, so a limit of 0
+            // must yield no keywords instead of always emitting the first one.
+            if kept.len() >= keyword_limit {
+                break;
+            }
             let is_cjk_sub = word.chars().all(is_cjk_ideograph)
                 && candidates.iter().any(|(other, other_count)| {
                     other != word
@@ -428,9 +436,6 @@ impl LocalCommentInsights {
                 word: word.clone(),
                 count: *count,
             });
-            if kept.len() >= keyword_limit {
-                break;
-            }
         }
 
         let mut asking: Vec<&WorkComment> = all
@@ -511,5 +516,32 @@ mod tests {
             .unwrap()
             .expect("comment file should exist");
         assert_eq!(reloaded.ai_insight, Some(insight));
+    }
+
+    #[test]
+    fn keyword_limit_from_renderer_cannot_overflow_capacity() {
+        let comments: Vec<WorkComment> = (0..3)
+            .map(|i| WorkComment {
+                id: format!("c-{i}"),
+                author: "读者".into(),
+                text: "剪辑节奏很清楚，想要更多案例".into(),
+                time: None,
+                time_approximate: None,
+                time_text: None,
+                likes: Some(1),
+                ip: None,
+                reply_total: None,
+                replies: None,
+            })
+            .collect();
+
+        // A hostile `keywordLimit` used to reach `Vec::with_capacity(usize::MAX)` and abort.
+        let insights = LocalCommentInsights::make(&comments, usize::MAX, usize::MAX);
+        assert!(insights.keywords.len() <= comments.len() * 8);
+        assert!(insights.questions.len() <= comments.len());
+
+        let zero = LocalCommentInsights::make(&comments, 0, 0);
+        assert!(zero.keywords.is_empty());
+        assert!(zero.questions.is_empty());
     }
 }

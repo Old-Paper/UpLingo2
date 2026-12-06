@@ -19,6 +19,13 @@ pub struct BrandCommentInsightsDto {
     pub works: usize,
 }
 
+/// Upper bound for the renderer-supplied keyword/question limits.
+const MAX_COMMENT_INSIGHT_LIMIT: usize = 50;
+
+fn clamp_insight_limit(raw: Option<usize>, default_limit: usize) -> usize {
+    raw.unwrap_or(default_limit).min(MAX_COMMENT_INSIGHT_LIMIT)
+}
+
 fn benchmark_input_matches(
     snapshot: &(String, String, String),
     current: Option<(&str, &str, &str)>,
@@ -57,10 +64,12 @@ pub fn analyze_work_comments_local(
     if file.comments.is_empty() {
         return Ok(None);
     }
+    // Both limits come straight from the renderer, so they are clamped to a sane bound instead of
+    // being trusted: an unbounded value would let the renderer ask for a huge allocation.
     Ok(Some(LocalCommentInsights::make(
         &file.comments,
-        keyword_limit.unwrap_or(8),
-        question_limit.unwrap_or(5),
+        clamp_insight_limit(keyword_limit, 8),
+        clamp_insight_limit(question_limit, 5),
     )))
 }
 
@@ -372,7 +381,18 @@ pub async fn analyze_benchmark_structure<R: tauri::Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use super::benchmark_input_matches;
+    use super::{benchmark_input_matches, clamp_insight_limit, MAX_COMMENT_INSIGHT_LIMIT};
+
+    #[test]
+    fn renderer_supplied_comment_limits_are_clamped() {
+        assert_eq!(clamp_insight_limit(None, 8), 8);
+        assert_eq!(clamp_insight_limit(Some(3), 8), 3);
+        assert_eq!(clamp_insight_limit(Some(0), 8), 0);
+        assert_eq!(
+            clamp_insight_limit(Some(usize::MAX), 8),
+            MAX_COMMENT_INSIGHT_LIMIT
+        );
+    }
 
     #[test]
     fn benchmark_input_fingerprint_rejects_changed_or_deleted_video() {
