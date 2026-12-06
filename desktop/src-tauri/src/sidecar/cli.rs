@@ -2,9 +2,9 @@ use crate::media::{ImageFolder, RemoteImageCache};
 use crate::state::numeric::{format_iso_utc_seconds, ChineseNumberParser, MetricCeiling};
 use crate::state::{
     is_platform_without_public_plays, local_civil_day, normalize_platform_name,
-    parse_snapshot_time, AccountCsvMapping, AccountRecord, AccountSnapshotRecord,
-    AccountSnapshotStatus, CachedFollowerWork, DelimitedTable, RecordSnapshotParams,
-    WorkspaceStore,
+    parse_snapshot_payload, parse_snapshot_time, AccountCsvMapping, AccountRecord,
+    AccountSnapshotRecord, AccountSnapshotStatus, CachedFollowerWork, DelimitedTable,
+    RecordSnapshotParams, SnapshotPayloadOptions, WorkspaceStore,
 };
 use crate::AppPaths;
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
@@ -682,12 +682,6 @@ fn match_header_alias(headers: &[String], aliases: &[&str]) -> Option<String> {
 }
 
 fn run_account_import(args: &[String], is_dry_run: bool, store: &mut WorkspaceStore) -> i32 {
-    let Some(account_id) = flag_value("--account", args).filter(|s| !s.trim().is_empty()) else {
-        return cli_failure("缺少必填参数 --account <id>");
-    };
-    let Some(account) = store.state().find_account(&account_id) else {
-        return cli_failure(&format!("账号不存在：{account_id}"));
-    };
     let Some(file_path) = flag_value("--file", args).filter(|s| !s.trim().is_empty()) else {
         return cli_failure("缺少必填参数 --file <路径>");
     };
@@ -696,33 +690,53 @@ fn run_account_import(args: &[String], is_dry_run: bool, store: &mut WorkspaceSt
         Err(err) => return cli_failure(&format!("读取导入文件失败：{err}")),
     };
 
+    // `--source` is documented as an override for both formats; validate it once up front so a
+    // typo fails before anything is written.
+    let source_override = match flag_value("--source", args)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(src) => {
+            let check = if src.starts_with("browser:") {
+                validate_browser_source(&src)
+            } else if src.starts_with("agent:") {
+                validate_agent_source(&src)
+            } else {
+                Err(format!(
+                    "--source 必须以 browser: 或 agent: 开头，当前为「{src}」"
+                ))
+            };
+            if let Err(err) = check {
+                return cli_failure(&err);
+            }
+            Some(src)
+        }
+        None => None,
+    };
+
+    let default_account = flag_value("--account", args).filter(|s| !s.trim().is_empty());
+
+    if is_json_import_file(&file_path, &raw_text) {
+        return run_account_import_json(
+            &raw_text,
+            default_account.as_deref(),
+            source_override.as_deref(),
+            is_dry_run,
+            store,
+        );
+    }
+
+    let Some(account_id) = default_account else {
+        return cli_failure("导入 CSV 时缺少必填参数 --account <id>");
+    };
+    let Some(account) = store.state().find_account(&account_id) else {
+        return cli_failure(&format!("账号不存在：{account_id}"));
+    };
+
     let mapping = if let Some(raw_mapping) = flag_value("--mapping", args) {
-        let parsed: Value = match serde_json::from_str(&raw_mapping) {
-            Ok(v) => v,
-            Err(err) => return cli_failure(&format!("解析 --mapping JSON 失败：{err}")),
-        };
-        let get_str = |camel: &str, snake: &str| -> String {
-            parsed
-                .get(camel)
-                .or_else(|| parsed.get(snake))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-        AccountCsvMapping {
-            name: {
-                let n = get_str("name", "name");
-                if n.is_empty() { "cli-custom".to_string() } else { n }
-            },
-            platform: {
-                let p = get_str("platform", "platform");
-                if p.is_empty() { account.platform } else { p }
-            },
-            date_column: get_str("dateColumn", "date_column"),
-            followers_column: get_str("followersColumn", "followers_column"),
-            views_column: get_str("viewsColumn", "views_column"),
-            likes_column: get_str("likesColumn", "likes_column"),
-            works_column: get_str("worksColumn", "works_column"),
+        match resolve_csv_mapping(&raw_mapping, &account.platform, store) {
+            Ok(m) => m,
+            Err(err) => return cli_failure(&err),
         }
     } else {
         let table = match DelimitedTable::parse(&raw_text, None) {
@@ -769,7 +783,7 @@ fn run_account_import(args: &[String], is_dry_run: bool, store: &mut WorkspaceSt
             &account_id,
             &mapping,
             file_name,
-            None,
+            source_override.as_deref(),
             None,
             Utc::now(),
         ) {
@@ -789,6 +803,205 @@ fn run_account_import(args: &[String], is_dry_run: bool, store: &mut WorkspaceSt
     });
     print_json_value(&payload);
     0
+}
+
+/// JSON payloads are recognised by extension, falling back to the first non-blank character so a
+/// `.txt` holding the documented payload still imports instead of being parsed as a one-column CSV.
+fn is_json_import_file(file_path: &str, raw_text: &str) -> bool {
+    let ext = Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("json")) {
+        return true;
+    }
+    if matches!(ext.as_deref(), Some("csv" | "tsv")) {
+        return false;
+    }
+    matches!(
+        raw_text.trim_start_matches('\u{FEFF}').trim_start().chars().next(),
+        Some('{') | Some('[')
+    )
+}
+
+fn run_account_import_json(
+    raw_text: &str,
+    default_account_id: Option<&str>,
+    source_override: Option<&str>,
+    is_dry_run: bool,
+    store: &mut WorkspaceStore,
+) -> i32 {
+    let val: Value = match serde_json::from_str(raw_text) {
+        Ok(v) => v,
+        Err(err) => return cli_failure(&format!("JSON 解析失败：{err}")),
+    };
+
+    let opts = SnapshotPayloadOptions {
+        default_account_id,
+        source_override,
+        // The CLI may write browser: captures too, mirroring `account snapshot add`.
+        require_agent_source: false,
+        // Let `record_account_snapshot` infer pending (agent:) vs active (browser:) so an override
+        // cannot silently promote an agent payload into live data.
+        status_override: None,
+    };
+    let items = match parse_snapshot_payload(store.state(), &val, &opts) {
+        Ok(items) => items,
+        Err(err) => return cli_failure(&err),
+    };
+
+    let mut will_insert = Vec::new();
+    let mut will_overwrite = Vec::new();
+    for item in &items {
+        let entry = json!({
+            "accountId": item.account_id,
+            "date": item.date,
+            "followers": item.followers,
+            "views": item.views,
+            "likes": item.likes,
+            "works": item.works,
+            "source": item.source,
+        });
+        if find_active_snapshot(store, &item.account_id, &item.date).is_some() {
+            will_overwrite.push(entry);
+        } else {
+            will_insert.push(entry);
+        }
+    }
+
+    if is_dry_run {
+        let payload = json!({
+            "ok": true,
+            "dryRun": true,
+            "format": "json",
+            "importedCount": 0,
+            "willInsert": will_insert,
+            "willOverwrite": will_overwrite,
+        });
+        print_json_value(&payload);
+        return 0;
+    }
+
+    let mut imported = 0usize;
+    for item in items {
+        match store.record_account_snapshot(item, Utc::now()) {
+            Ok(_) => imported += 1,
+            Err(err) => return cli_failure(&err.to_string()),
+        }
+    }
+
+    let payload = json!({
+        "ok": true,
+        "dryRun": false,
+        "format": "json",
+        "importedCount": imported,
+        "willInsert": will_insert,
+        "willOverwrite": will_overwrite,
+    });
+    print_json_value(&payload);
+    0
+}
+
+fn find_active_snapshot(
+    store: &WorkspaceStore,
+    account_id: &str,
+    date: &str,
+) -> Option<AccountSnapshotRecord> {
+    store.state().account_snapshots().into_iter().find(|s| {
+        s.account_id == account_id
+            && s.date == date
+            && s.status == AccountSnapshotStatus::Active
+    })
+}
+
+/// Resolves the `--mapping` argument into a concrete CSV column mapping.
+///
+/// The documented form is the *name* of a mapping template saved from the workspace
+/// ("导入账号数据 CSV…"), e.g. `--mapping "B站导出默认映射"`. Inline JSON is also accepted so
+/// one-off automation does not need to save a template first. A bare name is matched
+/// case-insensitively against `accountCsvMappings`; when several templates share the name the
+/// one whose platform matches the target account wins, otherwise it is reported as ambiguous
+/// instead of silently importing with someone else's columns.
+fn resolve_csv_mapping(
+    raw: &str,
+    account_platform: &str,
+    store: &WorkspaceStore,
+) -> Result<AccountCsvMapping, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--mapping 不能为空：请给出已保存的映射名称，或一段 JSON 映射".into());
+    }
+
+    if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed)
+            .map_err(|err| format!("解析 --mapping JSON 失败：{err}"))?;
+        if !parsed.is_object() {
+            return Err("--mapping JSON 必须是一个对象".into());
+        }
+        let get_str = |camel: &str, snake: &str| -> String {
+            parsed
+                .get(camel)
+                .or_else(|| parsed.get(snake))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let name = get_str("name", "name");
+        let platform = get_str("platform", "platform");
+        return Ok(AccountCsvMapping {
+            name: if name.is_empty() { "cli-custom".to_string() } else { name },
+            platform: if platform.is_empty() {
+                account_platform.to_string()
+            } else {
+                platform
+            },
+            date_column: get_str("dateColumn", "date_column"),
+            followers_column: get_str("followersColumn", "followers_column"),
+            views_column: get_str("viewsColumn", "views_column"),
+            likes_column: get_str("likesColumn", "likes_column"),
+            works_column: get_str("worksColumn", "works_column"),
+        });
+    }
+
+    let wanted = trimmed.to_lowercase();
+    let platform_norm = normalize_platform_name(account_platform);
+    let matches: Vec<AccountCsvMapping> = store
+        .state()
+        .account_csv_mappings()
+        .into_iter()
+        .filter(|m| m.name.trim().to_lowercase() == wanted)
+        .collect();
+
+    if matches.is_empty() {
+        let saved: Vec<String> = store
+            .state()
+            .account_csv_mappings()
+            .into_iter()
+            .map(|m| format!("{}（{}）", m.name, m.platform))
+            .collect();
+        let hint = if saved.is_empty() {
+            "当前还没有保存任何映射模板，请先在工作台「导入账号数据 CSV…」里保存一套".to_string()
+        } else {
+            format!("已保存的映射：{}", saved.join("、"))
+        };
+        return Err(format!("找不到名为「{trimmed}」的 CSV 映射模板。{hint}"));
+    }
+
+    if let Some(exact) = matches
+        .iter()
+        .find(|m| normalize_platform_name(&m.platform) == platform_norm)
+    {
+        return Ok(exact.clone());
+    }
+    if matches.len() == 1 {
+        return Ok(matches[0].clone());
+    }
+    let platforms: Vec<&str> = matches.iter().map(|m| m.platform.as_str()).collect();
+    Err(format!(
+        "映射模板「{trimmed}」在多个平台下都存在（{}），请先用 --mapping 指定平台或改用 JSON 映射",
+        platforms.join("、")
+    ))
 }
 
 fn run_snapshot_add(args: &[String], is_dry_run: bool, store: &mut WorkspaceStore) -> i32 {

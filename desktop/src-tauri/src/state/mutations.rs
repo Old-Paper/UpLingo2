@@ -2162,8 +2162,135 @@ impl WorkspaceStore {
         }
         Ok(pending)
     }
+}
 
-    pub fn scan_agent_inbox(&mut self, now: DateTime<Utc>) -> Result<AgentInboxScanReport, StateError> {
+/// Caller-supplied defaults applied on top of an agent snapshot payload.
+pub struct SnapshotPayloadOptions<'a> {
+    /// Account to use when an entry omits `accountId` / `account` (`--account` on the CLI).
+    pub default_account_id: Option<&'a str>,
+    /// Forces the source for every entry, overriding what the payload says (`--source` on the CLI).
+    pub source_override: Option<&'a str>,
+    /// The inbox only ever accepts `agent:` sources; the CLI also accepts `browser:`.
+    pub require_agent_source: bool,
+    /// Overrides the status that `record_account_snapshot` would otherwise infer from the source.
+    pub status_override: Option<AccountSnapshotStatus>,
+}
+
+impl<'a> Default for SnapshotPayloadOptions<'a> {
+    fn default() -> Self {
+        Self {
+            default_account_id: None,
+            source_override: None,
+            require_agent_source: true,
+            status_override: Some(AccountSnapshotStatus::Pending),
+        }
+    }
+}
+
+/// Parses the documented agent payload shapes (batch object with `snapshots`, single object, or a
+/// bare array) into validated snapshot params. Shared by the inbox scanner and `account import` so
+/// both accept exactly the same JSON and report the same errors.
+pub fn parse_snapshot_payload(
+    state: &WorkspaceState,
+    val: &Value,
+    opts: &SnapshotPayloadOptions<'_>,
+) -> Result<Vec<RecordSnapshotParams>, String> {
+    let (top_source, top_submitted, items): (Option<&str>, Option<&str>, Vec<&Value>) = match val {
+        Value::Array(arr) => (None, None, arr.iter().collect()),
+        Value::Object(obj) => {
+            match obj.get("snapshots").and_then(|v| v.as_array()) {
+                Some(arr) => (
+                    obj.get("source").and_then(|v| v.as_str()),
+                    obj.get("submittedAt").and_then(|v| v.as_str()),
+                    arr.iter().collect(),
+                ),
+                // A single-snapshot object is the documented "方式 B" shape.
+                None => (None, None, vec![val]),
+            }
+        }
+        _ => return Err("顶层必须为对象或数组".into()),
+    };
+    if items.is_empty() {
+        return Err("没有可导入的快照条目".into());
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "快照条目必须为对象".to_string())?;
+        let account_id = obj
+            .get("accountId")
+            .or_else(|| obj.get("account"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(opts.default_account_id)
+            .ok_or_else(|| "缺少 accountId".to_string())?;
+        if state.find_account(account_id).is_none() {
+            return Err(format!("未知账号：{account_id}"));
+        }
+        let src = opts
+            .source_override
+            .or_else(|| {
+                obj.get("source")
+                    .and_then(|v| v.as_str())
+                    .or(top_source)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "缺少 source".to_string())?;
+        if opts.require_agent_source {
+            if !src.starts_with("agent:") || src["agent:".len()..].trim().is_empty() {
+                return Err(format!("source 必须以 agent: 开头：{src}"));
+            }
+        } else if !src.starts_with("agent:") && !src.starts_with("browser:") {
+            return Err(format!("source 必须以 agent: 或 browser: 开头：{src}"));
+        }
+        let date_raw = obj
+            .get("date")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "缺少 date".to_string())?;
+        let date = ChineseNumberParser::normalize_date(date_raw)?;
+        let followers = ChineseNumberParser::parse_json_int(obj.get("followers"), "粉丝数", true)?
+            .ok_or_else(|| "缺少粉丝数".to_string())?;
+        let views = ChineseNumberParser::parse_json_int(obj.get("views"), "播放", false)?;
+        let likes = ChineseNumberParser::parse_json_int(obj.get("likes"), "点赞", false)?;
+        let works = ChineseNumberParser::parse_json_int(obj.get("works"), "作品", false)?;
+        let submitted_at = obj
+            .get("submittedAt")
+            .and_then(|v| v.as_str())
+            .or(top_submitted)
+            .map(ToString::to_string);
+        let submitted_by = obj
+            .get("submittedBy")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let captured_at = obj
+            .get("capturedAt")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+
+        out.push(RecordSnapshotParams {
+            account_id: account_id.to_string(),
+            date,
+            followers,
+            views,
+            likes,
+            works,
+            source: src.to_string(),
+            captured_at,
+            status_override: opts.status_override,
+            submitted_by,
+            submitted_at,
+            replace_snapshot_id: None,
+        });
+    }
+    Ok(out)
+}
+
+impl WorkspaceStore {
+pub fn scan_agent_inbox(&mut self, now: DateTime<Utc>) -> Result<AgentInboxScanReport, StateError> {
         let inbox_dir = self.paths.root_dir.join("inbox").join("accounts");
         if !inbox_dir.exists() {
             return Ok(AgentInboxScanReport {
@@ -2231,100 +2358,7 @@ impl WorkspaceStore {
                 let bytes = std::fs::read(&path).map_err(|e| format!("读取失败：{e}"))?;
                 let val: Value =
                     serde_json::from_slice(&bytes).map_err(|e| format!("JSON 解析失败：{e}"))?;
-                let (top_source, top_submitted, items): (
-                    Option<String>,
-                    Option<String>,
-                    Vec<Value>,
-                ) = match val {
-                    Value::Array(arr) => (None, None, arr),
-                    Value::Object(mut obj) => {
-                        if let Some(arr) = obj.remove("snapshots").and_then(|v| v.as_array().cloned())
-                        {
-                            let s = obj
-                                .get("source")
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string);
-                            let sub = obj
-                                .get("submittedAt")
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string);
-                            (s, sub, arr)
-                        } else {
-                            (None, None, vec![Value::Object(obj)])
-                        }
-                    }
-                    _ => return Err("顶层必须为对象或数组".into()),
-                };
-
-                let mut out = Vec::new();
-                for item in items {
-                    let obj = item
-                        .as_object()
-                        .ok_or_else(|| "快照条目必须为对象".to_string())?;
-                    let account_id = obj
-                        .get("accountId")
-                        .or_else(|| obj.get("account"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| "缺少 accountId".to_string())?;
-                    if self.state.find_account(account_id).is_none() {
-                        return Err(format!("未知账号：{account_id}"));
-                    }
-                    let src = obj
-                        .get("source")
-                        .and_then(|v| v.as_str())
-                        .or(top_source.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| "缺少 source".to_string())?;
-                    if !src.starts_with("agent:") || src["agent:".len()..].trim().is_empty() {
-                        return Err(format!("source 必须以 agent: 开头：{src}"));
-                    }
-                    let date_raw = obj
-                        .get("date")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "缺少 date".to_string())?;
-                    let date = ChineseNumberParser::normalize_date(date_raw)?;
-                    let followers =
-                        ChineseNumberParser::parse_json_int(obj.get("followers"), "粉丝数", true)?
-                            .ok_or_else(|| "缺少粉丝数".to_string())?;
-                    let views =
-                        ChineseNumberParser::parse_json_int(obj.get("views"), "播放", false)?;
-                    let likes =
-                        ChineseNumberParser::parse_json_int(obj.get("likes"), "点赞", false)?;
-                    let works =
-                        ChineseNumberParser::parse_json_int(obj.get("works"), "作品", false)?;
-                    let submitted_at = obj
-                        .get("submittedAt")
-                        .and_then(|v| v.as_str())
-                        .or(top_submitted.as_deref())
-                        .map(ToString::to_string);
-                    let submitted_by = obj
-                        .get("submittedBy")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string);
-                    let captured_at = obj
-                        .get("capturedAt")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string);
-
-                    out.push(RecordSnapshotParams {
-                        account_id: account_id.to_string(),
-                        date,
-                        followers,
-                        views,
-                        likes,
-                        works,
-                        source: src.to_string(),
-                        captured_at,
-                        status_override: Some(AccountSnapshotStatus::Pending),
-                        submitted_by,
-                        submitted_at,
-                        replace_snapshot_id: None,
-                    });
-                }
-                Ok(out)
+                parse_snapshot_payload(&self.state, &val, &SnapshotPayloadOptions::default())
             })();
 
             match parse_res {
