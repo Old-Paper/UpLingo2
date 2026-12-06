@@ -1740,7 +1740,7 @@ export function BenchmarkVideoStage({
                   }}
                   data-testid="benchmark-insert-timestamp-btn"
                 >
-                  插时间码 {TIMESTAMP_SHORTCUT}
+                  插时间码
                 </SketchButton>
 
                 {/* Shortcuts Disclosure [?] */}
