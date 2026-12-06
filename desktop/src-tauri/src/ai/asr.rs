@@ -416,6 +416,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+#[allow(clippy::needless_bool)] // The early `return false` keeps the symlink guard next to the chmod it protects.
 fn ensure_safe_asr_cache_dir(cache_dir: &Path) -> bool {
     if cache_dir.as_os_str().is_empty() {
         return false;
@@ -426,6 +427,8 @@ fn ensure_safe_asr_cache_dir(cache_dir: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(cache_dir) else {
         return false;
     };
+    // Checked before the chmod below: `set_permissions` follows symlinks, so tightening a
+    // linked path would change the target instead of this cache directory.
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return false;
     }

@@ -211,7 +211,7 @@ pub fn parse_doctor_platform_states(output: &str) -> Vec<SidecarPlatformHealthDt
         } else if rhs_trim.contains('❌') {
             (false, false, rhs_trim.replace('❌', "").trim().to_string())
         } else if rhs_trim.contains('⚠') {
-            let d = rhs_trim.replace('⚠', "").replace('\u{fe0f}', "").trim().to_string();
+            let d = rhs_trim.replace(['⚠', '\u{fe0f}'], "").trim().to_string();
             (false, true, d)
         } else if rhs_trim.starts_with("已登录") {
             (true, false, rhs_trim.to_string())
