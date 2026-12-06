@@ -748,18 +748,26 @@ async fn prop_bug3_inflight_refresh_rejects_commit_across_all_identity_mutations
         .await
     });
     entered.notified().await;
-    // While refresh is mid-flight, exclusive write barrier is available because no read guard
-    // spans the external request.
-    let write_guard = workspace_refresh_barrier()
-        .try_write_owned()
-        .expect("restore_backup write barrier must not block on network I/O");
+    // While refresh is mid-flight, the exclusive write barrier is obtainable because no read
+    // guard spans the external request. `WORKSPACE_REFRESH_BARRIER` is process-global, so a
+    // sibling test in this binary may hold a transient guard at the same instant; a bounded
+    // wait still fails loudly on a genuinely leaked guard while tolerating that harmless overlap.
+    let write_guard = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        workspace_refresh_barrier().write_owned(),
+    )
+    .await
+    .expect("restore_backup write barrier must not block on network I/O");
     drop(write_guard);
     proceed.notify_one();
     assert!(refresh_task.await.unwrap().is_ok());
-    // Once refresh finishes, exclusive write barrier succeeds immediately
-    let _write_guard = workspace_refresh_barrier()
-        .try_write_owned()
-        .expect("write barrier must be free after refresh completes");
+    // Once refresh finishes, the exclusive write barrier is obtainable again.
+    let _write_guard = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        workspace_refresh_barrier().write_owned(),
+    )
+    .await
+    .expect("write barrier must be free after refresh completes");
 }
 
 // ============================================================================

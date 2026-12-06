@@ -554,13 +554,16 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
       input: { accountId: accB.id, date: today, followers: 14500, source: 'manual' },
     });
 
+    // The active snapshot above was stamped with the wall clock. A fixed `${today}T18:00:00Z`
+    // would look *older* than it on a UTC runner after 18:00, turning this pending row into a
+    // conflict row (force-approve) and hiding the plain approve button the test clicks.
     bridge.queueAgentInboxBatch(
       [
         {
           accountId: accB.id,
           date: today,
           followers: 14900,
-          capturedAt: `${today}T18:00:00Z`,
+          capturedAt: new Date(Date.now() + 60_000).toISOString(),
           source: 'agent:browser',
           submittedBy: 'sidecar',
         },
