@@ -1,12 +1,18 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
+import { onAbort } from './abort.mjs';
 import { ALL_PLATFORMS, LOGIN_PAGES, SLUG_TO_CN, ensureBrandProfile, loadConfig, resolveBrandProfile } from './config.mjs';
 import { openSidecarDB } from './db.mjs';
 import { ChromeDriver, sleep } from './driver.mjs';
 import { createNotifier } from './feishu.mjs';
 import { accountPlatforms, fetchInchwiseAccounts, resolveTargetBrand } from './inchwise-bridge.mjs';
+import { clearLoginWindow, loginWindowActive, loginWindowMs, markLoginWindow } from './login-window.mjs';
 
-export function createHub({ config = loadConfig(), db = openSidecarDB(), createDriver, notify, fetchAccounts } = {}) {
+/// How long 登录 waits for a running collect/comments job to release the brand's Chrome before giving up.
+/// Kept under the app's 45s login timeout, so waiting here still ends with a message instead of a killed process.
+const LOGIN_LEASE_WAIT_MS = 30 * 1000;
+
+export function createHub({ config = loadConfig(), db = openSidecarDB(), createDriver, notify, fetchAccounts, loginWindowCheck = loginWindowActive } = {}) {
   const sendNote = notify || createNotifier(config);
   const drvFactory = createDriver || ((profileCfg) => new ChromeDriver(config, profileCfg));
   const loadAccounts = fetchAccounts || (() => fetchInchwiseAccounts(config));
@@ -44,6 +50,13 @@ export function createHub({ config = loadConfig(), db = openSidecarDB(), createD
       console.log(`[${profile.brand}:${profile.chromePort}]\n${text}`);
       return { brand: profile.brand, profile, ok: true, bad: [], lines: [text], platforms: [] };
     }
+    // A sign-in window is live: its Chrome is the user's. 体检 opens its own tabs in that same window (cookies are
+    // read browser-wide), so it waits for the sign-in to be over rather than disturb the page being signed in on.
+    if (await loginWindowCheck(db, profile)) {
+      const text = `「${profile.brand}」正在登录，这次没有检查登录，免得把登录页顶掉。`;
+      console.log(`[${profile.brand}:${profile.chromePort}]\n${text}`);
+      return { brand: profile.brand, profile, ok: true, bad: [], lines: [text], platforms: [], skipped: 'login_window' };
+    }
     const drv = drvFactory({ ...profile, chromeBin: config.chromeBin });
     try {
       await drv.ensure();
@@ -74,10 +87,37 @@ export function createHub({ config = loadConfig(), db = openSidecarDB(), createD
       return result;
     }
     const drv = drvFactory({ ...profile, chromeBin: config.chromeBin });
-    await drv.openForLogin(scope.platforms.map((id) => LOGIN_PAGES[id]));
+    // Take the brand's Chrome in turn: a collect or comments run already driving it would have its tabs in the same
+    // window, and its cleanup would close the window we are about to open. The user just clicked 登录, so wait for
+    // a running job to finish instead of refusing: a collect run takes a few seconds to a minute.
+    const windowMs = loginWindowMs(config);
+    const leaseOwner = `login:${process.pid}:${Date.now()}`;
+    const deadline = Date.now() + LOGIN_LEASE_WAIT_MS;
+    while (db.acquireLease && !db.acquireLease(profile.key, leaseOwner, windowMs)) {
+      if (Date.now() >= deadline) {
+        throw new Error(`品牌「${profile.brand}」的专用 Chrome 正在被采集或拉评论的任务使用，等它跑完再点登录`);
+      }
+      await sleep(500);
+    }
+    const forgetLease = onAbort(() => db.releaseLease?.(profile.key, leaseOwner));
+    try {
+      // A sign-in window is live until this moment: unattended runs (collect / comments / doctor) that start
+      // meanwhile must neither share this Chrome's tabs nor close it, or the page the user is signing in on
+      // disappears and the window comes back showing whatever the other run opened first (B站, typically).
+      markLoginWindow(db, profile.key, Date.now() + windowMs);
+      await drv.openForLogin(scope.platforms.map((id) => LOGIN_PAGES[id]));
+    } catch (err) {
+      // No page was opened, so nothing is being signed in on: don't block collecting for the next few minutes.
+      clearLoginWindow(db, profile.key);
+      throw err;
+    } finally {
+      // Not `shutdownIfStarted`: the browser stays up on purpose so the user can finish signing in.
+      await drv.close();
+      db.releaseLease?.(profile.key, leaseOwner);
+      forgetLease();
+    }
     const names = scope.platforms.map((id) => SLUG_TO_CN[id]).join('、');
     console.log(`已在品牌「${profile.brand}」专用 Chrome（端口 ${profile.chromePort}）打开 ${names} 的登录页，只开积微里录入了账号的平台`);
-    await drv.close();
     return result;
   }
 

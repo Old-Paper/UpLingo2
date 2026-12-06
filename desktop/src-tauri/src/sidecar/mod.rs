@@ -1302,7 +1302,17 @@ pub fn parse_collect_report(output: &str) -> Option<CollectReportSummary> {
             continue;
         }
         if let Some(skipped) = result.get("skipped").and_then(|v| v.as_str()) {
-            problems.push(format!("{brand}：{skipped}"));
+            // The sidecar explains the skip in its own words when it can (`note`); fall back to the code.
+            let note = result
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (skipped, note) {
+                (_, Some(text)) => problems.push(text.to_string()),
+                ("login_window", None) => problems.push(format!("{brand}：正在登录，这次没有采集")),
+                _ => problems.push(format!("{brand}：{skipped}")),
+            }
             continue;
         }
         let Some(followers) = result.get("followers").and_then(|v| v.as_object()) else {
@@ -1541,8 +1551,25 @@ pub fn terminate_active_hub_jobs_blocking() {
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_windows_verbatim, WindowsJobPolicy};
+    use super::{parse_collect_report, strip_windows_verbatim, WindowsJobPolicy};
     use std::path::{Path, PathBuf};
+
+    /// A collect run that stands down for a live 登录 window must reach the user in the sidecar's own words, not as
+    /// a bare machine code like `login_window`.
+    #[test]
+    fn parse_collect_report_surfaces_the_login_window_note_verbatim() {
+        let note = "「纸巾Paper」正在登录，这次没有采集，免得把登录页顶掉";
+        let output = format!(
+            r#"{{"纸巾Paper":{{"brand":"纸巾Paper","accountBrand":"纸巾Paper","platforms":["bilibili","youtube"],"skipped":"login_window","note":"{note}","followers":{{}}}}}}"#
+        );
+        let report = parse_collect_report(&output).expect("report parses");
+        assert_eq!(report.problems, vec![note.to_string()]);
+
+        // Without a note the code still reads as a sentence rather than leaking the raw token.
+        let bare = r#"{"莫扬Moyang":{"brand":"莫扬Moyang","accountBrand":"莫扬Moyang","skipped":"login_window","followers":{}}}"#;
+        let bare_report = parse_collect_report(bare).expect("report parses");
+        assert_eq!(bare_report.problems, vec!["莫扬Moyang：正在登录，这次没有采集".to_string()]);
+    }
 
     #[test]
     fn strip_windows_verbatim_strips_drive_and_unc_prefixes() {

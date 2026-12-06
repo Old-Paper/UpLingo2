@@ -342,8 +342,10 @@ export class ChromeDriver {
   }
 
   /// Quits the Chrome only if this run started it (see chrome-shim `shutdownIfLaunched`).
-  async shutdownIfStarted() {
-    if (this.shim.shutdownIfLaunched) await this.shim.shutdownIfLaunched();
-    else this.shim.closeConnection();
+  /// `force: false` leaves it running while `shouldKeepAlive()` says a sign-in window is live.
+  async shutdownIfStarted({ force = true, shouldKeepAlive = null } = {}) {
+    if (this.shim.shutdownIfLaunched) return this.shim.shutdownIfLaunched({ force, shouldKeepAlive });
+    this.shim.closeConnection();
+    return true;
   }
 }

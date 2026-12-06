@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { ALL_PLATFORMS, loadConfig } from '../src/config.mjs';
 import { collectBrandTelemetry } from '../src/collectors.mjs';
+import { collectComments } from '../src/comments.mjs';
 import { accountPlatforms, matchAccountId, platformSlug } from '../src/inchwise-bridge.mjs';
 import { openSidecarDB } from '../src/db.mjs';
 import { createHub } from '../src/hub.mjs';
@@ -29,6 +30,10 @@ test('platform names match the way the app spells them, and a brand covers only 
   assert.deepEqual(accountPlatforms(accounts, '没有的品牌'), []);
 });
 
+// These tests exercise the marker itself, not port liveness (covered separately in m17): a bare marker reads as a
+// live sign-in, which is what the app sees while the browser it opened is still up.
+const markerOnly = (store, profile) => Boolean(store.loginKeepAliveActive?.(profile.key));
+
 function hubWith(fetchAccounts) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'inchwise-m6-'));
   const opened = [];
@@ -39,6 +44,7 @@ function hubWith(fetchAccounts) {
     db,
     notify: async () => {},
     fetchAccounts,
+    loginWindowCheck: markerOnly,
     createDriver: () => ({
       async ensure() {},
       async openForLogin(urls) { opened.push(...urls); },
@@ -46,7 +52,7 @@ function hubWith(fetchAccounts) {
       async close() {},
     }),
   });
-  return { hub, opened, checked, done: () => { db.close(); fs.rmSync(tmp, { recursive: true, force: true }); } };
+  return { hub, db, opened, checked, done: () => { db.close(); fs.rmSync(tmp, { recursive: true, force: true }); } };
 }
 
 test('登录 and 登录体检 open only the platforms the brand has accounts on', async () => {
@@ -56,9 +62,17 @@ test('登录 and 登录体检 open only the platforms the brand has accounts on'
     assert.deepEqual(res.platforms, ['bilibili', 'youtube']);
     assert.equal(h.opened.length, 2);
     assert.ok(h.opened.some((u) => u.includes('bilibili.com')) && h.opened.some((u) => u.includes('youtube.com')));
+    // 体检 right after 登录 is exactly the case the fix guards: the sign-in window is still live, so it stands down
+    // instead of opening its own tabs in that window.
     const doc = await h.hub.doctor({ brand: '莫扬' });
+    assert.equal(doc.skipped, 'login_window');
+    assert.deepEqual(h.checked, []);
+    assert.match(doc.lines[0], /正在登录/);
+    // Once the window closes, 体检 covers the same platforms 登录 opened.
+    h.db.setLoginKeepAlive('moyang', 0);
+    const doc2 = await h.hub.doctor({ brand: '莫扬' });
     assert.deepEqual(h.checked, ['bilibili', 'youtube']);
-    assert.equal(doc.lines.length, 2);
+    assert.equal(doc2.lines.length, 2);
   } finally { h.done(); }
 });
 
@@ -90,6 +104,55 @@ test('登录 with only opens strictly the requested single platform and handles 
     const notOwned = await h.hub.login({ brand: '莫扬', targetBrand: '莫扬Moyang', only: ['channels'] });
     assert.deepEqual(notOwned.platforms, []);
     assert.equal(h.opened.length, 0);
+  } finally { h.done(); }
+});
+
+test('a live 登录 window keeps unattended runs out of the brand Chrome, so they cannot replace the page', async () => {
+  // The bug: opening the YouTube login page came back showing B站. 登录 never took the brand's Chrome lease and
+  // never marked the window as live, so a collect/体检 run starting meanwhile opened its own tabs in that same
+  // window and then closed it. Guard both halves.
+  const h = hubWith(() => accounts);
+  try {
+    // Before any 登录 there is no live window: collecting proceeds normally.
+    assert.equal(h.db.loginKeepAliveActive('moyang'), false);
+
+    await h.hub.login({ brand: '莫扬', targetBrand: '莫扬Moyang', only: ['youtube'] });
+    // The sign-in window is now marked live for this brand.
+    assert.equal(h.db.loginKeepAliveActive('moyang'), true);
+    assert.ok(h.opened.some((u) => u.includes('studio.youtube.com')), `opened ${h.opened.join(', ')}`);
+
+    // A collect run starting during the sign-in must not touch the browser at all.
+    const collected = await collectBrandTelemetry({
+      config: loadConfig(), db: h.db, brand: '莫扬', targetBrand: '莫扬Moyang', accounts, notify: async () => {},
+      loginWindowCheck: markerOnly,
+      drvFactory: () => { throw new Error('must not open Chrome during a sign-in'); },
+    });
+    assert.equal(collected.skipped, 'login_window');
+    assert.deepEqual(collected.followers, {});
+    assert.match(collected.note, /正在登录/);
+
+    // Nor may a comments run.
+    const commented = await collectComments({
+      config: loadConfig(), db: h.db, brand: '莫扬', targetBrand: '莫扬Moyang', accounts, notify: async () => {},
+      loginWindowCheck: markerOnly,
+      drvFactory: () => { throw new Error('must not open Chrome during a sign-in'); },
+    });
+    assert.equal(commented.skipped, 'login_window');
+    assert.match(commented.note, /正在登录/);
+
+    // The marker expires, so a forgotten window does not block collecting forever.
+    h.db.setLoginKeepAlive('moyang', Date.now() - 1);
+    assert.equal(h.db.loginKeepAliveActive('moyang'), false);
+  } finally { h.done(); }
+});
+
+test('a live 登录 window does not leak into another brand', async () => {
+  const h = hubWith(() => accounts);
+  try {
+    await h.hub.login({ brand: '莫扬', targetBrand: '莫扬Moyang', only: ['youtube'] });
+    assert.equal(h.db.loginKeepAliveActive('moyang'), true);
+    // Another brand's browser is a different Chrome: its runs keep working.
+    assert.equal(h.db.loginKeepAliveActive('modian'), false);
   } finally { h.done(); }
 });
 

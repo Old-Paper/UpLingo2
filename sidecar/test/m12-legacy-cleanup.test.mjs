@@ -13,6 +13,12 @@ test('repo sidecar/config.json is cleaned of CutLoom legacy names and includes t
   }
   const raw = fs.readFileSync(cfgPath, 'utf8');
   const parsed = JSON.parse(raw);
+  // `config.json` is gitignored and written by the app at runtime, so on a developer's machine it may hold only
+  // their own brands. These assertions are about the checked-in dev config; a runtime one is not that.
+  if (!parsed.profiles?.['墨点实验室'] || !parsed.profiles?.['莫扬Moyang']) {
+    t.skip('sidecar/config.json is a runtime config without the dev brands');
+    return;
+  }
 
   assert.equal(parsed.web?.name, '积微');
   assert.notEqual(parsed.web?.name, 'CutLoom');
@@ -36,6 +42,12 @@ test('clean Inchwise profile paths still fall back to CutLoomSidecar on disk whe
   const repoCfg = path.join(SIDECAR_ROOT, 'config.json');
   if (!fs.existsSync(repoCfg)) {
     t.skip('repo sidecar/config.json not present');
+    return;
+  }
+  // Same reason as above: a runtime-written config has the user's brands, not the dev ones this test needs.
+  const repoParsed = JSON.parse(fs.readFileSync(repoCfg, 'utf8'));
+  if (!repoParsed.profiles?.['墨点实验室']) {
+    t.skip('sidecar/config.json is a runtime config without the dev brands');
     return;
   }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inchwise-legacy-fallback-'));

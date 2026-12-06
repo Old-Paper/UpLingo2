@@ -518,7 +518,20 @@ export function createChromeShim(profileCfg, deps = {}) {
 
   /// After an unattended run: quit the Chrome this run started, so its debugging port (full control of the signed-in
   /// sessions for anything on this Mac) doesn't stay open. A Chrome the user opened to sign in is left alone.
-  async function shutdownIfLaunched() {
+  ///
+  /// `force: false` also keeps it open while a sign-in window is live (`shouldKeepAlive`): an unattended run that
+  /// happens to start the browser while the user is signing in must not close the page under them, which used to
+  /// look like "the login page I just opened was replaced by another platform".
+  async function shutdownIfLaunched({ force = true, shouldKeepAlive = null } = {}) {
+    if (!force && shouldKeepAlive && shouldKeepAlive()) {
+      // Leave the browser running for the sign-in; just drop our debugging connection.
+      if (childPid) launchedPids.delete(childPid);
+      childPid = null;
+      launchedHere = false;
+      verified = false;
+      closeConnection();
+      return false;
+    }
     if (launchedHere && ws && ws.readyState === 1) {
       await raw('Browser.close').catch(() => {});
     } else if (launchedHere && childPid) {
@@ -530,6 +543,7 @@ export function createChromeShim(profileCfg, deps = {}) {
     launchedHere = false;
     verified = false;
     closeConnection();
+    return true;
   }
 
   return { profileCfg, launchChrome, adoptTargets, closeConnection, shutdownIfLaunched, chrome };
