@@ -1,7 +1,7 @@
 {
   "name": "inchwise-desktop",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "playwright test",
+    "screenshots:sync": "playwright test e2e/05-visual-themes.spec.ts e2e/08-m3-visual-themes.spec.ts && node scripts/sync-screenshots.mjs",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
     "build:mac-bundle": "bash scripts/prepare-macos-icon.sh && npx tauri build --config src-tauri/target/macos-icon/tauri.macos-icon.conf.json"

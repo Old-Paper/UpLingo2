@@ -1,5 +1,7 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useVirtualList } from '../../hooks/useVirtualList';
 import {
+  CachedMediaImage,
   formatCompactNumber,
   LineArtEmptyState,
   PlatformLogo,
@@ -12,6 +14,10 @@ import {
   type ReviewPerformanceFilter,
   type ReviewWorkItem,
 } from '../../domain/workReview';
+
+const VIRTUAL_HEADER_HEIGHT = 28;
+const VIRTUAL_WORK_HEIGHT = 82;
+const VIRTUAL_ITEM_GAP = 5;
 
 export interface ReviewListPanelProps {
   brandWorks: ReviewWorkItem[];
@@ -97,6 +103,65 @@ export function ReviewListPanel({
     return groups;
   }, [filteredWorks, todayDay]);
 
+  type FlatListEntry =
+    | { kind: 'header'; key: string; label: string }
+    | { kind: 'work'; key: string; work: ReviewWorkItem };
+
+  const shouldVirtualize = filteredWorks.length > 60;
+
+  const flatEntries = useMemo<FlatListEntry[]>(() => {
+    if (!shouldVirtualize) return [];
+    const entries: FlatListEntry[] = [];
+    for (const group of groupedByDay) {
+      entries.push({ kind: 'header', key: `hdr:${group.dayKey}`, label: group.label });
+      for (const work of group.items) {
+        entries.push({ kind: 'work', key: work.id, work });
+      }
+    }
+    return entries;
+  }, [groupedByDay, shouldVirtualize]);
+
+  const getFlatItemHeight = useCallback(
+    (index: number) =>
+      (flatEntries[index]?.kind === 'header' ? VIRTUAL_HEADER_HEIGHT : VIRTUAL_WORK_HEIGHT) +
+      VIRTUAL_ITEM_GAP,
+    [flatEntries],
+  );
+
+  const virtualList = useVirtualList({
+    count: flatEntries.length,
+    estimateItemHeight: VIRTUAL_WORK_HEIGHT + VIRTUAL_ITEM_GAP,
+    getItemHeight: getFlatItemHeight,
+    overscan: 12,
+    enabled: shouldVirtualize,
+  });
+
+  const lastScrolledWorkIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedWorkId) {
+      lastScrolledWorkIdRef.current = null;
+      return;
+    }
+    if (lastScrolledWorkIdRef.current === selectedWorkId) return;
+    if (virtualList.enabled) {
+      const idx = flatEntries.findIndex(
+        (entry) => entry.kind === 'work' && entry.work.id === selectedWorkId,
+      );
+      if (idx >= 0) {
+        virtualList.scrollToIndex(idx, 'nearest');
+        lastScrolledWorkIdRef.current = selectedWorkId;
+      }
+      return;
+    }
+    const container = virtualList.containerRef.current;
+    const selectedEl = container?.querySelector('[data-selected="true"]');
+    if (selectedEl && typeof selectedEl.scrollIntoView === 'function') {
+      selectedEl.scrollIntoView({ block: 'nearest' });
+      lastScrolledWorkIdRef.current = selectedWorkId;
+    }
+  }, [selectedWorkId, flatEntries, virtualList.enabled, virtualList.scrollToIndex]);
+
   const hasActiveFilters =
     Boolean(platformFilter) ||
     performanceFilter !== 'all' ||
@@ -166,18 +231,23 @@ export function ReviewListPanel({
           </>
         ) : null}
 
-        <input
-          type="search"
-          className="sketch-input sketch-input--compact"
-          placeholder="搜索标题、作者或平台…"
-          value={searchQuery}
-          onChange={(e) => onSearchQueryChange(e.target.value)}
-          aria-label="搜索作品"
-          data-testid="review-search-input"
-        />
-
-        <div className="wb-toolbar-row" style={{ gap: 5 }}>
-          <div className="sketch-segmented-group" role="group" aria-label="复盘状态筛选">
+        <div className="wb-toolbar-row" style={{ gap: 5, flexWrap: 'nowrap' }}>
+          <input
+            type="search"
+            className="sketch-input sketch-input--compact"
+            style={{ flex: '1 1 0', minWidth: 0 }}
+            placeholder="搜索标题或平台…"
+            value={searchQuery}
+            onChange={(e) => onSearchQueryChange(e.target.value)}
+            aria-label="搜索作品"
+            data-testid="review-search-input"
+          />
+          <div
+            className="sketch-segmented-group"
+            role="group"
+            aria-label="复盘状态筛选"
+            style={{ flexShrink: 0 }}
+          >
             <button
               type="button"
               className="sketch-segmented-btn"
@@ -197,11 +267,13 @@ export function ReviewListPanel({
               待复盘 {remainingCount}
             </button>
           </div>
+        </div>
 
+        <div className="wb-filter-row" style={{ gap: 5, flexWrap: 'nowrap' }}>
           {availableBrands.length >= 2 ? (
             <select
               className="sketch-select"
-              style={{ minWidth: 0, flex: '1 1 78px', fontSize: 11.5 }}
+              style={{ fontSize: 11.5, height: 26, minHeight: 26 }}
               aria-label="按品牌筛选"
               value={brandFilter ?? ''}
               onChange={(e) => onBrandFilterChange(e.target.value || null)}
@@ -215,9 +287,6 @@ export function ReviewListPanel({
               ))}
             </select>
           ) : null}
-        </div>
-
-        <div className="wb-filter-row" style={{ gap: 5 }}>
           <select
             className="sketch-select"
             style={{ fontSize: 11.5, height: 26, minHeight: 26 }}
@@ -250,7 +319,13 @@ export function ReviewListPanel({
         </div>
       </div>
 
-      <div className="wb-studio-list-scroll sketch-scrollable" data-testid="review-work-list">
+      <div
+        ref={virtualList.containerRef}
+        onScroll={virtualList.handleScroll}
+        className="wb-studio-list-scroll sketch-scrollable"
+        data-testid="review-work-list"
+        data-virtualized={virtualList.enabled ? 'true' : 'false'}
+      >
         {allWorks.length === 0 ? (
           <div style={{ padding: '16px 8px' }}>
             <LineArtEmptyState
@@ -298,6 +373,131 @@ export function ReviewListPanel({
               </SketchButton>
             </div>
           )
+        ) : virtualList.enabled ? (
+          <div style={{ display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
+            {virtualList.paddingTop > 0 ? (
+              <div style={{ height: virtualList.paddingTop, flexShrink: 0 }} aria-hidden="true" />
+            ) : null}
+            {flatEntries
+              .slice(virtualList.startIndex, virtualList.endIndex + 1)
+              .map((entry) => {
+                if (entry.kind === 'header') {
+                  return (
+                    <div
+                      key={entry.key}
+                      className="wb-day-group-label"
+                      style={{
+                        height: VIRTUAL_HEADER_HEIGHT,
+                        marginBottom: VIRTUAL_ITEM_GAP,
+                        boxSizing: 'border-box',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {entry.label}
+                    </div>
+                  );
+                }
+                const work = entry.work;
+                const isSelected = work.id === selectedWorkId;
+                const pace = computeReviewPace(work, allWorks);
+                const hhmm = formatWorkTimeHHmm(work.publishedAt);
+                const isCelebrating = recentlyCompletedId === work.id;
+                const metricText =
+                  work.basisValue !== null
+                    ? `${work.basis === '播放' ? '▶' : '♥'} ${formatCompactNumber(work.basisValue)}`
+                    : '';
+
+                return (
+                  <button
+                    key={work.id}
+                    type="button"
+                    className="wb-list-row"
+                    style={{
+                      height: VIRTUAL_WORK_HEIGHT,
+                      marginBottom: VIRTUAL_ITEM_GAP,
+                      boxSizing: 'border-box',
+                      flexShrink: 0,
+                    }}
+                    data-selected={isSelected ? 'true' : 'false'}
+                    data-testid={`review-row-${work.rawWorkId}`}
+                    onClick={() => onSelectWork(work)}
+                  >
+                    <span
+                      className="wb-review-mark"
+                      data-done={work.hasReview ? 'true' : 'false'}
+                      data-celebrate={isCelebrating ? 'true' : 'false'}
+                      aria-label={work.hasReview ? '已复盘' : '待复盘'}
+                    >
+                      {work.hasReview ? '✓' : ''}
+                    </span>
+
+                    {work.coverUrl &&
+                    !work.coverUrl.startsWith('data:image/svg+xml') &&
+                    !failedCovers.has(work.id) ? (
+                      <span className="wb-list-thumb" aria-hidden="true">
+                        <CachedMediaImage
+                          src={work.coverUrl}
+                          folder="workCovers"
+                          cacheKey={`${work.accountId}_${work.rawWorkId}`}
+                          alt=""
+                          onError={() =>
+                            setFailedCovers((prev) => new Set(prev).add(work.id))
+                          }
+                        />
+                      </span>
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          width: 24,
+                          height: 24,
+                          borderRadius: 6,
+                          backgroundColor: 'var(--sketch-subtle-paper)',
+                          flexShrink: 0,
+                          marginTop: 1,
+                        }}
+                      >
+                        <PlatformLogo platform={work.platform} size={15} />
+                      </span>
+                    )}
+
+                    <div className="wb-list-row-body">
+                      <span className="wb-list-row-title">{work.title}</span>
+                      <div className="wb-list-row-sub">
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            minWidth: 0,
+                          }}
+                        >
+                          <PlatformLogo platform={work.platform} size={13} />
+                          <span className="tabular-nums">
+                            {metricText || work.platform}
+                            {hhmm ? ` · ${hhmm}` : ''}
+                          </span>
+                        </span>
+                        {pace ? (
+                          <span
+                            className="wb-pace-pill tabular-nums"
+                            data-tone={pace.tone > 0 ? 'up' : 'down'}
+                          >
+                            {pace.label}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            {virtualList.paddingBottom > 0 ? (
+              <div style={{ height: virtualList.paddingBottom, flexShrink: 0 }} aria-hidden="true" />
+            ) : null}
+          </div>
         ) : (
           groupedByDay.map((group) => (
             <div key={group.dayKey} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -330,18 +530,38 @@ export function ReviewListPanel({
                       {work.hasReview ? '✓' : ''}
                     </span>
 
-                    {work.coverUrl && !failedCovers.has(work.id) ? (
+                    {work.coverUrl &&
+                    !work.coverUrl.startsWith('data:image/svg+xml') &&
+                    !failedCovers.has(work.id) ? (
                       <span className="wb-list-thumb" aria-hidden="true">
-                        <img
+                        <CachedMediaImage
                           src={work.coverUrl}
+                          folder="workCovers"
+                          cacheKey={`${work.accountId}_${work.rawWorkId}`}
                           alt=""
-                          referrerPolicy="no-referrer"
                           onError={() =>
                             setFailedCovers((prev) => new Set(prev).add(work.id))
                           }
                         />
                       </span>
-                    ) : null}
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          width: 24,
+                          height: 24,
+                          borderRadius: 6,
+                          backgroundColor: 'var(--sketch-subtle-paper)',
+                          flexShrink: 0,
+                          marginTop: 1,
+                        }}
+                      >
+                        <PlatformLogo platform={work.platform} size={15} />
+                      </span>
+                    )}
 
                     <div className="wb-list-row-body">
                       <span className="wb-list-row-title">{work.title}</span>

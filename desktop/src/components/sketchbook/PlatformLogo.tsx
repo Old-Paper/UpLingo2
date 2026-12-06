@@ -14,15 +14,30 @@ export const ALL_SUPPORTED_PLATFORMS: readonly SupportedPlatform[] = [
   'TikTok',
 ] as const;
 
+export const API_SUPPORTED_PLATFORMS: ReadonlySet<string> = new Set([
+  'B站',
+  '小红书',
+  '抖音',
+  '视频号',
+  'YouTube',
+  'TikTok',
+]);
+
+export const NO_PUBLIC_VIEWS_PLATFORMS: ReadonlySet<string> = new Set([
+  '抖音',
+  '小红书',
+  '视频号',
+]);
+
 export const PLATFORM_CHART_COLORS: Record<SupportedPlatform, string> = {
-  B站: '#298FF5',
-  小红书: '#FF4D5E',
-  抖音: '#292929',
-  视频号: '#FF9500',
+  B站: '#00AEEC',
+  小红书: '#FF2442',
+  抖音: '#161823',
+  视频号: '#FA9D3B',
   YouTube: '#FF0000',
   X: '#5856D6',
   Instagram: '#AF52DE',
-  TikTok: '#009E9E',
+  TikTok: '#00B8C4',
 };
 
 export const PLATFORM_CSS_COLOR_VARS: Record<SupportedPlatform, string> = {
@@ -106,28 +121,29 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
   const normalized = normalizePlatformName(platform);
   const strokeOpacity = size >= 18 ? 1.5 : 1;
 
+  const renderTileFrame = (fill: string, stroke = 'rgba(20,20,20,0.28)') => (
+    <>
+      <rect x="0" y="0" width="100" height="100" rx="24" fill={fill} />
+      <rect
+        x="0.5"
+        y="0.5"
+        width="99"
+        height="99"
+        rx="23.5"
+        fill="none"
+        stroke={stroke}
+        strokeWidth={strokeOpacity}
+      />
+    </>
+  );
+
   const renderContent = () => {
     switch (normalized) {
       case 'B站':
         return (
           <>
-            <rect x="0" y="0" width="100" height="100" rx="24" fill="#00AEEC" />
-            <rect
-              x="0.5"
-              y="0.5"
-              width="99"
-              height="99"
-              rx="23.5"
-              fill="none"
-              stroke="rgba(20,20,20,0.28)"
-              strokeWidth={strokeOpacity}
-            />
-            <g
-              stroke="#FFFFFF"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              fill="none"
-            >
+            {renderTileFrame('#00AEEC')}
+            <g stroke="#FFFFFF" strokeLinecap="round" strokeLinejoin="round" fill="none">
               <rect x="17" y="34" width="66" height="46" rx="11" strokeWidth="8" />
               <line x1="38" y1="33" x2="28" y2="20" strokeWidth="8" />
               <line x1="62" y1="33" x2="72" y2="20" strokeWidth="8" />
@@ -140,17 +156,7 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
       case '小红书':
         return (
           <>
-            <rect x="0" y="0" width="100" height="100" rx="24" fill="#FF2442" />
-            <rect
-              x="0.5"
-              y="0.5"
-              width="99"
-              height="99"
-              rx="23.5"
-              fill="none"
-              stroke="rgba(20,20,20,0.28)"
-              strokeWidth={strokeOpacity}
-            />
+            {renderTileFrame('#FF2442')}
             <text
               x="50"
               y="52"
@@ -169,17 +175,7 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
       case '抖音':
         return (
           <>
-            <rect x="0" y="0" width="100" height="100" rx="24" fill="#161823" />
-            <rect
-              x="0.5"
-              y="0.5"
-              width="99"
-              height="99"
-              rx="23.5"
-              fill="none"
-              stroke="rgba(255,255,255,0.28)"
-              strokeWidth={strokeOpacity}
-            />
+            {renderTileFrame('#161823', 'rgba(255,255,255,0.28)')}
             {renderMusicTriplet(10)}
           </>
         );
@@ -187,17 +183,7 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
       case '视频号':
         return (
           <>
-            <rect x="0" y="0" width="100" height="100" rx="24" fill="#FA9D3B" />
-            <rect
-              x="0.5"
-              y="0.5"
-              width="99"
-              height="99"
-              rx="23.5"
-              fill="none"
-              stroke="rgba(20,20,20,0.28)"
-              strokeWidth={strokeOpacity}
-            />
+            {renderTileFrame('#FA9D3B')}
             <path
               d="M 50,54 C 40,30 17,28 17,48 C 17,70 42,70 50,54 C 58,38 83,28 83,48 C 83,70 60,72 50,54"
               fill="none"
@@ -212,17 +198,7 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
       case 'YouTube':
         return (
           <>
-            <rect x="0" y="0" width="100" height="100" rx="24" fill="#FF0000" />
-            <rect
-              x="0.5"
-              y="0.5"
-              width="99"
-              height="99"
-              rx="23.5"
-              fill="none"
-              stroke="rgba(20,20,20,0.28)"
-              strokeWidth={strokeOpacity}
-            />
+            {renderTileFrame('#FF0000')}
             <polygon points="40,31 71,50 40,69" fill="#FFFFFF" />
           </>
         );
@@ -230,35 +206,9 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
       case 'X':
         return (
           <>
-            <rect x="0" y="0" width="100" height="100" rx="24" fill="#000000" />
-            <rect
-              x="0.5"
-              y="0.5"
-              width="99"
-              height="99"
-              rx="23.5"
-              fill="none"
-              stroke="rgba(255,255,255,0.28)"
-              strokeWidth={strokeOpacity}
-            />
-            <line
-              x1="73"
-              y1="24"
-              x2="27"
-              y2="76"
-              stroke="#FFFFFF"
-              strokeWidth="6"
-              strokeLinecap="butt"
-            />
-            <line
-              x1="29"
-              y1="24"
-              x2="71"
-              y2="76"
-              stroke="#FFFFFF"
-              strokeWidth="14"
-              strokeLinecap="butt"
-            />
+            {renderTileFrame('#000000', 'rgba(255,255,255,0.28)')}
+            <line x1="73" y1="24" x2="27" y2="76" stroke="#FFFFFF" strokeWidth="6" strokeLinecap="butt" />
+            <line x1="29" y1="24" x2="71" y2="76" stroke="#FFFFFF" strokeWidth="14" strokeLinecap="butt" />
           </>
         );
 
@@ -274,17 +224,7 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
                 <stop offset="100%" stopColor="#4F5BD5" />
               </linearGradient>
             </defs>
-            <rect x="0" y="0" width="100" height="100" rx="24" fill={`url(#${gradId})`} />
-            <rect
-              x="0.5"
-              y="0.5"
-              width="99"
-              height="99"
-              rx="23.5"
-              fill="none"
-              stroke="rgba(20,20,20,0.28)"
-              strokeWidth={strokeOpacity}
-            />
+            {renderTileFrame(`url(#${gradId})`)}
             <g stroke="#FFFFFF" strokeWidth="7" fill="none">
               <rect x="22" y="22" width="56" height="56" rx="16" />
               <circle cx="50" cy="50" r="13" />
@@ -332,34 +272,16 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
             ) : (
               <>
                 {renderMusicTriplet(9.5, -2, 2)}
-                <circle
-                  cx="79"
-                  cy="21"
-                  r="13"
-                  fill="#25F4EE"
-                  stroke="#0D1B1E"
-                  strokeWidth="5"
-                />
+                <circle cx="79" cy="21" r="13" fill="#25F4EE" stroke="#0D1B1E" strokeWidth="5" />
               </>
             )}
           </>
         );
 
-      default: {
-        const firstChar = normalized.slice(0, 1).toUpperCase();
+      default:
         return (
           <>
-            <rect x="0" y="0" width="100" height="100" rx="24" fill="#8E8E93" />
-            <rect
-              x="0.5"
-              y="0.5"
-              width="99"
-              height="99"
-              rx="23.5"
-              fill="none"
-              stroke="rgba(20,20,20,0.28)"
-              strokeWidth={strokeOpacity}
-            />
+            {renderTileFrame('#8E8E93')}
             <text
               x="50"
               y="52"
@@ -369,11 +291,10 @@ export function PlatformLogo({ platform, size = 16, className }: PlatformLogoPro
               textAnchor="middle"
               dominantBaseline="central"
             >
-              {firstChar}
+              {normalized.slice(0, 1).toUpperCase()}
             </text>
           </>
         );
-      }
     }
   };
 

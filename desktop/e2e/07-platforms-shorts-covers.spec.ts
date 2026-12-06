@@ -57,7 +57,20 @@ test.describe('E2E 07: All 6 Platforms, YouTube Shorts, WeChat cover_url_token &
       await expect(page.getByTestId(`platform-card-${plat}`)).toBeVisible();
     }
 
-    // RecentWorksGrid: all visible <img> covers loaded cleanly (complete && naturalWidth > 0) and zero fallback placeholders
+    // RecentWorksGrid: all visible <img> covers cached & loaded cleanly (complete && naturalWidth > 0) and zero fallback placeholders
+    await expect
+      .poll(() => page.locator('.sketch-works-grid img').count())
+      .toBeGreaterThanOrEqual(6);
+    await expect
+      .poll(async () =>
+        page.locator('.sketch-works-grid img').evaluateAll((imgs) =>
+          imgs.every((img) => {
+            const el = img as HTMLImageElement;
+            return el.complete && el.naturalWidth > 0;
+          }),
+        ),
+      )
+      .toBe(true);
     const todayImgResults = await page.locator('.sketch-works-grid img').evaluateAll((imgs) =>
       imgs.map((img) => ({
         src: (img as HTMLImageElement).src,
@@ -112,7 +125,16 @@ test.describe('E2E 07: All 6 Platforms, YouTube Shorts, WeChat cover_url_token &
         naturalWidth: el.naturalWidth,
       }));
       expect(imgMeta.naturalWidth).toBeGreaterThan(0);
-      expect(imgMeta.src).toContain(chk.expectedSrcPart);
+      expect(imgMeta.src).toContain('/__e2e_media__/workCovers/');
+
+      const cachedLogUrls = await page.evaluate(() => {
+        const logs = ((window as unknown as Record<string, unknown>).__INCHWISE_E2E_LOG__ ??
+          []) as Array<{ cmd: string; args?: { url?: string } }>;
+        return logs
+          .filter((entry) => entry.cmd === 'ensure_cached_image')
+          .map((entry) => entry.args?.url ?? '');
+      });
+      expect(cachedLogUrls.some((u) => u.includes(chk.expectedSrcPart))).toBe(true);
 
       const viewsCell = row.locator('td').nth(2);
       if (chk.expectHiddenPlays) {

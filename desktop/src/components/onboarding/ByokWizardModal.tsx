@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { saveCredentials, type SaveCredentialsInput } from '../../api';
+import { useModalDialog } from '../../hooks/useDesktopWindowPolish';
 import { useNavigation } from '../../state/navigation';
 import { updateUiPreferences } from '../../state/preferences';
 import { useWorkspace } from '../../state/workspace';
@@ -23,7 +24,7 @@ export function ByokWizardModal() {
     wizardInitialStep,
     closeSetupWizard,
   } = useNavigation();
-  const { snapshot, refreshSnapshot } = useWorkspace();
+  const { snapshot, refreshSnapshot, isDemoMode, enterDemoMode } = useWorkspace();
   const credentialsStatus = snapshot?.credentialsStatus ?? null;
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -98,33 +99,21 @@ export function ByokWizardModal() {
     }
   }, [isSetupWizardOpen, wizardInitialStep, credentialsStatus]);
 
-  // Native <dialog> showModal / close lifecycle
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-
-    if (isSetupWizardOpen) {
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal();
-        } else {
-          dialog.setAttribute('open', '');
-        }
-      }
-    } else if (dialog.open) {
-      if (typeof dialog.close === 'function') {
-        dialog.close();
-      } else {
-        dialog.removeAttribute('open');
-      }
-    }
-  }, [isSetupWizardOpen]);
+  useModalDialog(dialogRef, isSetupWizardOpen);
 
   const handleClose = () => {
     if (saving) return;
     clearSensitiveDrafts();
     updateUiPreferences({ onboardingCompleted: true });
     closeSetupWizard();
+  };
+
+  const handleEnterDemoFromWizard = async () => {
+    if (saving) return;
+    clearSensitiveDrafts();
+    updateUiPreferences({ onboardingCompleted: true });
+    closeSetupWizard();
+    await enterDemoMode();
   };
 
   const buildIncrementalInput = (includeAi: boolean): SaveCredentialsInput | null => {
@@ -312,13 +301,25 @@ export function ByokWizardModal() {
       <div className="sketch-dialog-footer">
         {step === 1 ? (
           <>
-            <SketchButton
-              variant="quiet"
-              onClick={handleClose}
-              disabled={saving}
-            >
-              稍后再说
-            </SketchButton>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <SketchButton
+                variant="quiet"
+                onClick={handleClose}
+                disabled={saving}
+              >
+                稍后再说
+              </SketchButton>
+              {!isDemoMode ? (
+                <SketchButton
+                  variant="inline"
+                  onClick={() => void handleEnterDemoFromWizard()}
+                  disabled={saving}
+                  data-testid="wizard-enter-demo-btn"
+                >
+                  先看示例工作区
+                </SketchButton>
+              ) : null}
+            </div>
             <div style={{ display: 'flex', gap: '8px' }}>
               {gatewayChoice === 'none' ? (
                 <SketchButton

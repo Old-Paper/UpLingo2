@@ -13,21 +13,13 @@ import {
 import { sidecarCollect } from '../../api/sidecar';
 import { useAccountUndo } from '../../state/accountUndo';
 import {
+  API_SUPPORTED_PLATFORMS,
   CreatorAvatar,
   KeySetupPrompt,
   SketchButton,
   SketchCard,
   normalizePlatformName,
 } from '../sketchbook';
-
-const API_SUPPORTED_PLATFORMS = new Set([
-  'B站',
-  '小红书',
-  '抖音',
-  '视频号',
-  'YouTube',
-  'TikTok',
-]);
 
 export interface AccountDetailHeaderProps {
   account: AccountDto;
@@ -60,6 +52,7 @@ export function AccountDetailHeader({
   const [refreshing, setRefreshing] = useState(false);
   const [browserCollecting, setBrowserCollecting] = useState(false);
   const [refreshMenuOpen, setRefreshMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [progress, setProgress] = useState<GatewayRefreshProgressEvent | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [warningNote, setWarningNote] = useState<string | null>(null);
@@ -91,10 +84,11 @@ export function AccountDetailHeader({
     setConfirmDelete(false);
     setProgress(null);
     setRefreshMenuOpen(false);
+    setMoreMenuOpen(false);
   }, [account.id]);
 
   useEffect(() => {
-    if (!refreshMenuOpen) return;
+    if (!refreshMenuOpen && !moreMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       if (
         menuWrapRef.current &&
@@ -102,10 +96,14 @@ export function AccountDetailHeader({
         !menuWrapRef.current.contains(e.target)
       ) {
         setRefreshMenuOpen(false);
+        setMoreMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setRefreshMenuOpen(false);
+      if (e.key === 'Escape') {
+        setRefreshMenuOpen(false);
+        setMoreMenuOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown);
@@ -113,7 +111,7 @@ export function AccountDetailHeader({
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [refreshMenuOpen]);
+  }, [refreshMenuOpen, moreMenuOpen]);
 
   const normalizedPlatform = normalizePlatformName(account.platform);
   const isApiPlatform = API_SUPPORTED_PLATFORMS.has(normalizedPlatform);
@@ -272,7 +270,7 @@ export function AccountDetailHeader({
           />
           <div style={{ minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <h2 style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>
+              <h2 style={{ margin: 0, fontSize: '16px', fontWeight: 600 }}>
                 {normalizedPlatform} · {account.displayName}
               </h2>
               <span
@@ -321,120 +319,142 @@ export function AccountDetailHeader({
           ref={menuWrapRef}
         >
           {account.enabled ? (
-            <>
-              <SketchButton
-                variant="quiet"
-                size="sm"
-                className="sketch-header-ghost-btn"
-                onClick={() => void handleBrowserCollectBrand()}
-                disabled={browserCollecting || refreshing}
-                title={`使用本机已登录账号直接采集「${account.brand}」最新数据（免 API 额度）`}
-                data-testid="account-browser-collect-btn"
-              >
-                {browserCollecting ? '采集中…' : '用登录账号拉取'}
-              </SketchButton>
-
-              {isApiPlatform && isBound ? (
-                <div className="sketch-split-refresh-wrap">
-                  <div className="sketch-split-refresh">
-                    <button
-                      type="button"
-                      className="sketch-split-refresh-main"
-                      onClick={() => void handleRefreshSingle('smart')}
-                      disabled={refreshing || browserCollecting || !gatewayConfigured}
-                      title={
-                        worksFetchedToday
+            isApiPlatform && isBound ? (
+              <div className="sketch-split-refresh-wrap">
+                <div className="sketch-split-refresh">
+                  <button
+                    type="button"
+                    className="sketch-split-refresh-main"
+                    onClick={() =>
+                      gatewayConfigured
+                        ? void handleRefreshSingle('smart')
+                        : void handleBrowserCollectBrand()
+                    }
+                    disabled={refreshing || browserCollecting}
+                    title={
+                      !gatewayConfigured
+                        ? `使用本机已登录浏览器同步「${account.brand}」（免 API 额度）`
+                        : worksFetchedToday
                           ? '今日作品已拉取，本次仅更新粉丝数'
                           : '拉取该账号最新粉丝与作品'
-                      }
-                      data-testid="account-refresh-btn"
-                    >
-                      <span>{refreshing ? '刷新中…' : worksFetchedToday ? '刷新粉丝' : '刷新数据'}</span>
-                    </button>
+                    }
+                    data-testid="account-refresh-btn"
+                  >
+                    <span>
+                      {refreshing || browserCollecting
+                        ? '同步中…'
+                        : !gatewayConfigured
+                          ? '浏览器同步'
+                          : worksFetchedToday
+                            ? '刷新粉丝'
+                            : '刷新数据'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sketch-split-refresh-caret"
+                    aria-label="选择单账号刷新方式"
+                    aria-haspopup="menu"
+                    aria-expanded={refreshMenuOpen}
+                    disabled={refreshing || browserCollecting}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setRefreshMenuOpen((prev) => !prev);
+                    }}
+                    data-testid="account-refresh-menu-btn"
+                  >
+                    <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path
+                        d="M3 4.5L6 7.5L9 4.5"
+                        stroke="currentColor"
+                        strokeWidth="1.65"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </button>
+                </div>
+
+                {refreshMenuOpen ? (
+                  <div className="sketch-refresh-menu" role="menu">
                     <button
                       type="button"
-                      className="sketch-split-refresh-caret"
-                      aria-label="选择单账号刷新方式"
-                      aria-haspopup="menu"
-                      aria-expanded={refreshMenuOpen}
-                      disabled={refreshing || browserCollecting || !gatewayConfigured}
-                      onClick={() => setRefreshMenuOpen((prev) => !prev)}
-                      data-testid="account-refresh-menu-btn"
+                      role="menuitem"
+                      className="sketch-refresh-menu-item"
+                      onClick={() => {
+                        setRefreshMenuOpen(false);
+                        void handleBrowserCollectBrand();
+                      }}
+                      data-testid="account-browser-collect-btn"
                     >
-                      ▾
+                      <span className="sketch-refresh-menu-title">
+                        <span>用已登录浏览器同步</span>
+                        <span className="sketch-refresh-menu-tag">免额度</span>
+                      </span>
+                      <span className="sketch-refresh-menu-desc">直接从本机已登录后台同步「{account.brand}」</span>
                     </button>
+                    {gatewayConfigured ? (
+                      <>
+                        <div className="sketch-refresh-menu-divider" role="separator" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="sketch-refresh-menu-item"
+                          onClick={() => void handleRefreshSingle('followersOnly')}
+                          data-testid="account-refresh-followers-only"
+                        >
+                          <span className="sketch-refresh-menu-title">
+                            <span>仅刷粉丝数</span>
+                            <span className="sketch-refresh-menu-tag">1 次请求</span>
+                          </span>
+                          <span className="sketch-refresh-menu-desc">只更新今日粉丝与头像，不拉作品</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="sketch-refresh-menu-item"
+                          onClick={() => void handleRefreshSingle('forceWithWorks')}
+                          data-testid="account-refresh-force-works"
+                        >
+                          <span className="sketch-refresh-menu-title">
+                            <span>强制重拉作品与封面</span>
+                          </span>
+                          <span className="sketch-refresh-menu-desc">拉取近期视频数据并补齐封面缓存</span>
+                        </button>
+                      </>
+                    ) : null}
+                    {onOpenSidecar ? (
+                      <>
+                        <div className="sketch-refresh-menu-divider" role="separator" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="sketch-refresh-menu-item"
+                          onClick={() => {
+                            setRefreshMenuOpen(false);
+                            onOpenSidecar();
+                          }}
+                          data-testid="account-wechat-sidecar-btn"
+                        >
+                          <span className="sketch-refresh-menu-title">
+                            <span>管理浏览器登录状态…</span>
+                          </span>
+                        </button>
+                      </>
+                    ) : null}
                   </div>
-
-                  {refreshMenuOpen ? (
-                    <div className="sketch-refresh-menu" role="menu">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="sketch-refresh-menu-item"
-                        onClick={() => void handleRefreshSingle('followersOnly')}
-                        data-testid="account-refresh-followers-only"
-                      >
-                        <span className="sketch-refresh-menu-title">
-                          <span>仅刷粉丝数</span>
-                          <span className="sketch-refresh-menu-tag">1 次请求</span>
-                        </span>
-                        <span className="sketch-refresh-menu-desc">只更新今日粉丝与头像，不拉作品</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="sketch-refresh-menu-item"
-                        onClick={() => void handleRefreshSingle('forceWithWorks')}
-                        data-testid="account-refresh-force-works"
-                      >
-                        <span className="sketch-refresh-menu-title">
-                          <span>强制重拉作品与封面</span>
-                        </span>
-                        <span className="sketch-refresh-menu-desc">拉取近期视频数据并补齐封面缓存</span>
-                      </button>
-                      {onOpenSidecar ? (
-                        <>
-                          <div className="sketch-refresh-menu-divider" role="separator" />
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="sketch-refresh-menu-item"
-                            onClick={() => {
-                              setRefreshMenuOpen(false);
-                              onOpenSidecar();
-                            }}
-                          >
-                            <span className="sketch-refresh-menu-title">
-                              <span>管理浏览器登录状态…</span>
-                            </span>
-                          </button>
-                        </>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-              ) : (
-                <SketchButton
-                  variant="primaryInk"
-                  size="sm"
-                  onClick={onConnect}
-                  data-testid="account-connect-btn"
-                >
-                  {normalizedPlatform === '视频号' ? '绑定 / 扫码…' : '连接主页…'}
-                </SketchButton>
-              )}
-
-              {normalizedPlatform === '视频号' && isBound && onOpenSidecar ? (
-                <SketchButton
-                  variant="quiet"
-                  size="sm"
-                  onClick={onOpenSidecar}
-                  data-testid="account-wechat-sidecar-btn"
-                >
-                  扫码登录…
-                </SketchButton>
-              ) : null}
-            </>
+                ) : null}
+              </div>
+            ) : (
+              <SketchButton
+                variant="primaryInk"
+                size="sm"
+                onClick={onConnect}
+                data-testid="account-connect-btn"
+              >
+                {normalizedPlatform === '视频号' ? '绑定 / 扫码…' : '连接主页…'}
+              </SketchButton>
+            )
           ) : null}
 
           {isBound && onToggleManualEntry ? (
@@ -448,54 +468,111 @@ export function AccountDetailHeader({
             </SketchButton>
           ) : null}
 
-          <SketchButton
-            variant="quiet"
-            size="sm"
-            onClick={onEdit}
-            data-testid="account-edit-btn"
-          >
-            编辑
-          </SketchButton>
-          <SketchButton
-            variant="quiet"
-            size="sm"
-            onClick={() => void handleToggleEnabled()}
-            disabled={busyToggle}
-            data-testid="account-toggle-enabled-btn"
-          >
-            {account.enabled ? '停用' : '启用'}
-          </SketchButton>
-
-          {confirmDelete ? (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              <SketchButton
-                variant="primaryInk"
-                size="sm"
-                onClick={() => void handleDelete()}
-                disabled={busyToggle}
-                data-testid="account-confirm-delete-btn"
-              >
-                确认删除
-              </SketchButton>
-              <SketchButton
-                variant="quiet"
-                size="sm"
-                onClick={() => setConfirmDelete(false)}
-              >
-                取消
-              </SketchButton>
-            </div>
-          ) : (
+          <div className="sketch-split-refresh-wrap">
             <SketchButton
-              variant="inline"
+              variant="quiet"
               size="sm"
-              style={{ color: 'var(--sketch-ink-muted)' }}
-              onClick={() => setConfirmDelete(true)}
-              data-testid="account-delete-btn"
+              aria-label="更多账号操作"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              onClick={() => {
+                setRefreshMenuOpen(false);
+                setConfirmDelete(false);
+                setMoreMenuOpen((prev) => !prev);
+              }}
+              data-testid="account-more-menu-btn"
             >
-              删除平台…
+              ⋯
             </SketchButton>
-          )}
+
+            {moreMenuOpen ? (
+              <div className="sketch-refresh-menu" role="menu" style={{ minWidth: '176px' }}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="sketch-refresh-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onEdit();
+                  }}
+                  data-testid="account-edit-btn"
+                >
+                  <span className="sketch-refresh-menu-title">
+                    <span>编辑资料</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="sketch-refresh-menu-item"
+                  disabled={busyToggle}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void handleToggleEnabled();
+                  }}
+                  data-testid="account-toggle-enabled-btn"
+                >
+                  <span className="sketch-refresh-menu-title">
+                    <span>{account.enabled ? '停用平台' : '启用平台'}</span>
+                  </span>
+                </button>
+                {!isBound && account.enabled ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sketch-refresh-menu-item"
+                    disabled={browserCollecting || refreshing}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleBrowserCollectBrand();
+                    }}
+                    data-testid="account-browser-collect-btn"
+                  >
+                    <span className="sketch-refresh-menu-title">
+                      <span>用登录浏览器同步</span>
+                    </span>
+                  </button>
+                ) : null}
+                <div className="sketch-refresh-menu-divider" role="separator" />
+                {confirmDelete ? (
+                  <div style={{ display: 'flex', gap: '6px', padding: '6px 8px' }}>
+                    <SketchButton
+                      variant="quiet"
+                      size="sm"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void handleDelete();
+                      }}
+                      disabled={busyToggle}
+                      data-testid="account-confirm-delete-btn"
+                    >
+                      确认删除
+                    </SketchButton>
+                    <SketchButton
+                      variant="quiet"
+                      size="sm"
+                      onClick={() => setConfirmDelete(false)}
+                    >
+                      取消
+                    </SketchButton>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sketch-refresh-menu-item"
+                    style={{ color: 'var(--sketch-negative-red)' }}
+                    onClick={() => setConfirmDelete(true)}
+                    data-testid="account-delete-btn"
+                  >
+                    <span className="sketch-refresh-menu-title">
+                      <span>删除平台…</span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
 

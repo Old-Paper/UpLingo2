@@ -1,7 +1,14 @@
 import { ALL_PLATFORMS } from './config.mjs';
-import { sleep as defaultSleep } from './driver.mjs';
-import { douyinFansPage, youtubeSubscribersPage, youtubeTotals } from './follower-pages.mjs';
+import { sleepJitter } from './driver.mjs';
+import {
+  douyinFansPage,
+  youtubeFindChannelInfo,
+  youtubeNavigateAnalyticsStep,
+  youtubeReplayJoinRequest,
+  youtubeTotals,
+} from './follower-pages.mjs';
 import { parseMetricNumber } from './metrics.mjs';
+import { getPlatformRules } from './platform-rules.mjs';
 
 const dayOf = (d) => {
   const x = new Date(d);
@@ -10,12 +17,18 @@ const dayOf = (d) => {
 export const localTodayDay = () => dayOf(Date.now());
 const call = (fn, arg = {}) => `(${fn.toString()})(${JSON.stringify(arg)})`;
 const get = (u) => `fetch(${JSON.stringify(u)},{credentials:'include'}).then(r=>r.json())`;
-const SHADOW_TEXT = `(()=>{const R=document.querySelector('wujie-app')&&document.querySelector('wujie-app').shadowRoot;if(!R)return '';const w=document.createTreeWalker(R,NodeFilter.SHOW_TEXT);let s=[],x;while(x=w.nextNode()){const p=x.parentElement;if(p&&/STYLE|SCRIPT/.test(p.tagName))continue;const v=x.textContent.trim().replace(/\\s+/g,' ');if(v)s.push(v)}return s.join(' | ')})()`;
+const shadowTextExpr = (shadowHost = 'wujie-app') =>
+  `(()=>{const R=document.querySelector(${JSON.stringify(shadowHost)})&&document.querySelector(${JSON.stringify(shadowHost)}).shadowRoot;if(!R)return '';const w=document.createTreeWalker(R,NodeFilter.SHOW_TEXT);let s=[],x;while(x=w.nextNode()){const p=x.parentElement;if(p&&/STYLE|SCRIPT/.test(p.tagName))continue;const v=x.textContent.trim().replace(/\\s+/g,' ');if(v)s.push(v)}return s.join(' | ')})()`;
+const ruleFor = (slug) => getPlatformRules().platforms?.[slug]?.follower || {};
+const pauseFn = (drv) => (ms) => (drv?.sleep ? drv.sleep(ms) : sleepJitter(ms, 0.25));
 
 export const followerCollectors = {
   async bilibili(drv) {
-    const r = await drv.withTab('https://member.bilibili.com/platform/home', (t) => (
-      drv.evaluate(t, `Promise.all([${get('/x/web/index/stat')},${get('/x/web/data/v2/overview/stat/graph?period=2&s_locale=zh_CN&type=fan')}]).then(([a,b])=>({total:a.data&&a.data.total_fans,inc:a.data&&a.data.incr_fans,tend:(b.data&&b.data.tendency)||[]}))`)
+    const f = ruleFor('bilibili');
+    const statApi = f.statApi || '/x/web/index/stat';
+    const graphApi = f.graphApi || '/x/web/data/v2/overview/stat/graph?period=2&s_locale=zh_CN&type=fan';
+    const r = await drv.withTab(f.url || 'https://member.bilibili.com/platform/home', (t) => (
+      drv.evaluate(t, `Promise.all([${get(statApi)},${get(graphApi)}]).then(([a,b])=>({total:a.data&&a.data.total_fans,inc:a.data&&a.data.incr_fans,tend:(b.data&&b.data.tendency)||[]}))`)
     ));
     return r && r.total != null ? {
       total: r.total,
@@ -25,10 +38,12 @@ export const followerCollectors = {
   },
 
   async douyin(drv) {
-    const sleep = drv.sleep || defaultSleep;
-    const r = await drv.withTab('https://creator.douyin.com/creator-micro/home', async (t) => {
+    const f = ruleFor('douyin');
+    const sleep = pauseFn(drv);
+    const userApi = f.userApi || '/web/api/media/user/info/';
+    const r = await drv.withTab(f.url || 'https://creator.douyin.com/creator-micro/home', async (t) => {
       await sleep(3000);
-      const total = await drv.evaluate(t, `${get('/web/api/media/user/info/')}.then(x=>x.user&&x.user.follower_count)`);
+      const total = await drv.evaluate(t, `${get(userApi)}.then(x=>x.user&&x.user.follower_count)`);
       const observedAt = new Date().toISOString();
       // The last 30 days' totals; without them today's count still counts.
       const past = total != null ? await drv.evaluate(t, call(douyinFansPage)).catch((e) => ({ error: String(e.message || e).slice(0, 80) })) : null;
@@ -39,10 +54,12 @@ export const followerCollectors = {
   },
 
   async xhs(drv) {
-    const sleep = drv.sleep || defaultSleep;
-    const r = await drv.withTab('https://creator.xiaohongshu.com/statistics/fans-data', async (t) => {
+    const f = ruleFor('xhs');
+    const sleep = pauseFn(drv);
+    const apiPath = f.apiPath || '/api/galaxy/creator/data/fans/overall_new';
+    const r = await drv.withTab(f.url || 'https://creator.xiaohongshu.com/statistics/fans-data', async (t) => {
       await sleep(3000);
-      return drv.evaluate(t, `${get('/api/galaxy/creator/data/fans/overall_new')}.then(x=>{const d=x.data.thirty,m=(a)=>Object.fromEntries((a||[]).map(i=>[i.date,i.count]));const g=m(d.rise_fans_list),l=m(d.leave_fans_list);return {total:d.fans_count,list:(d.fans_list||[]).map(i=>({date:i.date,total:i.count,gain:g[i.date],loss:l[i.date]}))}})`);
+      return drv.evaluate(t, `${get(apiPath)}.then(x=>{const d=x.data.thirty,m=(a)=>Object.fromEntries((a||[]).map(i=>[i.date,i.count]));const g=m(d.rise_fans_list),l=m(d.leave_fans_list);return {total:d.fans_count,list:(d.fans_list||[]).map(i=>({date:i.date,total:i.count,gain:g[i.date],loss:l[i.date]}))}})`);
     });
     return r && r.total != null ? {
       total: r.total,
@@ -51,18 +68,22 @@ export const followerCollectors = {
   },
 
   async channels(drv) {
-    const sleep = drv.sleep || defaultSleep;
-    const text = await drv.withTab('https://channels.weixin.qq.com/platform/statistic/follower', async (t) => {
+    const f = ruleFor('channels');
+    const sleep = pauseFn(drv);
+    const shadowExpr = shadowTextExpr(f.shadowHost || 'wujie-app');
+    const totalRe = new RegExp(f.totalRegex || '关注者总数 \\| ([\\d,.万]+)');
+    const historyRe = new RegExp(f.historyRegex || '(\\d{4})\\/(\\d{1,2})\\/(\\d{1,2}) \\| (-?[\\d,]+) \\| ([\\d,]+) \\| ([\\d,]+) \\| ([\\d,]+)', 'g');
+    const text = await drv.withTab(f.url || 'https://channels.weixin.qq.com/platform/statistic/follower', async (t) => {
       for (let i = 0; i < 8; i++) {
         await sleep(2000);
-        const s = await drv.evaluate(t, SHADOW_TEXT).catch(() => '');
+        const s = await drv.evaluate(t, shadowExpr).catch(() => '');
         if (/关注者总数 \| \d/.test(s) && /\d{4}\/\d+\/\d+ \|/.test(s)) return s;
       }
-      return drv.evaluate(t, SHADOW_TEXT);
+      return drv.evaluate(t, shadowExpr);
     }, { wait: 9000 });
-    const total = parseMetricNumber(((text || '').match(/关注者总数 \| ([\d,.万]+)/) || [])[1]);
+    const total = parseMetricNumber(((text || '').match(totalRe) || [])[1]);
     if (total == null) return null;
-    const history = [...String(text || '').matchAll(/(\d{4})\/(\d{1,2})\/(\d{1,2}) \| (-?[\d,]+) \| ([\d,]+) \| ([\d,]+) \| ([\d,]+)/g)]
+    const history = [...String(text || '').matchAll(historyRe)]
       .map((m) => ({
         day: `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`,
         total: parseMetricNumber(m[7]),
@@ -71,8 +92,12 @@ export const followerCollectors = {
   },
 
   async youtube(drv) {
-    const sleep = drv.sleep || defaultSleep;
-    const r = await drv.withTab('https://studio.youtube.com/', async (t) => {
+    const f = ruleFor('youtube');
+    const sleep = pauseFn(drv);
+    const subsRe = new RegExp(f.subscribersRegex || '(?:当前订阅人数|Current subscribers)\\s*\\n?\\s*([\\d,.]+\\s*[万KM]?)');
+    const joinUrlRe = new RegExp(f.joinUrlRegex || '\\/youtubei\\/v1\\/yta_web\\/join');
+    const channelLinkSelector = f.channelLinkSelector || 'a[href^="/channel/"]';
+    const r = await drv.withTab(f.url || 'https://studio.youtube.com/', async (t) => {
       let text = '';
       for (let i = 0; i < 8 && !text; i++) {
         await sleep(2500);
@@ -81,14 +106,46 @@ export const followerCollectors = {
       }
       // When the count was read, not when the history after it finished (that can be past midnight).
       const observedAt = new Date().toISOString();
-      // Then 数据分析's daily changes, for the days before today.
-      const read = () => drv.evaluate(t, call(youtubeSubscribersPage, { days: 90 })).catch((e) => ({ error: String(e.message || e).slice(0, 80) }));
-      let past = text ? await read() : null;
+      const readViaCdp = async () => {
+        if (typeof drv.captureNetworkRequests !== 'function') {
+          return drv.evaluate(t, 'youtube-history-cdp').catch((e) => ({ error: String(e.message || e).slice(0, 80) }));
+        }
+        const info = await drv.evaluate(t, call(youtubeFindChannelInfo, { channelLinkSelector }))
+          .catch((e) => ({ error: String(e.message || e).slice(0, 80) }));
+        if (!info || info.error || !info.channel) return info || { error: '没找到「数据分析」入口' };
+
+        const captured = await drv.captureNetworkRequests(t, {
+          urlPattern: joinUrlRe,
+          timeoutMs: 22000,
+          triggerFn: async (hasMatch) => {
+            for (let attempt = 0; attempt < 4 && !hasMatch(); attempt++) {
+              await drv.evaluate(t, call(youtubeNavigateAnalyticsStep, { step: attempt, channelLinkSelector })).catch(() => {});
+              for (let i = 0; i < 10 && !hasMatch(); i++) {
+                await sleep(500);
+              }
+            }
+          },
+        }).catch((e) => ({ error: String(e.message || e).slice(0, 80) }));
+
+        if (captured?.error) return { error: captured.error };
+        const req = captured?.requests?.[0];
+        if (!req || !req.postData) return { error: '数据分析没有加载出来' };
+
+        return drv.evaluate(t, call(youtubeReplayJoinRequest, {
+          url: req.url,
+          headers: req.headers,
+          postBody: req.postData,
+          channel: info.channel,
+          days: 90,
+        })).catch((e) => ({ error: String(e.message || e).slice(0, 80) }));
+      };
+
+      let past = text ? await readViaCdp() : null;
       // Studio sometimes reloads the tab under the read: once more on the page it settled on.
-      if (past && /navigated|closed/.test(past.error || '')) { await sleep(4000); past = await read(); }
+      if (past && /navigated|closed/.test(past.error || '')) { await sleep(4000); past = await readViaCdp(); }
       return { text, past, observedAt };
     }, { wait: 9000 });
-    const total = parseMetricNumber(((r && r.text) || '').match(/(?:当前订阅人数|Current subscribers)\s*\n?\s*([\d,.]+\s*[万KM]?)/)?.[1]);
+    const total = parseMetricNumber(((r && r.text) || '').match(subsRe)?.[1]);
     if (total == null) return null;
     const past = r.past && !r.past.error && Array.isArray(r.past.days) ? youtubeTotals(r.past) : [];
     return { total, observedAt: r.observedAt, history: past, ...(r.past && r.past.error ? { historyError: r.past.error } : {}) };
@@ -96,11 +153,14 @@ export const followerCollectors = {
 
   async x(drv, profile) {
     if (!profile?.xHandle) return null;
-    const sleep = drv.sleep || defaultSleep;
-    const s = await drv.withTab(`https://x.com/${profile.xHandle}`, async (t) => {
+    const f = ruleFor('x');
+    const sleep = pauseFn(drv);
+    const url = (f.urlTemplate || 'https://x.com/{handle}').replace('{handle}', profile.xHandle);
+    const sel = f.linkSelector || 'a[href$="/verified_followers"],a[href$="/followers"]';
+    const s = await drv.withTab(url, async (t) => {
       for (let i = 0; i < 6; i++) {
         await sleep(2000);
-        const v = await drv.evaluate(t, `(document.querySelector('a[href$="/verified_followers"],a[href$="/followers"]')||{}).innerText||''`).catch(() => '');
+        const v = await drv.evaluate(t, `(document.querySelector(${JSON.stringify(sel)})||{}).innerText||''`).catch(() => '');
         if (v) return v;
       }
       return '';
@@ -110,18 +170,21 @@ export const followerCollectors = {
   },
 
   async instagram(drv) {
-    const sleep = drv.sleep || defaultSleep;
-    const n = await drv.withTab('https://www.instagram.com/', async (t) => {
+    const f = ruleFor('instagram');
+    const sleep = pauseFn(drv);
+    const avatarRe = new RegExp(f.avatarRegex || '的头像|profile picture', 'i');
+    const followersRe = new RegExp(f.followersRegex || '([\\d,.]+\\s*[万KM]?)\\s*(?:粉丝|位粉丝|followers)', 'i');
+    const n = await drv.withTab(f.url || 'https://www.instagram.com/', async (t) => {
       let u = null;
       for (let i = 0; i < 8 && !u; i++) {
         await sleep(2000);
-        u = await drv.evaluate(t, `(()=>{const i=[...document.querySelectorAll('a[href] img[alt]')].find(i=>/的头像|profile picture/i.test(i.alt)&&i.getBoundingClientRect().x<150);return i?i.closest('a').getAttribute('href'):null})()`).catch(() => null);
+        u = await drv.evaluate(t, `(()=>{const i=[...document.querySelectorAll('a[href] img[alt]')].find(i=>${avatarRe.toString()}.test(i.alt)&&i.getBoundingClientRect().x<150);return i?i.closest('a').getAttribute('href'):null})()`).catch(() => null);
       }
       if (!u) return null;
       await drv.evaluate(t, `(location.href=${JSON.stringify(u)},1)`);
       for (let i = 0; i < 8; i++) {
         await sleep(2500);
-        const v = await drv.evaluate(t, `(document.body.innerText.match(/([\\d,.]+\\s*[万KM]?)\\s*(?:粉丝|位粉丝|followers)/i)||[])[1]||''`).catch(() => '');
+        const v = await drv.evaluate(t, `(document.body.innerText.match(${followersRe.toString()})||[])[1]||''`).catch(() => '');
         if (v) return v;
       }
       return null;
@@ -131,18 +194,24 @@ export const followerCollectors = {
   },
 
   async tiktok(drv) {
-    const sleep = drv.sleep || defaultSleep;
-    const r = await drv.withTab('https://www.tiktok.com/tiktokstudio', async (t) => {
+    const f = ruleFor('tiktok');
+    const sleep = pauseFn(drv);
+    const countSel = f.countSelector || '[data-e2e="followers-count"], [data-e2e="user-followers"]';
+    const profileSel = f.profileSelector || 'a[href^="/@"], [data-e2e="nav-profile"] a[href^="/@"]';
+    const primaryRe = new RegExp(f.primaryRegex || '(?:Total followers|Followers|总粉丝|粉丝数)\\s*[\\n:：]?\\s*([\\d,.]+\\s*[万KM]?)', 'i');
+    const secondaryRe = new RegExp(f.secondaryRegex || '([\\d,.]+\\s*[万KM]?)\\s*(?:Followers|粉丝)', 'i');
+    const rehydrationId = f.rehydrationId || '__UNIVERSAL_DATA_FOR_REHYDRATION__';
+    const r = await drv.withTab(f.url || 'https://www.tiktok.com/tiktokstudio', async (t) => {
       let studioData = null;
       for (let i = 0; i < 8; i++) {
         await sleep(2000);
         const res = await drv.evaluate(t, `(() => {
           const href = String(location.href || '');
           if (/\\/(login|passport|signin)/i.test(href)) return { loggedOut: true };
-          const el = document.querySelector('[data-e2e="followers-count"], [data-e2e="user-followers"]');
+          const el = document.querySelector(${JSON.stringify(countSel)});
           const domCount = el ? (el.innerText || el.textContent || '').trim() : '';
           const bodyText = (document.body && document.body.innerText) || '';
-          const navProfile = document.querySelector('a[href^="/@"], [data-e2e="nav-profile"] a[href^="/@"]');
+          const navProfile = document.querySelector(${JSON.stringify(profileSel)});
           const profileHref = navProfile ? (navProfile.getAttribute('href') || '') : '';
           return { loggedOut: false, domCount, bodyText, profileHref };
         })()`).catch(() => null);
@@ -159,8 +228,7 @@ export const followerCollectors = {
         total = parseMetricNumber(studioData.domCount);
       }
       if (total == null && studioData?.bodyText) {
-        const m = studioData.bodyText.match(/(?:Total followers|Followers|总粉丝|粉丝数)\s*[\n:：]?\s*([\d,.]+\s*[万KM]?)/i)
-          || studioData.bodyText.match(/([\d,.]+\s*[万KM]?)\s*(?:Followers|粉丝)/i);
+        const m = studioData.bodyText.match(primaryRe) || studioData.bodyText.match(secondaryRe);
         if (m) total = parseMetricNumber(m[1]);
       }
       if (total == null) {
@@ -174,7 +242,7 @@ export const followerCollectors = {
           for (let j = 0; j < 6; j++) {
             await sleep(2000);
             const fallback = await drv.evaluate(t, `(() => {
-              const s = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+              const s = document.getElementById(${JSON.stringify(rehydrationId)});
               if (s && s.textContent) {
                 try {
                   const json = JSON.parse(s.textContent);

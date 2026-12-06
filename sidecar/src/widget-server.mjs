@@ -3,24 +3,75 @@ import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { SIDECAR_ROOT, loadConfig, supportDefault } from './config.mjs';
+import { SIDECAR_ROOT, defaultSidecarDataDir, loadConfig, supportDefault } from './config.mjs';
 import { fetchWidgetSummary } from './inchwise-bridge.mjs';
 
-export function defaultThumbCacheDir({ env = process.env, platform = process.platform, rootOverride, config } = {}) {
+export { defaultSidecarDataDir };
+
+export function defaultThumbCacheDir(opts = {}) {
+  const platform = opts?.platform ?? process.platform;
   const pathMod = platform === 'win32' ? path.win32 : path;
-  const dbEnv = String(env.SIDECAR_DB || '').trim();
-  if (dbEnv && dbEnv !== ':memory:') {
-    return pathMod.join(pathMod.dirname(pathMod.resolve(dbEnv)), 'thumbs');
+  return pathMod.join(defaultSidecarDataDir(opts), 'thumbs');
+}
+
+export function defaultTunnelFilePath(opts = {}) {
+  const platform = opts?.platform ?? process.platform;
+  const pathMod = platform === 'win32' ? path.win32 : path;
+  return pathMod.join(defaultSidecarDataDir(opts), 'tunnel.json');
+}
+
+function isPrivateLanIpv4(ip) {
+  if (/^192\.168\.\d+\.\d+$/.test(ip) || /^10\.\d+\.\d+\.\d+$/.test(ip)) {
+    return true;
   }
-  if (rootOverride) {
-    return pathMod.join(pathMod.resolve(rootOverride), 'sidecar', 'data', 'thumbs');
+  const m = /^172\.(\d+)\.\d+\.\d+$/.exec(ip);
+  if (m) {
+    const second = Number(m[1]);
+    return second >= 16 && second <= 31;
   }
-  if (config?.inchwiseRoot) {
-    return pathMod.join(pathMod.resolve(config.inchwiseRoot), 'sidecar', 'data', 'thumbs');
+  return false;
+}
+
+export function detectLanHost({
+  networkInterfaces = os.networkInterfaces,
+  hostname = os.hostname,
+  platform = process.platform,
+} = {}) {
+  const ifaces = typeof networkInterfaces === 'function' ? networkInterfaces() : networkInterfaces;
+  const candidates = [];
+  for (const entries of Object.values(ifaces || {})) {
+    for (const info of entries || []) {
+      const family = typeof info?.family === 'number' ? (info.family === 4 ? 'IPv4' : 'IPv6') : info?.family;
+      if (!info || info.internal || family !== 'IPv4' || !info.address) continue;
+      if (info.address.startsWith('169.254.')) continue;
+      candidates.push(info.address);
+    }
   }
-  return pathMod.join(supportDefault(undefined, { platform, env }), 'Inchwise', 'sidecar', 'data', 'thumbs');
+  const privateIp = candidates.find(isPrivateLanIpv4);
+  if (privateIp) return privateIp;
+  if (candidates.length > 0) return candidates[0];
+
+  if (platform === 'darwin') {
+    const rawHost = String(typeof hostname === 'function' ? hostname() : hostname || '').trim();
+    if (rawHost && rawHost.toLowerCase() !== 'localhost') {
+      return rawHost.endsWith('.local') ? rawHost : `${rawHost}.local`;
+    }
+  }
+  return '127.0.0.1';
+}
+
+export function readTunnelUrl(opts = {}) {
+  const filePath = opts.tunnelFilePath || defaultTunnelFilePath(opts);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const url = typeof parsed?.url === 'string' ? parsed.url.trim() : '';
+    return /^https?:\/\//i.test(url) ? url.replace(/\/+$/, '') : '';
+  } catch {
+    return '';
+  }
 }
 
 export function timingSafeTokenEqual(a, b) {
@@ -391,7 +442,19 @@ export function createWidgetRequestHandler({
       return send(res, 401, { error: '小组件只读口令无效或未配置 widgetToken' });
     }
 
-    const baseUrl = config.web?.publicUrl || `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers.host || `127.0.0.1:${config.web?.port || 8787}`}`;
+    const reqHost = String(req.headers.host || '').trim();
+    const isLoopbackReqHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqHost);
+    const configuredBindHost = String(config.web?.host || '0.0.0.0').trim();
+    const fallbackHost =
+      configuredBindHost === '127.0.0.1'
+        ? `127.0.0.1:${config.web?.port || 8787}`
+        : `${detectLanHost()}:${config.web?.port || 8787}`;
+    const tunnelUrl = readTunnelUrl({ rootOverride, config });
+    const baseUrl =
+      config.web?.publicUrl ||
+      (reqHost && !(isLoopbackReqHost && configuredBindHost !== '127.0.0.1')
+        ? `${req.headers['x-forwarded-proto'] || 'http'}://${reqHost}`
+        : tunnelUrl || `http://${fallbackHost}`);
 
     if (url.pathname === '/api/widget') {
       // The cover is fetched from /api/widget/img; the phone has no use for where it sits on this Mac.
@@ -431,30 +494,72 @@ export function createWidgetRequestHandler({
   };
 }
 
+const TRYCLOUDFLARE_URL_RE = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com\b/;
+
+function writeTunnelFileAtomic(filePath, url) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(
+    tmpPath,
+    JSON.stringify({ url, updatedAt: new Date().toISOString() }, null, 2),
+    'utf8',
+  );
+  fs.renameSync(tmpPath, filePath);
+}
+
 export function startTunnelIfConfigured(config, deps = {}) {
   if (!config.web?.tunnelEnabled) return null;
   const platform = deps.platform ?? process.platform;
   const execFileSyncImpl = deps.execFileSync || execFileSync;
-  let hasCloudflared = false;
-  if (platform === 'win32') {
-    try {
-      execFileSyncImpl('where.exe', ['cloudflared'], { windowsHide: true, stdio: 'ignore', timeout: 3000 });
-      hasCloudflared = true;
-    } catch {}
-  } else {
-    hasCloudflared = fs.existsSync('/opt/homebrew/bin/cloudflared') || fs.existsSync('/usr/local/bin/cloudflared');
+  const spawnImpl = deps.spawn || spawn;
+  let hasCloudflared = typeof deps.hasCloudflared === 'boolean' ? deps.hasCloudflared : false;
+  if (typeof deps.hasCloudflared !== 'boolean') {
+    if (platform === 'win32') {
+      try {
+        execFileSyncImpl('where.exe', ['cloudflared'], { windowsHide: true, stdio: 'ignore', timeout: 3000 });
+        hasCloudflared = true;
+      } catch {}
+    } else {
+      hasCloudflared = fs.existsSync('/opt/homebrew/bin/cloudflared') || fs.existsSync('/usr/local/bin/cloudflared');
+    }
   }
   if (!hasCloudflared) {
     console.warn('[widget] 已启用 tunnelEnabled，但本机未找到 cloudflared，跳过隧道启动');
     return null;
   }
   const port = Number(config.web?.port || 8787);
-  const child = spawn('cloudflared', ['tunnel', '--url', `http://127.0.0.1:${port}`], {
-    stdio: 'ignore',
+  const tunnelFilePath =
+    deps.tunnelFilePath ||
+    defaultTunnelFilePath({
+      env: deps.env,
+      platform,
+      rootOverride: deps.rootOverride,
+      config,
+    });
+
+  const child = spawnImpl('cloudflared', ['tunnel', '--url', `http://127.0.0.1:${port}`], {
+    stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
     ...(platform === 'win32' ? { windowsHide: true } : {}),
   });
-  child.unref();
+
+  let lastWrittenUrl = '';
+  const handleOutputChunk = (chunk) => {
+    const text = String(chunk || '');
+    const m = TRYCLOUDFLARE_URL_RE.exec(text);
+    if (m && m[0] !== lastWrittenUrl) {
+      lastWrittenUrl = m[0];
+      try {
+        writeTunnelFileAtomic(tunnelFilePath, lastWrittenUrl);
+      } catch (err) {
+        console.warn('[widget] 写入隧道地址失败：', err?.message || err);
+      }
+    }
+  };
+  child.stderr?.on('data', handleOutputChunk);
+  child.stdout?.on('data', handleOutputChunk);
+  child.unref?.();
   return child;
 }
 
@@ -487,10 +592,12 @@ export function startWidgetServer({
     server.listen(Number(port), host, () => {
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      const publicHost =
+        host === '0.0.0.0' || host === '::' || !host ? detectLanHost() : host;
       resolve({
         server,
         port: actualPort,
-        url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${actualPort}`,
+        url: `http://${publicHost}:${actualPort}`,
       });
     });
   });

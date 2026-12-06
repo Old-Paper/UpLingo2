@@ -1045,6 +1045,16 @@ export async function installMockBridge(
           lastMessage: null as string | null,
         },
         lastDeletedTombstone: null,
+        deletedBenchmarkAccounts: [] as Array<{
+          stateId: string;
+          account: BenchmarkAccountDto;
+          snapshots?: unknown;
+          works?: unknown;
+        }>,
+        deletedBenchmarkVideos: [] as Array<{
+          stateId: string;
+          video: BenchmarkVideoDto;
+        }>,
         backups: [{ fileName: 'state-2026-11-26-090000.json', sizeBytes: 4096 }],
         backupPayloads: {},
         trayVisible: true,
@@ -1141,11 +1151,15 @@ export async function installMockBridge(
         dayDist: number;
       }> = [];
 
-      for (const sched of st.publishSchedules as PublishScheduleDto[]) {
+      const activeSchedules = (st.publishSchedules as PublishScheduleDto[]).filter(
+        (sched) => sched.triageState !== 'inbox' && sched.triageState !== 'evergreen',
+      );
+      for (const sched of activeSchedules) {
         const schedEpoch = civilDayToEpochDays(sched.scheduledDay);
-        const schedTitle = sched.title.trim().toLowerCase();
         for (const rawPlat of sched.platforms) {
           const platform = normalizePlatform(rawPlat);
+          const variantTitle = sched.platformVariants?.[platform]?.trim();
+          const schedTitle = (variantTitle || sched.title).trim().toLowerCase();
           for (const pw of publishedWorks) {
             if (pw.work.brand !== sched.brand || pw.work.platform !== platform) continue;
             const explicitLink =
@@ -1196,17 +1210,18 @@ export async function installMockBridge(
       }
 
       const calendarEntries: CalendarScheduleEntry[] = [];
-      for (const sched of st.publishSchedules as PublishScheduleDto[]) {
+      for (const sched of activeSchedules) {
         for (const rawPlat of sched.platforms) {
           const platform = normalizePlatform(rawPlat);
           const slotKey = `${sched.id}::${platform}`;
           if (matchedSlotKeys.has(slotKey)) continue;
+          const variantTitle = sched.platformVariants?.[platform]?.trim();
           calendarEntries.push({
             day: sched.scheduledDay,
             accountId: null,
             brand: sched.brand,
             platform,
-            title: sched.title,
+            title: variantTitle || sched.title,
             state: 'scheduled',
             scheduleId: sched.id,
           });
@@ -1259,6 +1274,11 @@ export async function installMockBridge(
           baseUrlFromEnv: false,
           model: st.aiModel,
           modelFromEnv: false,
+        },
+        feishu: {
+          configured: Boolean(st.feishuWebhook),
+          source: st.feishuWebhook ? 'localFile' : 'unconfigured',
+          maskedPreview: st.feishuWebhook ? `htt...${String(st.feishuWebhook).slice(-4)}` : null,
         },
         dataSource: st.dataSource,
         dataSourceFromEnv: false,
@@ -1338,7 +1358,7 @@ export async function installMockBridge(
           case 'app_info':
             return {
               name: 'Inchwise',
-              version: '1.0.0',
+              version: '1.1.2',
               platform: 'macos',
               arch: 'aarch64',
               rootDir: '/tmp/inchwise-e2e-isolated',
@@ -1381,6 +1401,9 @@ export async function installMockBridge(
               st.followerWorks = parsed.followerWorks;
             }
             st.revision += 1;
+            st.lastDeletedTombstone = null;
+            st.deletedBenchmarkAccounts = [];
+            st.deletedBenchmarkVideos = [];
             saveState(st);
             emit('workspace://state-updated', { reason: 'restore_backup', revision: st.revision });
             return {
@@ -1404,6 +1427,10 @@ export async function installMockBridge(
               if (input.aiApiKey.action === 'remove') st.aiKey = null;
               else if (input.aiApiKey.action === 'set') st.aiKey = input.aiApiKey.value || null;
             }
+            if (input.feishuWebhook && typeof input.feishuWebhook === 'object') {
+              if (input.feishuWebhook.action === 'remove') st.feishuWebhook = null;
+              else if (input.feishuWebhook.action === 'set') st.feishuWebhook = input.feishuWebhook.value || null;
+            }
             if (input.aiBaseUrl && typeof input.aiBaseUrl === 'object') {
               if (input.aiBaseUrl.action === 'resetDefault') st.aiBaseUrl = 'https://api.deepseek.com';
               else if (input.aiBaseUrl.value) st.aiBaseUrl = input.aiBaseUrl.value;
@@ -1420,6 +1447,12 @@ export async function installMockBridge(
           }
           case 'migrate_keychain_credentials':
             return { migratedProviders: [], status: buildSnapshot(st).credentialsStatus };
+          case 'send_feishu_notification': {
+            if (!st.feishuWebhook) {
+              throw new Error('请先在「设置 → 团队飞书机器人通知」填写并保存 Webhook 地址。');
+            }
+            return { sent: true, message: '已发送飞书交互战报卡片' };
+          }
           case 'test_gateway_connection': {
             const src = args.source === 'tikHub' ? 'tikHub' : 'monid';
             return {
@@ -1991,6 +2024,18 @@ export async function installMockBridge(
             if (!brand) throw new Error('排期品牌不能为空。');
             if (platforms.length === 0) throw new Error('至少选择一个发布平台。');
             const now = new Date().toISOString();
+            const rawVariants =
+              input.platformVariants && typeof input.platformVariants === 'object'
+                ? Object.fromEntries(
+                    Object.entries(input.platformVariants as Record<string, string>)
+                      .map(([k, v]) => [normalizePlatform(k), String(v ?? '').trim()])
+                      .filter(([k, v]) => k && v),
+                  )
+                : null;
+            const rawClip =
+              Array.isArray(input.benchmarkClipRange) && input.benchmarkClipRange.length === 2
+                ? ([Number(input.benchmarkClipRange[0]), Number(input.benchmarkClipRange[1])] as [number, number])
+                : null;
             const item: PublishScheduleDto = {
               id: `sched-e2e-${st.idSeq++}`,
               title,
@@ -2001,6 +2046,12 @@ export async function installMockBridge(
               notes: String(input.notes ?? ''),
               benchmarkVideoId: input.benchmarkVideoId ? String(input.benchmarkVideoId).trim() : null,
               linkedWorkId: input.linkedWorkId ? String(input.linkedWorkId).trim() : null,
+              originType: input.originType ? String(input.originType).trim() : null,
+              benchmarkClipRange: rawClip,
+              hookArchetype: input.hookArchetype ? String(input.hookArchetype).trim() : null,
+              platformVariants:
+                rawVariants && Object.keys(rawVariants).length > 0 ? rawVariants : null,
+              triageState: input.triageState ? String(input.triageState).trim() : null,
               createdAt: now,
               updatedAt: now,
             };
@@ -2040,11 +2091,134 @@ export async function installMockBridge(
             if (input.linkedWorkId !== undefined) {
               item.linkedWorkId = input.linkedWorkId ? String(input.linkedWorkId).trim() : null;
             }
+            if (input.originType !== undefined) {
+              item.originType = input.originType ? String(input.originType).trim() : null;
+            }
+            if (input.benchmarkClipRange !== undefined) {
+              item.benchmarkClipRange =
+                Array.isArray(input.benchmarkClipRange) && input.benchmarkClipRange.length === 2
+                  ? [Number(input.benchmarkClipRange[0]), Number(input.benchmarkClipRange[1])]
+                  : null;
+            }
+            if (input.hookArchetype !== undefined) {
+              item.hookArchetype = input.hookArchetype ? String(input.hookArchetype).trim() : null;
+            }
+            if (input.platformVariants !== undefined) {
+              const rawVariants =
+                input.platformVariants && typeof input.platformVariants === 'object'
+                  ? Object.fromEntries(
+                      Object.entries(input.platformVariants as Record<string, string>)
+                        .map(([k, v]) => [normalizePlatform(k), String(v ?? '').trim()])
+                        .filter(([k, v]) => k && v),
+                    )
+                  : null;
+              item.platformVariants =
+                rawVariants && Object.keys(rawVariants).length > 0 ? rawVariants : null;
+            }
+            if (input.triageState !== undefined) {
+              item.triageState = input.triageState ? String(input.triageState).trim() : null;
+            }
             item.updatedAt = new Date().toISOString();
             st.revision += 1;
             saveState(st);
             emit('workspace://state-updated', { reason: 'update_publish_schedule', revision: st.revision });
             return item;
+          }
+          case 'prioritize_publish_schedule': {
+            const input = (args.input || {}) as Record<string, unknown>;
+            const targetDay = normalizeDay(String(input.targetDay ?? ''));
+            const now = new Date().toISOString();
+            const rollback: Array<{ id: string; scheduledDay: string; status: string; triageState: string | null }> = [];
+            let createdId: string | null = null;
+            let targetItem: PublishScheduleDto | undefined;
+            if (typeof input.scheduleId === 'string' && input.scheduleId.trim()) {
+              targetItem = (st.publishSchedules as PublishScheduleDto[]).find((s) => s.id === input.scheduleId);
+              if (!targetItem) throw new Error('找不到这条待插队的排期记录。');
+              rollback.push({
+                id: targetItem.id,
+                scheduledDay: targetItem.scheduledDay,
+                status: targetItem.status,
+                triageState: targetItem.triageState ?? null,
+              });
+              targetItem.scheduledDay = targetDay;
+              targetItem.status = '已排期';
+              targetItem.triageState = 'scheduled';
+              targetItem.updatedAt = now;
+            } else if (input.create && typeof input.create === 'object') {
+              const c = input.create as Record<string, unknown>;
+              createdId = `sched_${nextSeq()}`;
+              targetItem = {
+                id: createdId,
+                title: String(c.title ?? '').trim(),
+                brand: String(c.brand ?? '').trim(),
+                platforms: Array.from(new Set(((c.platforms as string[]) ?? []).map((p) => normalizePlatform(p)).filter(Boolean))),
+                scheduledDay: targetDay,
+                status: '已排期',
+                notes: String(c.notes ?? '').trim(),
+                benchmarkVideoId: c.benchmarkVideoId ? String(c.benchmarkVideoId).trim() : null,
+                linkedWorkId: null,
+                originType: c.originType ? String(c.originType).trim() : null,
+                benchmarkClipRange: Array.isArray(c.benchmarkClipRange) ? [Number(c.benchmarkClipRange[0]), Number(c.benchmarkClipRange[1])] : null,
+                hookArchetype: c.hookArchetype ? String(c.hookArchetype).trim() : null,
+                platformVariants: (c.platformVariants as Record<string, string> | null) ?? null,
+                triageState: 'scheduled',
+                createdAt: now,
+                updatedAt: now,
+              };
+              (st.publishSchedules as PublishScheduleDto[]).push(targetItem);
+            } else {
+              throw new Error('请指定待插队排期或新建内容。');
+            }
+            const targetBrand = targetItem.brand.trim();
+            const toShift = (st.publishSchedules as PublishScheduleDto[]).filter(
+              (s) =>
+                s.id !== targetItem!.id &&
+                s.brand.trim() === targetBrand &&
+                s.status === '已排期' &&
+                s.triageState !== 'inbox' &&
+                s.triageState !== 'evergreen' &&
+                s.scheduledDay >= targetDay,
+            );
+            for (const s of toShift) {
+              rollback.push({
+                id: s.id,
+                scheduledDay: s.scheduledDay,
+                status: s.status,
+                triageState: s.triageState ?? null,
+              });
+              const dt = new Date(`${s.scheduledDay}T00:00:00Z`);
+              dt.setUTCDate(dt.getUTCDate() + 1);
+              s.scheduledDay = dt.toISOString().slice(0, 10);
+              s.updatedAt = now;
+            }
+            st.revision += 1;
+            saveState(st);
+            emit('workspace://state-updated', { reason: 'prioritize_publish_schedule', revision: st.revision });
+            return { prioritized: targetItem, createdId, shiftedCount: toShift.length, rollback };
+          }
+          case 'restore_publish_schedules_batch': {
+            const input = (args.input || {}) as {
+              deleteId?: string | null;
+              restore?: Array<{ id: string; scheduledDay: string; status: string; triageState?: string | null }>;
+            };
+            const now = new Date().toISOString();
+            if (input.deleteId?.trim()) {
+              st.publishSchedules = (st.publishSchedules as PublishScheduleDto[]).filter((s) => s.id !== input.deleteId?.trim());
+            }
+            const restored: PublishScheduleDto[] = [];
+            for (const rb of input.restore ?? []) {
+              const item = (st.publishSchedules as PublishScheduleDto[]).find((s) => s.id === rb.id);
+              if (!item) continue;
+              item.scheduledDay = rb.scheduledDay;
+              item.status = rb.status;
+              item.triageState = rb.triageState ?? null;
+              item.updatedAt = now;
+              restored.push(item);
+            }
+            st.revision += 1;
+            saveState(st);
+            emit('workspace://state-updated', { reason: 'restore_publish_schedules_batch', revision: st.revision });
+            return restored;
           }
           case 'delete_publish_schedule': {
             const id = String(args.id ?? '');
@@ -2089,14 +2263,50 @@ export async function installMockBridge(
           }
           case 'remove_benchmark_account': {
             const id = String(args.id ?? '');
-            const before = st.benchmarkAccounts.length;
+            const target = (st.benchmarkAccounts as BenchmarkAccountDto[]).find((b) => b.id === id);
+            if (!target) return false;
+            const prevQueue = Array.isArray(st.deletedBenchmarkAccounts) ? st.deletedBenchmarkAccounts : [];
+            st.deletedBenchmarkAccounts = [
+              ...prevQueue.filter((item) => item.account.id !== id),
+              {
+                stateId: 'e2e-mock-state-id',
+                account: JSON.parse(JSON.stringify(target)),
+                snapshots: st.benchmarkSnapshots[id] ? JSON.parse(JSON.stringify(st.benchmarkSnapshots[id])) : undefined,
+                works: st.benchmarkWorks[id] ? JSON.parse(JSON.stringify(st.benchmarkWorks[id])) : undefined,
+              },
+            ].slice(-10);
             st.benchmarkAccounts = (st.benchmarkAccounts as BenchmarkAccountDto[]).filter((b) => b.id !== id);
-            if (st.benchmarkAccounts.length === before) return false;
             delete st.benchmarkSnapshots[id];
             delete st.benchmarkWorks[id];
             st.revision += 1;
             saveState(st);
             emit('workspace://state-updated', { reason: 'remove_benchmark_account', revision: st.revision });
+            return true;
+          }
+          case 'undo_remove_benchmark_account': {
+            const queue = Array.isArray(st.deletedBenchmarkAccounts) ? st.deletedBenchmarkAccounts : [];
+            if (queue.length === 0) {
+              throw new Error('没有可撤销的对标博主移除操作。');
+            }
+            const requested = args.accountId ? String(args.accountId) : null;
+            const tomb = requested
+              ? [...queue].reverse().find((item) => item.account.id === requested)
+              : queue[queue.length - 1];
+            if (!tomb) {
+              throw new Error('撤销目标已过期或不匹配。');
+            }
+            if (tomb.stateId !== 'e2e-mock-state-id') {
+              throw new Error('工作区已切换或恢复备份，无法撤销先前的对标博主移除。');
+            }
+            if (!(st.benchmarkAccounts as BenchmarkAccountDto[]).some((b) => b.id === tomb.account.id)) {
+              st.benchmarkAccounts.push(tomb.account);
+            }
+            if (tomb.snapshots) st.benchmarkSnapshots[tomb.account.id] = tomb.snapshots;
+            if (tomb.works) st.benchmarkWorks[tomb.account.id] = tomb.works;
+            st.deletedBenchmarkAccounts = queue.filter((item) => item.account.id !== tomb.account.id);
+            st.revision += 1;
+            saveState(st);
+            emit('workspace://state-updated', { reason: 'undo_remove_benchmark_account', revision: st.revision });
             return true;
           }
           case 'parse_benchmark_video_link':
@@ -2210,13 +2420,61 @@ export async function installMockBridge(
           }
           case 'delete_benchmark_video': {
             const videoId = String(args.videoId ?? '');
-            const before = st.benchmarkVideos.length;
+            const target = (st.benchmarkVideos as BenchmarkVideoDto[]).find((v) => v.id === videoId);
+            if (!target) return false;
+            const prevQueue = Array.isArray(st.deletedBenchmarkVideos) ? st.deletedBenchmarkVideos : [];
+            st.deletedBenchmarkVideos =
+              args.deleteLocalFiles === false
+                ? [
+                    ...prevQueue.filter((item) => item.video.id !== videoId),
+                    {
+                      stateId: 'e2e-mock-state-id',
+                      video: JSON.parse(JSON.stringify(target)),
+                    },
+                  ].slice(-10)
+                : prevQueue.filter((item) => item.video.id !== videoId);
             st.benchmarkVideos = (st.benchmarkVideos as BenchmarkVideoDto[]).filter((v) => v.id !== videoId);
-            if (st.benchmarkVideos.length === before) return false;
             st.revision += 1;
             saveState(st);
             emit('workspace://state-updated', { reason: 'delete_benchmark_video', revision: st.revision });
             return true;
+          }
+          case 'undo_delete_benchmark_video': {
+            const queue = Array.isArray(st.deletedBenchmarkVideos) ? st.deletedBenchmarkVideos : [];
+            if (queue.length === 0) {
+              throw new Error('没有可撤销的对标视频删除操作。');
+            }
+            const requested = args.videoId ? String(args.videoId) : null;
+            const tomb = requested
+              ? [...queue].reverse().find((item) => item.video.id === requested)
+              : queue[queue.length - 1];
+            if (!tomb) {
+              throw new Error('撤销目标已过期或不匹配。');
+            }
+            if (tomb.stateId !== 'e2e-mock-state-id') {
+              throw new Error('工作区已切换或恢复备份，无法撤销先前的对标视频删除。');
+            }
+            if (!(st.benchmarkVideos as BenchmarkVideoDto[]).some((v) => v.id === tomb.video.id)) {
+              st.benchmarkVideos.push(tomb.video);
+            }
+            st.deletedBenchmarkVideos = queue.filter((item) => item.video.id !== tomb.video.id);
+            st.revision += 1;
+            saveState(st);
+            emit('workspace://state-updated', { reason: 'undo_delete_benchmark_video', revision: st.revision });
+            return tomb.video;
+          }
+          case 'finalize_benchmark_video_delete': {
+            const queue = Array.isArray(st.deletedBenchmarkVideos) ? st.deletedBenchmarkVideos : [];
+            const requested = args.videoId ? String(args.videoId) : null;
+            const target = requested
+              ? [...queue].reverse().find((item) => item.video.id === requested)
+              : queue[queue.length - 1];
+            if (target) {
+              st.deletedBenchmarkVideos = queue.filter((item) => item.video.id !== target.video.id);
+              saveState(st);
+              return true;
+            }
+            return false;
           }
           case 'download_benchmark_video': {
             const videoId = String(args.videoId ?? '');
@@ -2403,6 +2661,8 @@ export async function installMockBridge(
             return null;
           case 'scan_agent_inbox':
             return { importedCount: 0, rejectedFiles: [], processedFiles: [] };
+          case 'search_workspace_corpus':
+            return [];
           case 'save_csv_mapping':
             return args.input;
           case 'preview_csv_import':
@@ -2454,11 +2714,38 @@ export async function installMockBridge(
         saveState(st);
         return { ok: true, brand, summary, lines, exitCode: 0, rawOutput: summary };
       },
-      async login(input: { brand: string }) {
+      async login(input: { brand: string; targetBrand?: string | null; only?: string[] | null }) {
         appendLog('sidecar_login', input);
         const st = loadOrCreateState();
         const brand = (input.brand || '').trim() || '默认品牌';
-        const message = `已在品牌「${brand}」专用 Chrome 打开已添加平台的登录页`;
+        const slugToCn: Record<string, string> = {
+          bilibili: 'B站',
+          xhs: '小红书',
+          douyin: '抖音',
+          channels: '视频号',
+          youtube: 'YouTube',
+          x: 'X',
+          instagram: 'Instagram',
+          tiktok: 'TikTok',
+        };
+        let message: string;
+        if (Array.isArray(input.only)) {
+          const valid = Array.from(
+            new Set(
+              input.only
+                .map((s) => String(s || '').trim().toLowerCase())
+                .filter((s) => Boolean(slugToCn[s])),
+            ),
+          );
+          if (valid.length === 0) {
+            message = `品牌「${brand}」没有可打开的平台，未打开登录页`;
+          } else {
+            const names = valid.map((s) => slugToCn[s]).join('、');
+            message = `已在品牌「${brand}」专用 Chrome 打开 ${names} 的登录页`;
+          }
+        } else {
+          message = `已在品牌「${brand}」专用 Chrome 打开已添加平台的登录页`;
+        }
         st.sidecar.lastMessage = message;
         saveState(st);
         return { ok: true, brand, message, exitCode: 0 };

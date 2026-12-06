@@ -4,9 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
 import { isExecutableFile, loadConfig } from '../src/config.mjs';
-import { formatCohortCardText, formatDailyTelemetryText, toFeishuCard } from '../src/feishu.mjs';
-import { startWidgetServer, timingSafeTokenEqual } from '../src/widget-server.mjs';
+import { createNotifier, formatCohortCardText, formatDailyTelemetryText, toFeishuCard } from '../src/feishu.mjs';
+import {
+  defaultTunnelFilePath,
+  detectLanHost,
+  startTunnelIfConfigured,
+  startWidgetServer,
+  timingSafeTokenEqual,
+} from '../src/widget-server.mjs';
 
 test('Feishu cards cover awaiting_user, login-expired, schedule-mismatch, pending-queued, and cohort-review', () => {
   const cAwait = toFeishuCard('👉 评论区网络\n视频号：待你点发布（已核对定时）', { brand: '墨点实验室' });
@@ -172,6 +179,71 @@ test('Read-only Widget HTTP server enforces token auth, rejects writes, serves d
     await assert.rejects(startWidgetServer({ config: { ...testCfg, web: { ...testCfg.web, widgetToken: 'short' } } }), /至少 24 位/);
   } finally {
     if (serverObj?.server) await new Promise((r) => serverObj.server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('detectLanHost prefers private IPv4 and falls back to .local on macOS', () => {
+  assert.equal(
+    detectLanHost({
+      networkInterfaces: {
+        lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+        en0: [{ address: '192.168.50.42', family: 'IPv4', internal: false }],
+      },
+      platform: 'darwin',
+    }),
+    '192.168.50.42',
+  );
+  assert.equal(
+    detectLanHost({
+      networkInterfaces: { lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }] },
+      hostname: () => 'Milo-MacBook',
+      platform: 'darwin',
+    }),
+    'Milo-MacBook.local',
+  );
+  assert.equal(
+    detectLanHost({
+      networkInterfaces: { lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }] },
+      hostname: () => 'winbox',
+      platform: 'win32',
+    }),
+    '127.0.0.1',
+  );
+});
+
+test('startTunnelIfConfigured writes cloudflared stderr URL to app data dir and feishu notifier reads it', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'inchwise-tunnel-'));
+  try {
+    const dbPath = path.join(tmp, 'sidecar', 'data', 'hub.db');
+    const env = { SIDECAR_DB: dbPath };
+    const expectedTunnelFile = defaultTunnelFilePath({ env, platform: 'darwin' });
+    assert.equal(expectedTunnelFile, path.join(tmp, 'sidecar', 'data', 'tunnel.json'));
+
+    const fakeChild = new EventEmitter();
+    fakeChild.stdout = new EventEmitter();
+    fakeChild.stderr = new EventEmitter();
+    fakeChild.unref = () => {};
+
+    const spawned = startTunnelIfConfigured(
+      { web: { tunnelEnabled: true, port: 8787 } },
+      {
+        hasCloudflared: true,
+        env,
+        platform: 'darwin',
+        spawn: () => fakeChild,
+      },
+    );
+    assert.equal(spawned, fakeChild);
+
+    fakeChild.stderr.emit('data', Buffer.from('INF +-------------------------------------------+\nINF |  https://gentle-river-test.trycloudflare.com  |\n'));
+    const saved = JSON.parse(fs.readFileSync(expectedTunnelFile, 'utf8'));
+    assert.equal(saved.url, 'https://gentle-river-test.trycloudflare.com');
+
+    const notify = createNotifier({ feishuWebhook: '' }, { env, platform: 'darwin' });
+    const res = await notify('🎉 已完成发布', { brand: '测试品牌', quiet: true });
+    assert.equal(res.card.elements.at(-1).actions[0].url, 'https://gentle-river-test.trycloudflare.com');
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -5,6 +5,7 @@ import {
   openExternalUrl,
   refreshBenchmarks,
   removeBenchmarkAccount,
+  undoRemoveBenchmarkAccount,
   type AccountDto,
   type BenchmarkAccountDto,
   type BenchmarkSnapshotDto,
@@ -12,7 +13,9 @@ import {
   type BenchmarkWorksCacheDto,
   type FollowerWorkDto,
 } from '../../api';
+import { useAccountUndo } from '../../state/accountUndo';
 import {
+  CachedMediaImage,
   formatCompactNumber,
   PlatformLogo,
   SketchButton,
@@ -23,7 +26,11 @@ import {
   findMatchingBenchmarkVideo,
   resolveBenchmarkWorkUrl,
 } from '../../domain/benchmark';
-import { formatUpdateTimeLabel, getLocalTodayDay } from '../../domain/followerTrends';
+import {
+  extractLocalDateKey,
+  formatUpdateTimeLabel,
+  getLocalTodayDay,
+} from '../../domain/followerTrends';
 
 export interface BenchmarkBloggerDetailProps {
   account: BenchmarkAccountDto;
@@ -49,6 +56,7 @@ export function BenchmarkBloggerDetail({
   const todayDay = getLocalTodayDay();
   const [refreshing, setRefreshing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const { registerUndoAction } = useAccountUndo();
   const [busyWorkId, setBusyWorkId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [failedCoverIds, setFailedCoverIds] = useState<Set<string>>(() => new Set());
@@ -105,12 +113,24 @@ export function BenchmarkBloggerDetail({
 
   const handleRemove = async () => {
     const gen = ++actionGenRef.current;
-    const targetId = account.id;
+    const target = { ...account };
     setRefreshing(true);
     try {
-      await removeBenchmarkAccount(targetId);
+      const removed = await removeBenchmarkAccount(target.id);
       if (mountedRef.current && actionGenRef.current === gen) {
         setConfirmRemove(false);
+      }
+      if (removed) {
+        registerUndoAction({
+          id: `benchmarkAccount:${target.id}:${Date.now()}`,
+          kind: 'benchmarkAccount',
+          toastText: `已移除对标博主「${target.name}」`,
+          successMessage: `已恢复对标博主「${target.name}」。`,
+          onUndo: async () => {
+            await undoRemoveBenchmarkAccount(target.id);
+            return { tab: 'benchmarks' };
+          },
+        });
       }
     } catch (err) {
       if (mountedRef.current && actionGenRef.current === gen) {
@@ -172,7 +192,7 @@ export function BenchmarkBloggerDetail({
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <PlatformLogo platform={account.platform} size={22} />
               <div>
-                <h2 style={{ margin: 0, fontSize: 'var(--text-page-title)', fontWeight: 700 }}>
+                <h2 style={{ margin: 0, fontSize: 'var(--text-page-title)', fontWeight: 600 }}>
                   {account.name}
                 </h2>
                 <span style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink-muted)' }}>
@@ -304,10 +324,11 @@ export function BenchmarkBloggerDetail({
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: '1 1 200px' }}>
                         {w.coverUrl && !failedCoverIds.has(w.id) ? (
                           <span className="wb-entry-thumb wb-entry-thumb--lg" aria-hidden="true">
-                            <img
+                            <CachedMediaImage
                               src={w.coverUrl}
+                              folder="workCovers"
+                              cacheKey={`${account.id}_${w.id}`}
                               alt=""
-                              referrerPolicy="no-referrer"
                               onError={() =>
                                 setFailedCoverIds((prev) => new Set(prev).add(w.id))
                               }
@@ -340,7 +361,7 @@ export function BenchmarkBloggerDetail({
                           </SketchButton>
                         ) : (
                           <SketchButton
-                            variant="primaryInk"
+                            variant="quiet"
                             size="sm"
                             disabled={busyWorkId === w.id}
                             onClick={() => void handleDownloadForStudy(w)}
@@ -355,7 +376,7 @@ export function BenchmarkBloggerDetail({
                       {w.views !== null ? <span>播放 {formatCompactNumber(w.views)}</span> : null}
                       {w.likes !== null ? <span>· 赞 {formatCompactNumber(w.likes)}</span> : null}
                       {w.comments !== null ? <span>· 评论 {formatCompactNumber(w.comments)}</span> : null}
-                      {w.publishedAt ? <span>· {w.publishedAt.slice(0, 10)}</span> : null}
+                      {w.publishedAt ? <span>· {extractLocalDateKey(w.publishedAt) ?? w.publishedAt.slice(0, 10)}</span> : null}
                     </div>
                   </div>
                 );

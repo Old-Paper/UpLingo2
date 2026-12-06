@@ -7,14 +7,18 @@ use crate::ai::comments::{
     load_work_comments as read_comments_file, save_work_comments as write_comments_file,
     LocalCommentInsights, WorkCommentFile,
 };
+use crate::state::mutations::{PublishScheduleCreateExtras, PublishScheduleUpdateExtras};
 use crate::state::numeric::ChineseNumberParser;
 use crate::state::{
-    AccountSnapshotStatus, AgentInboxScanReport, CsvImportPreview, ReconciledSchedulesResult,
-    RecordSnapshotParams,
+    AccountSnapshotStatus, AgentInboxScanReport, CsvImportPreview, PublishScheduleRollbackItem,
+    ReconciledSchedulesResult, RecordSnapshotParams,
 };
-use crate::{ManagedAccountUndo, ManagedImageCache, ManagedWorkspaceStore};
+use serde::{Deserialize, Deserializer, Serialize};
+use crate::{
+    ManagedAccountUndo, ManagedActiveDownloads, ManagedActiveTranscriptions, ManagedImageCache,
+    ManagedWorkspaceStore,
+};
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -80,6 +84,8 @@ pub struct RecordSnapshotInput {
     pub source: Option<String>,
     pub captured_at: Option<String>,
     pub status_override: Option<String>,
+    #[serde(default)]
+    pub replace_snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -149,6 +155,24 @@ pub struct CreatePublishScheduleInput {
     pub notes: Option<String>,
     pub benchmark_video_id: Option<String>,
     pub linked_work_id: Option<String>,
+    #[serde(default)]
+    pub origin_type: Option<String>,
+    #[serde(default)]
+    pub benchmark_clip_range: Option<[f64; 2]>,
+    #[serde(default)]
+    pub hook_archetype: Option<String>,
+    #[serde(default)]
+    pub platform_variants: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub triage_state: Option<String>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -161,8 +185,57 @@ pub struct UpdatePublishScheduleInput {
     pub scheduled_day: Option<String>,
     pub status: Option<String>,
     pub notes: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub benchmark_video_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub linked_work_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub origin_type: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub benchmark_clip_range: Option<Option<[f64; 2]>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub hook_archetype: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub platform_variants: Option<Option<BTreeMap<String, String>>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub triage_state: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishScheduleRollbackItemDto {
+    pub id: String,
+    pub scheduled_day: String,
+    pub status: String,
+    #[serde(default)]
+    pub triage_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrioritizePublishScheduleInput {
+    #[serde(default)]
+    pub schedule_id: Option<String>,
+    pub target_day: String,
+    #[serde(default)]
+    pub create: Option<CreatePublishScheduleInput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrioritizePublishScheduleResultDto {
+    pub prioritized: PublishScheduleDto,
+    pub created_id: Option<String>,
+    pub shifted_count: usize,
+    pub rollback: Vec<PublishScheduleRollbackItemDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestorePublishSchedulesBatchInput {
+    #[serde(default)]
+    pub delete_id: Option<String>,
+    pub restore: Vec<PublishScheduleRollbackItemDto>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -262,13 +335,14 @@ pub async fn update_account<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-pub fn set_account_enabled<R: tauri::Runtime>(
+pub async fn set_account_enabled<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     managed: tauri::State<'_, ManagedWorkspaceStore>,
     image_cache: tauri::State<'_, ManagedImageCache>,
     id: String,
     enabled: bool,
 ) -> Result<AccountDto, String> {
+    let _account_guard = super::gateway::account_refresh_lock(&id).lock_owned().await;
     let (dto, rev) = managed.with_store_mut(|store| {
         let rec = store
             .set_account_enabled(&id, enabled)
@@ -332,12 +406,32 @@ pub async fn delete_account<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-pub fn undo_delete_account<R: tauri::Runtime>(
+pub async fn undo_delete_account<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     managed: tauri::State<'_, ManagedWorkspaceStore>,
     undo_state: tauri::State<'_, ManagedAccountUndo>,
     undo_id: Option<String>,
 ) -> Result<UndoDeleteResult, String> {
+    let target_account_id = {
+        let guard = undo_state
+            .last_deleted
+            .lock()
+            .map_err(|_| "undo lock poisoned".to_string())?;
+        let Some(ref current) = *guard else {
+            return Err("没有可撤销的删除操作。".into());
+        };
+        if let Some(ref requested) = undo_id {
+            if current.undo_id != *requested {
+                return Err("撤销编号已过期或不匹配。".into());
+            }
+        }
+        current.account_id.clone()
+    };
+
+    let _account_guard = super::gateway::account_refresh_lock(&target_account_id)
+        .lock_owned()
+        .await;
+
     let tombstone = {
         let mut guard = undo_state
             .last_deleted
@@ -350,6 +444,9 @@ pub fn undo_delete_account<R: tauri::Runtime>(
             if current.undo_id != *requested {
                 return Err("撤销编号已过期或不匹配。".into());
             }
+        }
+        if current.account_id != target_account_id {
+            return Err("撤销目标已变更，请重试。".into());
         }
         guard.take().expect("checked Some")
     };
@@ -480,6 +577,7 @@ pub fn record_account_snapshot<R: tauri::Runtime>(
         status_override,
         submitted_by: None,
         submitted_at: None,
+        replace_snapshot_id: input.replace_snapshot_id,
     };
 
     let (dto, rev) = managed.with_store_mut(|store| {
@@ -744,7 +842,7 @@ pub fn create_publish_schedule<R: tauri::Runtime>(
 ) -> Result<PublishScheduleDto, String> {
     let (dto, rev) = managed.with_store_mut(|store| {
         let rec = store
-            .create_publish_schedule(
+            .create_publish_schedule_with_extras(
                 &input.title,
                 &input.brand,
                 input.platforms,
@@ -753,6 +851,13 @@ pub fn create_publish_schedule<R: tauri::Runtime>(
                 input.notes.as_deref(),
                 input.benchmark_video_id.as_deref(),
                 input.linked_work_id.as_deref(),
+                PublishScheduleCreateExtras {
+                    origin_type: input.origin_type.as_deref(),
+                    benchmark_clip_range: input.benchmark_clip_range,
+                    hook_archetype: input.hook_archetype.as_deref(),
+                    platform_variants: input.platform_variants,
+                    triage_state: input.triage_state.as_deref(),
+                },
                 Utc::now(),
             )
             .map_err(|e| e.to_string())?;
@@ -770,7 +875,7 @@ pub fn update_publish_schedule<R: tauri::Runtime>(
 ) -> Result<PublishScheduleDto, String> {
     let (dto, rev) = managed.with_store_mut(|store| {
         let rec = store
-            .update_publish_schedule(
+            .update_publish_schedule_with_extras(
                 &input.id,
                 input.title.as_deref(),
                 input.brand.as_deref(),
@@ -780,6 +885,13 @@ pub fn update_publish_schedule<R: tauri::Runtime>(
                 input.notes.as_deref(),
                 input.benchmark_video_id.as_ref().map(|o| o.as_deref()),
                 input.linked_work_id.as_ref().map(|o| o.as_deref()),
+                PublishScheduleUpdateExtras {
+                    origin_type: input.origin_type.as_ref().map(|o| o.as_deref()),
+                    benchmark_clip_range: input.benchmark_clip_range,
+                    hook_archetype: input.hook_archetype.as_ref().map(|o| o.as_deref()),
+                    platform_variants: input.platform_variants,
+                    triage_state: input.triage_state.as_ref().map(|o| o.as_deref()),
+                },
                 Utc::now(),
             )
             .map_err(|e| e.to_string())?;
@@ -787,6 +899,97 @@ pub fn update_publish_schedule<R: tauri::Runtime>(
     })?;
     emit_state_updated(&app, "update_publish_schedule", rev);
     Ok(dto)
+}
+
+#[tauri::command]
+pub fn prioritize_publish_schedule<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    managed: tauri::State<'_, ManagedWorkspaceStore>,
+    input: PrioritizePublishScheduleInput,
+) -> Result<PrioritizePublishScheduleResultDto, String> {
+    let (dto, rev) = managed.with_store_mut(|store| {
+        let outcome = if let Some(c) = input.create {
+            store
+                .prioritize_publish_schedule(
+                    input.schedule_id.as_deref(),
+                    &input.target_day,
+                    Some(crate::state::PrioritizePublishCreateInput {
+                        title: &c.title,
+                        brand: &c.brand,
+                        platforms: c.platforms,
+                        notes: c.notes.as_deref(),
+                        benchmark_video_id: c.benchmark_video_id.as_deref(),
+                        extras: PublishScheduleCreateExtras {
+                            origin_type: c.origin_type.as_deref(),
+                            benchmark_clip_range: c.benchmark_clip_range,
+                            hook_archetype: c.hook_archetype.as_deref(),
+                            platform_variants: c.platform_variants,
+                            triage_state: c.triage_state.as_deref(),
+                        },
+                    }),
+                    Utc::now(),
+                )
+                .map_err(|e| e.to_string())?
+        } else {
+            store
+                .prioritize_publish_schedule(
+                    input.schedule_id.as_deref(),
+                    &input.target_day,
+                    None,
+                    Utc::now(),
+                )
+                .map_err(|e| e.to_string())?
+        };
+        let result = PrioritizePublishScheduleResultDto {
+            prioritized: PublishScheduleDto::from(&outcome.prioritized),
+            created_id: outcome.created_id,
+            shifted_count: outcome.shifted_count,
+            rollback: outcome
+                .rollback
+                .into_iter()
+                .map(|r| PublishScheduleRollbackItemDto {
+                    id: r.id,
+                    scheduled_day: r.scheduled_day,
+                    status: r.status,
+                    triage_state: r.triage_state,
+                })
+                .collect(),
+        };
+        Ok((result, store.snapshot().revision))
+    })?;
+    emit_state_updated(&app, "prioritize_publish_schedule", rev);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn restore_publish_schedules_batch<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    managed: tauri::State<'_, ManagedWorkspaceStore>,
+    input: RestorePublishSchedulesBatchInput,
+) -> Result<Vec<PublishScheduleDto>, String> {
+    let (dtos, rev) = managed.with_store_mut(|store| {
+        let rollback_items: Vec<PublishScheduleRollbackItem> = input
+            .restore
+            .into_iter()
+            .map(|r| PublishScheduleRollbackItem {
+                id: r.id,
+                scheduled_day: r.scheduled_day,
+                status: r.status,
+                triage_state: r.triage_state,
+            })
+            .collect();
+        let restored = store
+            .restore_publish_schedules_batch(
+                input.delete_id.as_deref(),
+                &rollback_items,
+                Utc::now(),
+            )
+            .map_err(|e| e.to_string())?;
+        let out = restored.iter().map(PublishScheduleDto::from).collect();
+        Ok((out, store.snapshot().revision))
+    })?;
+    emit_state_updated(&app, "restore_publish_schedules_batch", rev);
+    Ok(dtos)
 }
 
 #[tauri::command]
@@ -846,18 +1049,61 @@ pub fn add_benchmark_account<R: tauri::Runtime>(
 pub fn remove_benchmark_account<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     managed: tauri::State<'_, ManagedWorkspaceStore>,
+    undo_state: tauri::State<'_, ManagedAccountUndo>,
     id: String,
 ) -> Result<bool, String> {
-    let (removed, rev) = managed.with_store_mut(|store| {
-        let ok = store
-            .remove_benchmark_account(&id)
+    let (tombstone, rev) = managed.with_store_mut(|store| {
+        let t = store
+            .remove_benchmark_account_with_tombstone(&id)
             .map_err(|e| e.to_string())?;
-        Ok((ok, store.snapshot().revision))
+        Ok((t, store.snapshot().revision))
     })?;
-    if removed {
+    let removed = tombstone.is_some();
+    if let Some(t) = tombstone {
+        undo_state.push_benchmark_account(t);
         emit_state_updated(&app, "remove_benchmark_account", rev);
     }
     Ok(removed)
+}
+
+#[tauri::command]
+pub fn undo_remove_benchmark_account<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    managed: tauri::State<'_, ManagedWorkspaceStore>,
+    undo_state: tauri::State<'_, ManagedAccountUndo>,
+    account_id: Option<String>,
+) -> Result<bool, String> {
+    let tombstone = {
+        let guard = undo_state
+            .deleted_benchmark_accounts
+            .lock()
+            .map_err(|_| "undo lock poisoned".to_string())?;
+        if guard.is_empty() {
+            return Err("没有可撤销的对标博主移除操作。".into());
+        }
+        let found = match account_id {
+            Some(ref requested) => guard.iter().rfind(|t| t.id == *requested).cloned(),
+            None => guard.back().cloned(),
+        };
+        let Some(t) = found else {
+            return Err("撤销目标已过期或不匹配。".into());
+        };
+        t
+    };
+    let target_id = tombstone.id.clone();
+    let (restored, rev) = managed.with_store_mut(|store| {
+        let ok = store
+            .restore_benchmark_account_tombstone(tombstone)
+            .map_err(|e| e.to_string())?;
+        Ok((ok, store.snapshot().revision))
+    })?;
+    if let Ok(mut guard) = undo_state.deleted_benchmark_accounts.lock() {
+        guard.retain(|t| t.id != target_id);
+    }
+    if restored {
+        emit_state_updated(&app, "undo_remove_benchmark_account", rev);
+    }
+    Ok(restored)
 }
 
 #[tauri::command]
@@ -971,15 +1217,132 @@ pub fn remove_benchmark_video_local_file<R: tauri::Runtime>(
 pub fn delete_benchmark_video<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     managed: tauri::State<'_, ManagedWorkspaceStore>,
+    undo_state: tauri::State<'_, ManagedAccountUndo>,
+    active_downloads: tauri::State<'_, ManagedActiveDownloads>,
+    active_transcriptions: tauri::State<'_, ManagedActiveTranscriptions>,
     video_id: String,
     delete_local_files: Option<bool>,
 ) -> Result<bool, String> {
-    let (ok, rev) = managed.with_store_mut(|store| {
-        let deleted = store
-            .delete_benchmark_video(&video_id, delete_local_files.unwrap_or(true))
+    let delete_now = delete_local_files.unwrap_or(true);
+    active_downloads.cancel(&video_id);
+    active_transcriptions.cancel(&video_id);
+
+    let (tombstone, rev) = managed.with_store_mut(|store| {
+        let t = store
+            .delete_benchmark_video_with_tombstone(&video_id, delete_now)
             .map_err(|e| e.to_string())?;
-        Ok((deleted, store.snapshot().revision))
+        Ok((t, store.snapshot().revision))
     })?;
+    if delete_now {
+        if let Ok(mut guard) = undo_state.deleted_benchmark_videos.lock() {
+            guard.retain(|t| t.id != video_id);
+        }
+    } else {
+        let evicted = undo_state.push_benchmark_video(tombstone);
+        if !evicted.is_empty() {
+            let _ = managed.with_store(|store| {
+                store.cleanup_unreferenced_benchmark_video_files(&evicted);
+                Ok(())
+            });
+        }
+    }
     emit_state_updated(&app, "delete_benchmark_video", rev);
-    Ok(ok)
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn undo_delete_benchmark_video<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    managed: tauri::State<'_, ManagedWorkspaceStore>,
+    undo_state: tauri::State<'_, ManagedAccountUndo>,
+    video_id: Option<String>,
+) -> Result<BenchmarkVideoDto, String> {
+    let tombstone = {
+        let guard = undo_state
+            .deleted_benchmark_videos
+            .lock()
+            .map_err(|_| "undo lock poisoned".to_string())?;
+        if guard.is_empty() {
+            return Err("没有可撤销的对标视频删除操作。".into());
+        }
+        let found = match video_id {
+            Some(ref requested) => guard.iter().rfind(|t| t.id == *requested).cloned(),
+            None => guard.back().cloned(),
+        };
+        let Some(t) = found else {
+            return Err("撤销目标已过期或不匹配。".into());
+        };
+        t
+    };
+
+    let target_id = tombstone.id.clone();
+    let (dto, rev) = managed.with_store_mut(|store| {
+        let vid = store
+            .restore_benchmark_video_tombstone(tombstone)
+            .map_err(|e| e.to_string())?;
+        let hydrated = store.hydrate_benchmark_video(vid);
+        Ok((BenchmarkVideoDto::from(&hydrated), store.snapshot().revision))
+    })?;
+    if let Ok(mut guard) = undo_state.deleted_benchmark_videos.lock() {
+        guard.retain(|t| t.id != target_id);
+    }
+    emit_state_updated(&app, "undo_delete_benchmark_video", rev);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn finalize_benchmark_video_delete(
+    managed: tauri::State<'_, ManagedWorkspaceStore>,
+    undo_state: tauri::State<'_, ManagedAccountUndo>,
+    video_id: Option<String>,
+) -> Result<bool, String> {
+    let tombstone = {
+        let mut guard = undo_state
+            .deleted_benchmark_videos
+            .lock()
+            .map_err(|_| "undo lock poisoned".to_string())?;
+        match video_id {
+            Some(ref requested) => {
+                if let Some(pos) = guard.iter().rposition(|t| t.id == *requested) {
+                    guard.remove(pos)
+                } else {
+                    None
+                }
+            }
+            None => guard.pop_back(),
+        }
+    };
+    let Some(t) = tombstone else {
+        return Ok(false);
+    };
+    managed.with_store(|store| {
+        store.cleanup_unreferenced_benchmark_video_files(&t.safe_files);
+        Ok(true)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpdatePublishScheduleInput;
+
+    #[test]
+    fn update_publish_schedule_input_distinguishes_omitted_from_explicit_null() {
+        let omitted: UpdatePublishScheduleInput =
+            serde_json::from_str(r#"{"id":"s1","title":"新标题"}"#).unwrap();
+        assert_eq!(omitted.origin_type, None);
+        assert_eq!(omitted.benchmark_clip_range, None);
+        assert_eq!(omitted.hook_archetype, None);
+        assert_eq!(omitted.platform_variants, None);
+        assert_eq!(omitted.triage_state, None);
+
+        let cleared: UpdatePublishScheduleInput = serde_json::from_str(
+            r#"{"id":"s1","originType":null,"benchmarkClipRange":null,"hookArchetype":null,"platformVariants":null,"triageState":null}"#,
+        )
+        .unwrap();
+        assert_eq!(cleared.origin_type, Some(None));
+        assert_eq!(cleared.benchmark_clip_range, Some(None));
+        assert_eq!(cleared.hook_archetype, Some(None));
+        assert_eq!(cleared.platform_variants, Some(None));
+        assert_eq!(cleared.triage_state, Some(None));
+    }
 }

@@ -12,7 +12,7 @@ export function ReviewGrowthChart({ growth, verdictTone = 0 }: ReviewGrowthChart
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const lineColor =
     verdictTone === 1
-      ? 'var(--sketch-positive-green)'
+      ? 'var(--sketch-delta-up)'
       : verdictTone === -1
         ? 'var(--sketch-warning-amber)'
         : 'var(--sketch-brand-blue)';

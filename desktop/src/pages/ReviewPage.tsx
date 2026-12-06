@@ -4,12 +4,15 @@ import {
   saveWorkReview,
   type WorkGrowthSampleDto,
 } from '../api';
+import { createPreloadableLazy } from '../hooks/usePreloadableLazy';
 import { ReviewDetailPanel } from '../components/review/ReviewDetailPanel';
-import {
-  ReviewInsightsModal,
-  type InsightsModalTab,
-} from '../components/review/ReviewInsightsModal';
+import type { InsightsModalTab } from '../components/review/ReviewInsightsModal';
 import { ReviewListPanel } from '../components/review/ReviewListPanel';
+
+const reviewInsightsLazy = createPreloadableLazy(() =>
+  import('../components/review/ReviewInsightsModal').then((m) => m.ReviewInsightsModal),
+);
+const LazyReviewInsightsModal = reviewInsightsLazy.Component;
 import type { ReviewSaveStatus } from '../components/review/ReviewNoteEditors';
 import { SplitPaneResizer, useResizablePaneWidth } from '../components/sketchbook';
 import { getLocalTodayDay } from '../domain/followerTrends';
@@ -43,8 +46,12 @@ function writeOnlyPendingPref(val: boolean): void {
 export function ReviewPage() {
   const { snapshot } = useWorkspace();
   const {
+    globalBrand,
+    setGlobalBrand,
     selectedWorkId: navSelectedWorkId,
     selectedAccountId: navSelectedAccountId,
+    pendingReviewFocusSection,
+    clearPendingReviewFocusSection,
     isSetupWizardOpen,
     navigateTo,
   } = useNavigation();
@@ -54,7 +61,7 @@ export function ReviewPage() {
   const allWorks = useMemo(() => buildReviewWorkItems(snapshot), [snapshot]);
 
   const [onlyPending, setOnlyPending] = useState<boolean>(() => readOnlyPendingPref());
-  const [brandFilter, setBrandFilter] = useState<string | null>(null);
+  const brandFilter = globalBrand;
   const [platformFilter, setPlatformFilter] = useState<string | null>(null);
   const [performanceFilter, setPerformanceFilter] = useState<ReviewPerformanceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -180,6 +187,20 @@ export function ReviewPage() {
       setStickyVisibleWorkId(matched.id);
     }
   }, [navSelectedWorkId, navSelectedAccountId, allWorks]);
+
+  useEffect(() => {
+    if (pendingReviewFocusSection !== 'comments') return;
+    const raf = window.requestAnimationFrame(() => {
+      const target = document.querySelector<HTMLElement>(
+        '[data-testid="review-comments-section"]',
+      );
+      if (target) {
+        target.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        clearPendingReviewFocusSection();
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [pendingReviewFocusSection, clearPendingReviewFocusSection, selectedCompositeId]);
 
   // Ensure a valid selected work (flush dirty draft before filter-driven switch)
   useEffect(() => {
@@ -509,7 +530,7 @@ export function ReviewPage() {
         availableBrands={availableBrands}
         brandFilter={brandFilter}
         onBrandFilterChange={(b) => {
-          setBrandFilter(b);
+          setGlobalBrand(b);
           setPlatformFilter(null);
         }}
         availablePlatforms={availablePlatforms}
@@ -548,6 +569,7 @@ export function ReviewPage() {
         <ReviewDetailPanel
           work={selectedWork}
           allWorks={allWorks}
+          snapshot={snapshot}
           todayDay={todayDay}
           aiConfigured={Boolean(snapshot?.credentialsStatus.ai.configured)}
           growthSamplesByWorkId={growthSamplesForAccount}
@@ -593,7 +615,7 @@ export function ReviewPage() {
           improvementsRef={improvementsRef}
         />
 
-      <ReviewInsightsModal
+      <LazyReviewInsightsModal
         open={insightsOpen}
         initialTab={insightsTab}
         onClose={() => setInsightsOpen(false)}

@@ -178,7 +178,14 @@ impl ChineseNumberParser {
             .unwrap_or(trimmed)
             .replace('/', "-");
         let pieces: Vec<&str> = date_part.split('-').collect();
-        if pieces.len() != 3 || pieces[0].len() != 4 {
+        if pieces.len() != 3
+            || pieces[0].len() != 4
+            || !(1..=2).contains(&pieces[1].len())
+            || !(1..=2).contains(&pieces[2].len())
+            || !pieces
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+        {
             return Err(format!("日期格式无效「{trimmed}」，需要 YYYY-MM-DD"));
         }
         let year: i32 = pieces[0]

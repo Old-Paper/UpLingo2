@@ -288,16 +288,13 @@ pub fn parse_byte_range(header_val: &str, total: u64) -> Result<(u64, u64), Rang
     if trimmed.contains(',') {
         return Err(RangeReject::Unsatisfiable);
     }
-    let Some(spec) = trimmed
-        .strip_prefix("bytes=")
-        .or_else(|| {
-            if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
-                Some(&trimmed[6..])
-            } else {
-                None
-            }
-        })
-    else {
+    let Some(spec) = trimmed.strip_prefix("bytes=").or_else(|| {
+        trimmed
+            .as_bytes()
+            .get(..6)
+            .filter(|prefix| prefix.eq_ignore_ascii_case(b"bytes="))
+            .map(|_| &trimmed[6..])
+    }) else {
         return Err(RangeReject::Unsatisfiable);
     };
     let spec = spec.trim();

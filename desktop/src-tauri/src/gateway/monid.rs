@@ -110,6 +110,21 @@ struct MonidRunEnvelopeRaw {
     error: Option<Value>,
 }
 
+async fn sleep_retry_backoff(attempt: u32, deadline: Option<Instant>) -> bool {
+    let backoff = Duration::from_millis(250 * (1u64 << attempt));
+    if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(backoff.min(rem)).await;
+        !dl.saturating_duration_since(Instant::now()).is_zero()
+    } else {
+        tokio::time::sleep(backoff).await;
+        true
+    }
+}
+
 pub struct MonidGateway {
     api_key: SecretString,
     base_url: Url,
@@ -248,21 +263,10 @@ impl MonidGateway {
                         let err =
                             map_monid_http_error(status, path, raw_str, parsed.as_ref(), &secrets);
                         if matches!(status, 502..=504) && attempt < 2 {
-                            let backoff = Duration::from_millis(250 * (1 << attempt));
-                            if let Some(dl) = deadline {
-                                let rem = dl.saturating_duration_since(Instant::now());
-                                if rem.is_zero() {
-                                    return Err(err);
-                                }
-                                tokio::time::sleep(backoff.min(rem)).await;
-                                if dl.saturating_duration_since(Instant::now()).is_zero() {
-                                    return Err(err);
-                                }
-                                last_err = Some(err);
-                            } else {
-                                last_err = Some(err);
-                                tokio::time::sleep(backoff).await;
+                            if !sleep_retry_backoff(attempt, deadline).await {
+                                return Err(err);
                             }
+                            last_err = Some(err);
                             continue;
                         }
                         return Err(err);
@@ -287,21 +291,10 @@ impl MonidGateway {
                         return Err(mapped);
                     }
                     if attempt < 2 {
-                        let backoff = Duration::from_millis(250 * (1 << attempt));
-                        if let Some(dl) = deadline {
-                            let rem = dl.saturating_duration_since(Instant::now());
-                            if rem.is_zero() {
-                                return Err(mapped);
-                            }
-                            tokio::time::sleep(backoff.min(rem)).await;
-                            if dl.saturating_duration_since(Instant::now()).is_zero() {
-                                return Err(mapped);
-                            }
-                            last_err = Some(mapped);
-                        } else {
-                            last_err = Some(mapped);
-                            tokio::time::sleep(backoff).await;
+                        if !sleep_retry_backoff(attempt, deadline).await {
+                            return Err(mapped);
                         }
+                        last_err = Some(mapped);
                         continue;
                     }
                     return Err(mapped);

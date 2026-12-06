@@ -5,6 +5,7 @@ import * as tauriEvent from '@tauri-apps/api/event';
 import { InMemoryDesktopBridge, resetDefaultMockBridge } from '../../api';
 import { getLocalTodayDay, addDaysToCivilDay } from '../../domain/followerTrends';
 import { PREFERENCE_KEYS, readUiPreferences } from '../../state/preferences';
+import { resetCachedMediaCacheForTest } from '../../components/sketchbook/CachedMediaImage';
 import { resetTodayEnvCacheForTest } from '../../pages/TodayPage';
 import App from '../../App';
 
@@ -104,6 +105,7 @@ describe('TodayPage (FI-12a) comprehensive behavior', () => {
     document.documentElement.removeAttribute('data-delta-scheme');
     delete window.__INCHWISE_MOCK_BRIDGE__;
     resetDefaultMockBridge();
+    resetCachedMediaCacheForTest();
     resetTodayEnvCacheForTest();
     vi.mocked(tauriCore.isTauri).mockReturnValue(false);
     vi.mocked(tauriEvent.listen).mockResolvedValue(() => {});
@@ -135,17 +137,18 @@ describe('TodayPage (FI-12a) comprehensive behavior', () => {
     expect(readUiPreferences().todayChartMode).toBe('total');
     expect(readUiPreferences().todayPeriodDays).toBe(7);
 
-    // Filter by brand
-    fireEvent.change(screen.getByTestId('today-brand-filter'), {
-      target: { value: '积微主号' },
-    });
+    // Filter by global brand switcher in Sidebar -> reflects in TodayPage and persists
+    const sidebarBrand = await screen.findByTestId('sidebar-brand-switcher');
+    fireEvent.change(sidebarBrand, { target: { value: '积微主号' } });
+    expect(readUiPreferences().globalBrand).toBe('积微主号');
     expect(readUiPreferences().todayChartBrand).toBe('积微主号');
     expect(screen.getByTestId('today-hero-total')).toHaveTextContent('1.26 万');
 
-    // Clear brand filter
+    // Clear brand filter via TodayPage select
     fireEvent.change(screen.getByTestId('today-brand-filter'), {
       target: { value: '' },
     });
+    expect(readUiPreferences().globalBrand).toBeNull();
     expect(screen.getByTestId('today-hero-total')).toHaveTextContent('2.08 万');
 
     // Hide 小红书 platform -> persisted in localStorage, accounts untouched
@@ -169,6 +172,18 @@ describe('TodayPage (FI-12a) comprehensive behavior', () => {
     const svg = await screen.findByTestId('today-growth-chart-svg');
     expect(screen.getByTestId(`chart-bar-${today}`)).toBeInTheDocument();
 
+    // Right-side dedicated platform panel lists each platform's followers & delta and supports hover highlight
+    const sidePanel = screen.getByTestId('today-chart-side-panel');
+    const sideB = screen.getByTestId('chart-side-platform-B站');
+    const sideXhs = screen.getByTestId('chart-side-platform-小红书');
+    expect(sidePanel).toContainElement(sideB);
+    expect(sidePanel).toContainElement(sideXhs);
+    fireEvent.mouseEnter(sideB);
+    expect(sideB).toHaveClass('is-active');
+    expect(sideXhs).toHaveClass('is-dimmed');
+    fireEvent.mouseLeave(sidePanel);
+    expect(sideXhs).not.toHaveClass('is-dimmed');
+
     // Keyboard navigation updates aria-live region & tooltip, Escape clears
     fireEvent.keyDown(svg, { key: 'ArrowLeft' });
     expect(screen.getByTestId('today-chart-tooltip')).toBeInTheDocument();
@@ -176,9 +191,17 @@ describe('TodayPage (FI-12a) comprehensive behavior', () => {
     fireEvent.keyDown(svg, { key: 'Escape' });
     expect(screen.queryByTestId('today-chart-tooltip')).not.toBeInTheDocument();
 
-    // Cover placeholder when coverUrl is null, and fallback on <img> error
-    expect(screen.getByTestId('work-cover-placeholder-w-no-cover')).toBeInTheDocument();
-    const brokenImg = screen.getByAltText('今天刚发的 B站 测试视频');
+    // Cover placeholder (compact quote card) when coverUrl is null, today badge merged to bottom-right, and fallback on <img> error
+    const noCoverPlaceholder = screen.getByTestId('work-cover-placeholder-w-no-cover');
+    expect(noCoverPlaceholder).toBeInTheDocument();
+    expect(noCoverPlaceholder).toHaveTextContent('无封面作品占位测试');
+
+    const todayCard = screen.getByTestId('recent-work-w-today-1');
+    expect(todayCard.querySelector('.sketch-work-today-badge')).toBeNull();
+    expect(todayCard.textContent).toMatch(/今天 · \d{2}:\d{2}/);
+
+    const brokenImg = await screen.findByAltText('今天刚发的 B站 测试视频');
+    expect(brokenImg.getAttribute('src')).toMatch(/^inchwise-media:\/\/localhost\//);
     fireEvent.error(brokenImg);
     expect(screen.getByTestId('work-cover-placeholder-w-today-1')).toBeInTheDocument();
 
@@ -188,6 +211,18 @@ describe('TodayPage (FI-12a) comprehensive behavior', () => {
     // Platform card click opens Peek popover, clicking sibling platform switches directly in 1 click without closing
     fireEvent.click(screen.getByTestId('platform-card-B站'));
     expect(screen.getByTestId('platform-peek-B站')).toBeInTheDocument();
+    // Peek popover sparkline displays daily delta bars and interactive hover/keyboard readout
+    const peekSparkSvg = screen.getByTestId(`peek-spark-svg-${accB.id}`);
+    const peekReadout = screen.getByTestId(`peek-spark-readout-${accB.id}`);
+    expect(peekReadout.textContent).toContain('悬停查看每日');
+    expect(
+      screen.getByTestId(`peek-sparkline-${accB.id}`).querySelectorAll(`[data-testid^="peek-delta-bar-${accB.id}-"]`).length,
+    ).toBeGreaterThan(0);
+    fireEvent.keyDown(peekSparkSvg, { key: 'ArrowLeft' });
+    expect(peekReadout.textContent).toContain('粉');
+    expect(peekReadout.textContent).toContain('日增');
+    fireEvent.keyDown(peekSparkSvg, { key: 'Escape' });
+    expect(peekReadout.textContent).toContain('悬停查看每日');
     fireEvent.pointerDown(screen.getByTestId('platform-card-小红书'));
     fireEvent.click(screen.getByTestId('platform-card-小红书'));
     expect(screen.queryByTestId('platform-peek-B站')).not.toBeInTheDocument();
@@ -303,10 +338,187 @@ describe('TodayPage (FI-12a) comprehensive behavior', () => {
       );
     });
 
-    // 1-click "用登录账号拉取" triggers sidecar collect right from Today header
+    // Browser collect is inside the consolidated split sync dropdown
+    fireEvent.click(screen.getByTestId('today-refresh-menu-btn'));
     fireEvent.click(screen.getByTestId('today-browser-collect-btn'));
     await waitFor(() => {
       expect(screen.getByTestId('today-refresh-summary')).toHaveTextContent('采集完成');
     });
+  });
+
+  it('keeps brand roster totals consistent with Hero total when future-dated snapshots exist (CE-08)', async () => {
+    const bridge = new InMemoryDesktopBridge();
+    const acc = (await bridge.invoke('create_account', {
+      input: { brand: '品牌甲', platform: 'B站', displayName: '主号甲' },
+    })) as { id: string };
+    const acc2 = (await bridge.invoke('create_account', {
+      input: { brand: '品牌乙', platform: '抖音', displayName: '主号乙' },
+    })) as { id: string };
+
+    const today = getLocalTodayDay();
+    await bridge.invoke('record_account_snapshot', {
+      input: { accountId: acc.id, date: today, followers: 1200 },
+    });
+    // Future-dated snapshot must be ignored by BOTH Hero total and Brand Roster card
+    await bridge.invoke('record_account_snapshot', {
+      input: { accountId: acc.id, date: addDaysToCivilDay(today, 5), followers: 999_999 },
+    });
+    await bridge.invoke('record_account_snapshot', {
+      input: { accountId: acc2.id, date: today, followers: 800 },
+    });
+    window.__INCHWISE_MOCK_BRIDGE__ = bridge;
+
+    render(<App />);
+    const heroTotal = await screen.findByTestId('today-hero-total');
+    expect(heroTotal).toHaveTextContent('2,000');
+
+    const cardA = await screen.findByTestId('today-brand-card-品牌甲');
+    expect(cardA).toHaveTextContent('1,200');
+    expect(cardA).not.toHaveTextContent('999');
+  });
+
+  it('opens Creator Growth Bento Share Card modal and copies plain-text summary', async () => {
+    const bridge = new InMemoryDesktopBridge();
+    await seedRichWorkspace(bridge);
+    window.__INCHWISE_MOCK_BRIDGE__ = bridge;
+
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, {
+      clipboard: { writeText: writeTextSpy },
+    });
+
+    render(<App />);
+    const shareBtn = await screen.findByTestId('today-share-card-btn');
+    fireEvent.click(shareBtn);
+
+    const modal = await screen.findByTestId('today-share-card-modal');
+    expect(modal).toHaveAttribute('open');
+    const preview = screen.getByTestId('today-share-bento-preview');
+    expect(preview).toHaveTextContent('积微主号 等 2 个频道 · 全平台总粉丝');
+    expect(preview).not.toHaveTextContent('积微 Inchwise · 全平台总粉丝');
+    expect(preview).toHaveTextContent('2.08 万');
+    expect(preview).toHaveTextContent('B站');
+
+    fireEvent.click(screen.getByTestId('today-share-copy-text-btn'));
+    await waitFor(() => {
+      expect(writeTextSpy).toHaveBeenCalledWith(
+        expect.stringContaining('【积微主号 等 2 个频道 · 增长战报】'),
+      );
+    });
+
+    fireEvent.click(screen.getByTestId('today-share-close-btn'));
+    await waitFor(() => {
+      expect(modal).not.toHaveAttribute('open');
+    });
+  });
+
+  it('displays Golden 2h Radar banner and supports Media Kit switch + 6s export floating card', async () => {
+    const bridge = new InMemoryDesktopBridge();
+    const acc = (await bridge.invoke('create_account', {
+      input: { brand: '赛马主号', platform: 'B站', displayName: '赛马B站' },
+    })) as { id: string };
+    const today = getLocalTodayDay();
+    const nowIso = new Date(Date.now() - 45 * 60 * 1000).toISOString();
+    const matureDays = [-3, -4, -5, -6].map((d) => `${addDaysToCivilDay(today, d)}T10:00:00Z`);
+
+    await bridge.invoke('record_account_snapshot', {
+      input: { accountId: acc.id, date: today, followers: 18500 },
+    });
+    bridge.seedFollowerWorks(acc.id, [
+      {
+        id: 'fresh-race-1',
+        title: '黄金90分钟赛马新片',
+        url: null,
+        publishedAt: nowIso,
+        fetchedAt: new Date().toISOString(),
+        views: 9200,
+        likes: 900,
+        comments: 60,
+        shares: 30,
+        collects: 180,
+        previousValues: null,
+        pageIndex: 0,
+        coverUrl: null,
+      },
+      ...[1000, 1500, 2000, 2500].map((v, idx) => ({
+        id: `hist-${idx}`,
+        title: `历史作品${idx}`,
+        url: null,
+        publishedAt: matureDays[idx],
+        fetchedAt: matureDays[idx],
+        views: v,
+        likes: 40,
+        comments: 5,
+        shares: 2,
+        collects: 10,
+        previousValues: null,
+        pageIndex: 0,
+        coverUrl: null,
+      })),
+    ]);
+
+    window.__INCHWISE_MOCK_BRIDGE__ = bridge;
+    const ctxStub = {
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      beginPath: vi.fn(),
+      roundRect: vi.fn(),
+      moveTo: vi.fn(),
+      arcTo: vi.fn(),
+      closePath: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      measureText: vi.fn((t: string) => ({ width: t.length * 10 })),
+      fillText: vi.fn(),
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      font: '',
+      textAlign: 'left',
+    } as unknown as CanvasRenderingContext2D;
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue(ctxStub);
+    const toDataUrlSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/png;base64,iVBORw0KGgo=');
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      const { unmount } = render(<App />);
+      const radar = await screen.findByTestId('today-golden-radar');
+      expect(radar).toHaveTextContent('黄金90分钟赛马新片');
+      expect(radar).toHaveTextContent('P');
+
+      fireEvent.click(screen.getByTestId('today-share-card-btn'));
+      expect(await screen.findByTestId('today-share-card-modal')).toHaveAttribute('open');
+      fireEvent.click(screen.getByTestId('share-template-mediakit'));
+      const mkPreview = await screen.findByTestId('today-share-mediakit-preview');
+      expect(mkPreview).toHaveTextContent('LIVE MEDIA KIT');
+
+      fireEvent.click(screen.getByTestId('today-share-download-png-btn'));
+      const floating = await screen.findByTestId('export-floating-card');
+      expect(floating).toHaveTextContent('已导出 · inchwise-mediakit-');
+
+      // Dismissing golden radar hides it immediately and persists across remount
+      fireEvent.click(screen.getByTestId('today-golden-radar-dismiss-btn'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('today-golden-radar')).toBeNull();
+      });
+      expect(window.localStorage.getItem('inchwise.ui.dismissedGoldenRadarKeys')).toContain(
+        `${acc.id}:fresh-race-1`,
+      );
+      unmount();
+
+      render(<App />);
+      await screen.findByTestId('today-hero-total');
+      expect(screen.queryByTestId('today-golden-radar')).toBeNull();
+    } finally {
+      getCtxSpy.mockRestore();
+      toDataUrlSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
   });
 });

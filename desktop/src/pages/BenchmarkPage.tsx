@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   addBenchmarkVideo,
   checkLocalEnvironment,
   deleteBenchmarkVideo,
   downloadBenchmarkVideo,
+  finalizeBenchmarkVideoDelete,
   openExternalUrl,
   parseBenchmarkVideoLink,
   refreshBenchmarks,
   subscribeDownloadProgress,
   subscribeRefreshProgress,
   subscribeTranscribeProgress,
+  undoDeleteBenchmarkVideo,
   updateBenchmarkVideo,
   type BenchmarkVideoDto,
   type GatewayRefreshProgressEvent,
@@ -20,11 +22,14 @@ import { BenchmarkAccountModal } from '../components/benchmark/BenchmarkAccountM
 import { BenchmarkBloggerDetail } from '../components/benchmark/BenchmarkBloggerDetail';
 import {
   BenchmarkStudyWorkspace,
+  parseAiModules,
   type StudySaveStatus,
   type StudyTab,
 } from '../components/benchmark/BenchmarkStudyWorkspace';
 import { BenchmarkVideoStage } from '../components/benchmark/BenchmarkVideoStage';
+import { extractShareUrl } from '../domain/commandParser';
 import {
+  CachedMediaImage,
   formatCompactNumber,
   LineArtEmptyState,
   normalizePlatformName,
@@ -34,6 +39,7 @@ import {
   useResizablePaneWidth,
 } from '../components/sketchbook';
 import {
+  BENCHMARK_VIDEO_LIMIT,
   BENCHMARK_VIDEO_PLATFORMS,
   computeBenchmarkAccountSummary,
   extractBenchmarkTimestamps,
@@ -41,7 +47,10 @@ import {
   formatClock,
   formatTimestampToken,
 } from '../domain/benchmark';
-import { getLocalTodayDay } from '../domain/followerTrends';
+import { addDaysToCivilDay, extractLocalDateKey, getLocalTodayDay } from '../domain/followerTrends';
+import { computeHookAndBenchmarkWinRates } from '../domain/workReview';
+import { isMacOverlayRuntime } from '../hooks/useDesktopWindowPolish';
+import { useAccountUndo } from '../state/accountUndo';
 import { isEditableElement, useNavigation } from '../state/navigation';
 import { useSchedulePrefill } from '../state/workbenchDraft';
 import { useWorkspace } from '../state/workspace';
@@ -72,11 +81,15 @@ export function BenchmarkPage() {
   const { snapshot } = useWorkspace();
   const {
     activeTab,
+    globalBrand,
     isSetupWizardOpen,
     selectedBenchmarkVideoId,
+    pendingBenchmarkTimestampSec,
+    clearPendingBenchmarkTimestampSec,
     navigateTo,
   } = useNavigation();
   const { setSchedulePrefill } = useSchedulePrefill();
+  const { registerUndoAction } = useAccountUndo();
   const listPane = useResizablePaneWidth('benchmarkList', 292, 240, 420);
 
   const todayDay = getLocalTodayDay();
@@ -94,6 +107,11 @@ export function BenchmarkPage() {
   );
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [studyTab, setStudyTab] = useState<StudyTab>('notes');
+  const [focusMode, setFocusMode] = useState(false);
+  const [theaterMode, setTheaterMode] = useState(false);
+  const [playbackTime, setPlaybackTime] = useState(0);
+  const [stageDuration, setStageDuration] = useState(0);
+  const [isVideoPlaying, setIsVideoPlaying] = useState(false);
 
   const [notesDraft, setNotesDraft] = useState('');
   const [saveStatus, setSaveStatus] = useState<StudySaveStatus>('idle');
@@ -244,6 +262,49 @@ export function BenchmarkPage() {
     [allVideos, filteredVideos, selectedVideoId],
   );
 
+  const winRates = useMemo(
+    () => computeHookAndBenchmarkWinRates(snapshot),
+    [snapshot],
+  );
+
+  const macOverlay = isMacOverlayRuntime();
+  const isTheaterActive = theaterMode && sidebarTab === 'videos' && Boolean(selectedVideo);
+
+  useEffect(() => {
+    if (!selectedVideo || sidebarTab !== 'videos' || activeTab !== 'benchmarks') {
+      setTheaterMode(false);
+    }
+  }, [selectedVideo, sidebarTab, activeTab]);
+
+  useLayoutEffect(() => {
+    if (isTheaterActive) {
+      document.documentElement.dataset.benchmarkTheater = 'true';
+    } else {
+      delete document.documentElement.dataset.benchmarkTheater;
+    }
+    return () => {
+      delete document.documentElement.dataset.benchmarkTheater;
+    };
+  }, [isTheaterActive]);
+
+  useEffect(() => {
+    if (!theaterMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (
+        document.querySelector(
+          'dialog[open], .wb-director-popover, .wb-selection-toolbar',
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setTheaterMode(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [theaterMode]);
+
   const selectedAccount = useMemo(
     () =>
       allAccounts.find((a) => a.id === selectedAccountId) ??
@@ -282,35 +343,62 @@ export function BenchmarkPage() {
     }
   }, [selectedVideo]);
 
+  const saveSeqRef = useRef(0);
+  const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
+
   const flushNotesSave = useCallback(async (): Promise<boolean> => {
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-    const { videoId, notes } = latestNotesRef.current;
-    if (!videoId || !dirtyRef.current) return true;
-    if (mountedRef.current) {
-      setSaveStatus('saving');
-      setSaveError(null);
+    if (inFlightSaveRef.current) {
+      const prevOk = await inFlightSaveRef.current;
+      if (!dirtyRef.current) return prevOk;
     }
+
+    const runSerialized = async (): Promise<boolean> => {
+      let lastOk = true;
+      while (dirtyRef.current && latestNotesRef.current.videoId) {
+        const { videoId, notes } = latestNotesRef.current;
+        const seq = ++saveSeqRef.current;
+        if (mountedRef.current) {
+          setSaveStatus('saving');
+          setSaveError(null);
+        }
+        try {
+          await updateBenchmarkVideo({ id: videoId, notes });
+          lastAutoFlushSigRef.current = null;
+          const stillSameVideo = latestNotesRef.current.videoId === videoId;
+          const unchangedSinceSave =
+            stillSameVideo &&
+            latestNotesRef.current.notes === notes &&
+            saveSeqRef.current === seq;
+          if (unchangedSinceSave) {
+            dirtyRef.current = false;
+            if (mountedRef.current) {
+              setSaveStatus('saved');
+            }
+          }
+          lastOk = true;
+        } catch (err) {
+          if (mountedRef.current && latestNotesRef.current.videoId === videoId) {
+            setSaveStatus('error');
+            setSaveError(err instanceof Error ? err.message : String(err));
+          }
+          return false;
+        }
+      }
+      return lastOk;
+    };
+
+    const promise = runSerialized();
+    inFlightSaveRef.current = promise;
     try {
-      await updateBenchmarkVideo({ id: videoId, notes });
-      lastAutoFlushSigRef.current = null;
-      const stillSameVideo = latestNotesRef.current.videoId === videoId;
-      const unchangedSinceSave = stillSameVideo && latestNotesRef.current.notes === notes;
-      if (unchangedSinceSave) {
-        dirtyRef.current = false;
+      return await promise;
+    } finally {
+      if (inFlightSaveRef.current === promise) {
+        inFlightSaveRef.current = null;
       }
-      if (mountedRef.current && stillSameVideo) {
-        setSaveStatus('saved');
-      }
-      return true;
-    } catch (err) {
-      if (mountedRef.current && latestNotesRef.current.videoId === videoId) {
-        setSaveStatus('error');
-        setSaveError(err instanceof Error ? err.message : String(err));
-      }
-      return false;
     }
   }, []);
 
@@ -427,7 +515,8 @@ export function BenchmarkPage() {
     setQuickStatusError(false);
     setQuickStatusLabel('正在解析链接…');
     try {
-      const parsed = await parseBenchmarkVideoLink(raw);
+      const extracted = extractShareUrl(raw);
+      const parsed = await parseBenchmarkVideoLink(extracted ?? raw);
       if (dirtyRef.current || saveStatus === 'error') {
         const ok = await flushNotesSave();
         if (!ok) {
@@ -516,6 +605,52 @@ export function BenchmarkPage() {
     [selectedVideo?.durationSeconds],
   );
 
+  useEffect(() => {
+    if (pendingBenchmarkTimestampSec === null) return;
+    if (!selectedVideo) return;
+    if (selectedBenchmarkVideoId && selectedVideo.id !== selectedBenchmarkVideoId) return;
+    if (selectedVideo.transcript.trim()) {
+      setStudyTab('transcript');
+    }
+    const raf = window.requestAnimationFrame(() => {
+      handleSeekToSeconds(pendingBenchmarkTimestampSec);
+      clearPendingBenchmarkTimestampSec();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [
+    pendingBenchmarkTimestampSec,
+    selectedBenchmarkVideoId,
+    selectedVideo,
+    handleSeekToSeconds,
+    clearPendingBenchmarkTimestampSec,
+  ]);
+
+  const handleCreateScheduleFromSnippet = useCallback(
+    (hookText: string, clockLabel: string | null, clipRange?: [number, number] | null) => {
+      if (!selectedVideo) return;
+      const cleanHook = hookText.trim();
+      if (!cleanHook) return;
+      const prefix = clockLabel ? `[${clockLabel}] ` : '';
+      setSchedulePrefill({
+        title: cleanHook.length > 32 ? `${cleanHook.slice(0, 32)}…` : cleanHook,
+        platforms: [normalizePlatformName(selectedVideo.platform)],
+        notes: [
+          `【开头钩子摘录】${prefix}「${cleanHook}」`,
+          `来源对标：${fallbackBenchmarkTitle(selectedVideo)}`,
+          selectedVideo.sourceUrl.trim() ? `参考链接：${selectedVideo.sourceUrl.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        benchmarkVideoId: selectedVideo.id,
+        originType: 'benchmarkClip',
+        benchmarkClipRange: clipRange ?? null,
+        scheduledDay: addDaysToCivilDay(todayDay, 2),
+      });
+      navigateTo({ tab: 'schedule' });
+    },
+    [selectedVideo, setSchedulePrefill, todayDay, navigateTo],
+  );
+
   const handleConvertToSchedule = async () => {
     if (!selectedVideo) return;
     if (dirtyRef.current || saveStatus === 'error') {
@@ -540,6 +675,7 @@ export function BenchmarkPage() {
       platforms: [normalizePlatformName(selectedVideo.platform)],
       notes: parts.join('\n\n'),
       benchmarkVideoId: selectedVideo.id,
+      originType: 'benchmarkClip',
       scheduledDay: todayDay,
     });
     navigateTo({ tab: 'schedule' });
@@ -548,9 +684,28 @@ export function BenchmarkPage() {
   const handleDeleteVideo = async () => {
     if (!selectedVideo || deletingVideoRef.current) return;
     deletingVideoRef.current = true;
+    const target = { ...selectedVideo };
     try {
-      await deleteBenchmarkVideo(selectedVideo.id, true);
+      const deleted = await deleteBenchmarkVideo(target.id, false);
       setConfirmDeleteVideo(false);
+      if (deleted) {
+        registerUndoAction({
+          id: `benchmarkVideo:${target.id}:${Date.now()}`,
+          kind: 'benchmarkVideo',
+          toastText: `已删除对标视频「${fallbackBenchmarkTitle(target)}」`,
+          successMessage: `已恢复对标视频「${fallbackBenchmarkTitle(target)}」。`,
+          onUndo: async () => {
+            const restored = await undoDeleteBenchmarkVideo(target.id);
+            return {
+              tab: 'benchmarks',
+              selectedBenchmarkVideoId: restored.id,
+            };
+          },
+          onDiscard: () => {
+            void finalizeBenchmarkVideoDelete(target.id).catch(() => {});
+          },
+        });
+      }
     } catch (err) {
       setQuickStatusError(true);
       setQuickStatusLabel(err instanceof Error ? err.message : String(err));
@@ -564,6 +719,10 @@ export function BenchmarkPage() {
       snapshot?.credentialsStatus.tikhub.configured,
   );
   const aiConfigured = Boolean(snapshot?.credentialsStatus.ai.configured);
+  const selectedAiModules = useMemo(
+    () => (selectedVideo ? parseAiModules(selectedVideo.aiBreakdown) : []),
+    [selectedVideo],
+  );
 
   const renderVideoRowStatus = (v: BenchmarkVideoDto) => {
     const prog = downloadProgressMap[v.id];
@@ -617,6 +776,8 @@ export function BenchmarkPage() {
   return (
     <section
       className="wb-studio-page wb-split-studio"
+      data-focus-mode={focusMode && sidebarTab === 'videos' && Boolean(selectedVideo) ? 'true' : 'false'}
+      data-theater-mode={isTheaterActive ? 'true' : 'false'}
       style={{ '--wb-left-pane-width': `${listPane.width}px` } as CSSProperties}
       aria-labelledby="benchmark-page-title"
       data-testid="benchmark-page"
@@ -633,7 +794,6 @@ export function BenchmarkPage() {
                 type="button"
                 role="tab"
                 aria-selected={sidebarTab === 'videos'}
-                aria-pressed={sidebarTab === 'videos'}
                 className="sketch-segmented-btn tabular-nums"
                 style={{ flex: 1 }}
                 onClick={() => void handleSidebarTabChange('videos')}
@@ -645,7 +805,6 @@ export function BenchmarkPage() {
                 type="button"
                 role="tab"
                 aria-selected={sidebarTab === 'bloggers'}
-                aria-pressed={sidebarTab === 'bloggers'}
                 className="sketch-segmented-btn tabular-nums"
                 style={{ flex: 1 }}
                 onClick={() => void handleSidebarTabChange('bloggers')}
@@ -666,14 +825,14 @@ export function BenchmarkPage() {
                 type="text"
                 className="sketch-input sketch-input--compact"
                 style={{ flex: '1 1 0', minWidth: 0, fontSize: 12 }}
-                placeholder="粘贴抖音、B站、小红书、YouTube、TikTok 链接…"
+                placeholder="粘贴视频链接或分享口令…"
                 value={quickLinkInput}
                 onChange={(e) => setQuickLinkInput(e.target.value)}
                 data-testid="benchmark-quick-link-input"
               />
               <SketchButton
                 type="submit"
-                variant="primaryInk"
+                variant={sidebarTab === 'videos' && !selectedVideo ? 'primaryInk' : 'quiet'}
                 size="sm"
                 disabled={quickAdding || !quickLinkInput.trim()}
                 data-testid="benchmark-quick-add-btn"
@@ -715,7 +874,7 @@ export function BenchmarkPage() {
           {sidebarTab === 'bloggers' ? (
             <div className="wb-toolbar-row">
               <SketchButton
-                variant="primaryInk"
+                variant="quiet"
                 size="sm"
                 onClick={() => setAccountModalOpen(true)}
                 data-testid="benchmark-add-blogger-btn"
@@ -750,11 +909,23 @@ export function BenchmarkPage() {
           {sidebarTab === 'videos' ? (
             filteredVideos.length === 0 ? (
               <div style={{ padding: '16px 8px' }}>
-                <LineArtEmptyState
-                  art="works"
-                  title="拉片库还是空的"
-                  subtitle="在上方粘贴视频链接，或先添加对标博主抓取代表作。"
-                />
+                {allVideos.length > 0 && platformFilter !== '全部平台' ? (
+                  <LineArtEmptyState
+                    art="works"
+                    title={`${platformFilter} 下暂无拉片视频`}
+                    subtitle="换个平台筛选，或切回全部平台查看已有拉片记录。"
+                    action={{
+                      label: '查看全部平台',
+                      onClick: () => setPlatformFilter('全部平台'),
+                    }}
+                  />
+                ) : (
+                  <LineArtEmptyState
+                    art="works"
+                    title="拉片库还是空的"
+                    subtitle="在上方粘贴视频链接，或先添加对标博主抓取代表作。"
+                  />
+                )}
               </div>
             ) : (
               filteredVideos.map((v) => {
@@ -771,10 +942,11 @@ export function BenchmarkPage() {
                   >
                     {v.coverUrl && !failedThumbIds.has(v.id) ? (
                       <span className="wb-list-thumb" aria-hidden="true">
-                        <img
+                        <CachedMediaImage
                           src={v.coverUrl}
+                          folder="workCovers"
+                          cacheKey={`bm_video_${v.id}`}
                           alt=""
-                          referrerPolicy="no-referrer"
                           onError={() =>
                             setFailedThumbIds((prev) => new Set(prev).add(v.id))
                           }
@@ -793,6 +965,16 @@ export function BenchmarkPage() {
                           {v.durationSeconds ? ` · ${formatClock(v.durationSeconds)}` : ''}
                         </span>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          {winRates.benchmarkWinRates[v.id]?.wins ? (
+                            <span
+                              className="tabular-nums"
+                              style={{ color: 'var(--sketch-delta-up)', fontWeight: 600 }}
+                              data-testid={`benchmark-winrate-${v.id}`}
+                              title={`关联成片 ${winRates.benchmarkWinRates[v.id].total} 期中有 ${winRates.benchmarkWinRates[v.id].wins} 期进入同号近 10 期 P75+`}
+                            >
+                              实盘胜率 {Math.round(winRates.benchmarkWinRates[v.id].winRate * 100)}%
+                            </span>
+                          ) : null}
                           <span className="wb-status-dot" data-state={status.dot} />
                           <span>{status.text}</span>
                         </span>
@@ -804,16 +986,28 @@ export function BenchmarkPage() {
             )
           ) : filteredAccounts.length === 0 ? (
             <div style={{ padding: '16px 8px' }}>
-              <LineArtEmptyState
-                art="works"
-                title="还没有对标博主"
-                subtitle="添加同赛道优质创作者，持续追踪粉丝增长与爆款作品。"
-                action={{
-                  label: '添加对标博主',
-                  onClick: () => setAccountModalOpen(true),
-                  prominent: true,
-                }}
-              />
+              {allAccounts.length > 0 && platformFilter !== '全部平台' ? (
+                <LineArtEmptyState
+                  art="works"
+                  title={`${platformFilter} 下暂无对标博主`}
+                  subtitle="切回全部平台即可查看其他已关注的创作者。"
+                  action={{
+                    label: '查看全部平台',
+                    onClick: () => setPlatformFilter('全部平台'),
+                  }}
+                />
+              ) : (
+                <LineArtEmptyState
+                  art="works"
+                  title="还没有对标博主"
+                  subtitle="添加同赛道优质创作者，持续追踪粉丝增长与爆款作品。"
+                  action={{
+                    label: '添加对标博主',
+                    onClick: () => setAccountModalOpen(true),
+                    prominent: true,
+                  }}
+                />
+              )}
             </div>
           ) : (
             filteredAccounts.map((acc) => {
@@ -858,6 +1052,12 @@ export function BenchmarkPage() {
           )}
         </div>
 
+        {sidebarTab === 'videos' ? (
+          <div className="wb-list-watermark tabular-nums" data-testid="benchmark-storage-watermark">
+            已存 {allVideos.length} / {BENCHMARK_VIDEO_LIMIT} 条
+          </div>
+        ) : null}
+
         <SplitPaneResizer
           width={listPane.width}
           minWidth={listPane.minWidth}
@@ -873,6 +1073,8 @@ export function BenchmarkPage() {
         selectedVideo ? (
           <section
             className="wb-benchmark-studio-right"
+            data-theater-mode={isTheaterActive ? 'true' : 'false'}
+            data-mac-overlay={macOverlay ? 'true' : 'false'}
             aria-label="对标视频拆解台"
             data-testid="benchmark-video-detail"
           >
@@ -885,7 +1087,7 @@ export function BenchmarkPage() {
                     style={{
                       margin: 0,
                       fontSize: '15.5px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       lineHeight: 1.35,
                       flex: '1 1 200px',
                     }}
@@ -894,8 +1096,37 @@ export function BenchmarkPage() {
                     {fallbackBenchmarkTitle(selectedVideo)}
                   </h2>
                   <div className="wb-inline-actions">
+                    {theaterMode ? (
+                      <SketchButton
+                        variant="primaryInk"
+                        size="sm"
+                        onClick={() => setTheaterMode(false)}
+                        data-testid="benchmark-theater-exit-btn"
+                      >
+                        退出放大 (Esc)
+                      </SketchButton>
+                    ) : focusMode ? (
+                      <SketchButton
+                        variant="quiet"
+                        size="sm"
+                        onClick={() => setFocusMode(false)}
+                        data-testid="benchmark-expand-list-btn"
+                      >
+                        ◫ 展开列表
+                      </SketchButton>
+                    ) : (
+                      <SketchButton
+                        variant="quiet"
+                        size="sm"
+                        aria-pressed={focusMode}
+                        onClick={() => setFocusMode(true)}
+                        data-testid="benchmark-focus-toggle"
+                      >
+                        专注拉片
+                      </SketchButton>
+                    )}
                     <SketchButton
-                      variant="primaryInk"
+                      variant="quiet"
                       size="sm"
                       onClick={() => void handleConvertToSchedule()}
                       data-testid="benchmark-convert-schedule-btn"
@@ -916,6 +1147,7 @@ export function BenchmarkPage() {
                     <SketchButton
                       variant="inline"
                       size="sm"
+                      style={{ color: 'var(--sketch-ink-muted)' }}
                       onClick={() => setConfirmDeleteVideo(true)}
                       data-testid="benchmark-delete-video-btn"
                     >
@@ -933,7 +1165,7 @@ export function BenchmarkPage() {
                       <span>删除该对标视频记录（同时清理本地缓存视频与笔记）？</span>
                       <div className="wb-inline-actions">
                         <SketchButton
-                          variant="primaryInk"
+                          variant="quiet"
                           size="sm"
                           onClick={() => void handleDeleteVideo()}
                           data-testid="benchmark-confirm-delete-video-btn"
@@ -959,7 +1191,16 @@ export function BenchmarkPage() {
                     {selectedVideo.author ? <span>· {selectedVideo.author}</span> : null}
                     {selectedVideo.publishedAt ? (
                       <span className="tabular-nums">
-                        · {selectedVideo.publishedAt.slice(0, 10)}
+                        · {extractLocalDateKey(selectedVideo.publishedAt) ?? selectedVideo.publishedAt.slice(0, 10)}
+                      </span>
+                    ) : null}
+                    {winRates.benchmarkWinRates[selectedVideo.id]?.wins ? (
+                      <span
+                        className="sketch-chip tabular-nums"
+                        style={{ color: 'var(--sketch-delta-up)', fontWeight: 600 }}
+                        data-testid="benchmark-detail-winrate"
+                      >
+                        实盘验证胜率 {Math.round(winRates.benchmarkWinRates[selectedVideo.id].winRate * 100)}%（{winRates.benchmarkWinRates[selectedVideo.id].wins}/{winRates.benchmarkWinRates[selectedVideo.id].total} 期进 P75）
                       </span>
                     ) : null}
                   </div>
@@ -973,14 +1214,20 @@ export function BenchmarkPage() {
                 ytDlpReady={ytDlpReady}
                 videoRef={videoRef}
                 timestamps={noteTimestamps}
+                aiSegments={selectedAiModules}
                 isShortcutActive={
                   activeTab === 'benchmarks' &&
                   sidebarTab === 'videos' &&
                   !accountModalOpen &&
                   !isSetupWizardOpen
                 }
+                theaterMode={theaterMode}
+                onToggleTheaterMode={() => setTheaterMode((v) => !v)}
+                onDurationChange={setStageDuration}
                 onInsertTimestamp={handleInsertTimestamp}
                 onSeekToSeconds={handleSeekToSeconds}
+                onTimeChange={setPlaybackTime}
+                onPlayingChange={setIsVideoPlaying}
                 onClearDownloadProgress={(videoId) => {
                   setDownloadProgressMap((prev) => {
                     if (!(videoId in prev)) return prev;
@@ -1026,6 +1273,10 @@ export function BenchmarkPage() {
                   onSeekToSeconds={handleSeekToSeconds}
                   aiConfigured={aiConfigured}
                   transcribeProgress={transcribeProgressMap[selectedVideo.id] ?? null}
+                  currentTime={playbackTime}
+                  mediaDuration={stageDuration > 0 ? stageDuration : selectedVideo.durationSeconds}
+                  isPlaying={isVideoPlaying}
+                  onCreateScheduleFromSnippet={handleCreateScheduleFromSnippet}
                 />
               </div>
             </div>
@@ -1048,7 +1299,12 @@ export function BenchmarkPage() {
               account={selectedAccount}
               snapshots={snapshot?.benchmarkSnapshots?.[selectedAccount.id] ?? []}
               worksCache={snapshot?.benchmarkWorks?.[selectedAccount.id]}
-              ownAccounts={snapshot?.accounts ?? []}
+              ownAccounts={(() => {
+                const allOwn = snapshot?.accounts ?? [];
+                if (!globalBrand) return allOwn;
+                const matched = allOwn.filter((a) => a.brand.trim() === globalBrand);
+                return matched.length > 0 ? matched : allOwn;
+              })()}
               ownWorksMap={snapshot?.followerWorks ?? {}}
               benchmarkVideos={allVideos}
               gatewayConfigured={gatewayConfigured}

@@ -28,10 +28,12 @@ const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 const ENV_AI_BASE_URL: &str = "INCHWISE_AI_BASE_URL";
 const ENV_AI_MODEL: &str = "INCHWISE_AI_MODEL";
 const ENV_DATA_SOURCE: &str = "INCHWISE_DATA_SOURCE";
+const ENV_FEISHU_WEBHOOK: &str = "FEISHU_WEBHOOK";
 
 const KEY_MONID: &str = "Monid";
 const KEY_TIKHUB: &str = "TikHub";
 const KEY_DEEPSEEK: &str = "DeepSeek";
+const KEY_FEISHU_WEBHOOK: &str = "feishuWebhook";
 const KEY_AI_BASE_URL: &str = "aiBaseUrl";
 const KEY_AI_MODEL: &str = "aiModel";
 const KEY_DATA_SOURCE: &str = "dataSource";
@@ -81,6 +83,7 @@ pub enum CredentialProvider {
     Monid,
     TikHub,
     DeepSeek,
+    FeishuWebhook,
 }
 
 impl CredentialProvider {
@@ -89,6 +92,7 @@ impl CredentialProvider {
             Self::Monid => KEY_MONID,
             Self::TikHub => KEY_TIKHUB,
             Self::DeepSeek => KEY_DEEPSEEK,
+            Self::FeishuWebhook => KEY_FEISHU_WEBHOOK,
         }
     }
 
@@ -200,6 +204,7 @@ pub struct CredentialStatusSnapshot {
     pub monid: ProviderCredentialStatus,
     pub tikhub: ProviderCredentialStatus,
     pub ai: AiCredentialStatus,
+    pub feishu: ProviderCredentialStatus,
     pub data_source: DataSourcePreference,
     pub data_source_from_env: bool,
     pub can_persist: bool,
@@ -241,6 +246,8 @@ pub struct SaveCredentialsInput {
     pub monid_api_key: Option<SecretFieldUpdate>,
     pub tikhub_api_key: Option<SecretFieldUpdate>,
     pub ai_api_key: Option<SecretFieldUpdate>,
+    #[serde(default)]
+    pub feishu_webhook: Option<SecretFieldUpdate>,
     pub ai_base_url: Option<TextFieldUpdate>,
     pub ai_model: Option<TextFieldUpdate>,
     pub data_source: Option<DataSourcePreference>,
@@ -323,6 +330,7 @@ impl CredentialStore {
             ENV_AI_BASE_URL,
             ENV_AI_MODEL,
             ENV_DATA_SOURCE,
+            ENV_FEISHU_WEBHOOK,
         ] {
             if let Ok(val) = std::env::var(var) {
                 env.insert(var.to_string(), val);
@@ -493,14 +501,14 @@ impl CredentialStore {
             CredentialProvider::Monid => &[ENV_MONID_API_KEY],
             CredentialProvider::TikHub => &[ENV_TIKHUB_API_KEY],
             CredentialProvider::DeepSeek => &[ENV_DEEPSEEK_API_KEY, ENV_OPENAI_API_KEY],
+            CredentialProvider::FeishuWebhook => &[ENV_FEISHU_WEBHOOK],
         };
         for var in candidates {
             if let Some(raw) = self.env.get(*var) {
                 if raw.trim().is_empty() {
                     continue;
                 }
-                let secret =
-                    normalize_key(raw).ok_or(CredentialError::InvalidKeyFormat(provider))?;
+                let secret = normalize_provider_secret(provider, raw)?;
                 return Ok(Some(secret));
             }
         }
@@ -557,14 +565,44 @@ impl CredentialStore {
         if raw.trim().is_empty() {
             return Ok(None);
         }
-        let secret = normalize_key(raw).ok_or(CredentialError::InvalidKeyFormat(provider))?;
+        let secret = normalize_provider_secret(provider, raw)?;
         Ok(Some(secret))
+    }
+
+    fn try_migrate_single_keychain_secret(
+        &self,
+        provider: CredentialProvider,
+        secret: &SecretString,
+    ) -> bool {
+        if self.is_isolated_root {
+            return false;
+        }
+        let Some(local_path) = self.local_file_path() else {
+            return false;
+        };
+        let mut stored = match read_local_credentials(&local_path, false) {
+            Ok(Some(map)) => map,
+            Ok(None) => BTreeMap::new(),
+            Err(_) => return false,
+        };
+        let key_name = provider.local_file_key();
+        if !stored
+            .get(key_name)
+            .is_some_and(|raw| normalize_key(raw).is_some())
+        {
+            stored.insert(key_name.to_string(), secret.expose_secret().to_string());
+            if write_local_credentials(&local_path, &stored, false).is_err() {
+                return false;
+            }
+        }
+        let _ = self.keychain.delete(provider);
+        true
     }
 
     fn resolve_keychain_cached(
         &self,
         provider: CredentialProvider,
-    ) -> Result<Option<SecretString>, CredentialError> {
+    ) -> Result<Option<(SecretString, CredentialSource)>, CredentialError> {
         if !self.uses_keychain {
             return Ok(None);
         }
@@ -573,12 +611,16 @@ impl CredentialStore {
             .lock()
             .map_err(|_| CredentialError::Keychain("keychain cache mutex poisoned".into()))?;
         if let Some(cached) = cache.get(&provider) {
-            return Ok(Some(cached.clone()));
+            return Ok(Some((cached.clone(), CredentialSource::Keychain)));
         }
         match self.keychain.read(provider)? {
             Some(secret) => {
+                if self.try_migrate_single_keychain_secret(provider, &secret) {
+                    cache.remove(&provider);
+                    return Ok(Some((secret, CredentialSource::LocalFile)));
+                }
                 cache.insert(provider, secret.clone());
-                Ok(Some(secret))
+                Ok(Some((secret, CredentialSource::Keychain)))
             }
             None => Ok(None),
         }
@@ -597,8 +639,8 @@ impl CredentialStore {
             return Ok(Some((secret, CredentialSource::LocalFile)));
         }
         if allow_keychain {
-            if let Some(secret) = self.resolve_keychain_cached(provider)? {
-                return Ok(Some((secret, CredentialSource::Keychain)));
+            if let Some((secret, source)) = self.resolve_keychain_cached(provider)? {
+                return Ok(Some((secret, source)));
             }
         }
         Ok(None)
@@ -725,6 +767,21 @@ impl CredentialStore {
         .ok_or(CredentialError::MissingKey(CredentialProvider::Monid))
     }
 
+    pub fn resolve_feishu_webhook(&self) -> Result<SecretString, CredentialError> {
+        if let Some(secret) = self.env_key(CredentialProvider::FeishuWebhook)? {
+            return Ok(secret);
+        }
+        let local_map =
+            Self::read_local_map(self.local_file_path().as_deref(), self.is_isolated_root)?;
+        self.resolve_provider_key_with_map(
+            CredentialProvider::FeishuWebhook,
+            local_map.as_ref(),
+            self.uses_keychain,
+        )?
+        .map(|(secret, _)| secret)
+        .ok_or(CredentialError::MissingKey(CredentialProvider::FeishuWebhook))
+    }
+
     pub fn resolve_ai_config(&self) -> Result<AiConfig, CredentialError> {
         let local_map =
             Self::read_local_map(self.local_file_path().as_deref(), self.is_isolated_root)?;
@@ -776,6 +833,10 @@ impl CredentialStore {
             input.ai_api_key.unwrap_or_default(),
             CredentialProvider::DeepSeek,
         )?;
+        let validated_feishu = validate_secret_update(
+            input.feishu_webhook.unwrap_or_default(),
+            CredentialProvider::FeishuWebhook,
+        )?;
         let validated_base_url = match input.ai_base_url.unwrap_or_default() {
             TextFieldUpdate::Unchanged => ValidatedText::Unchanged,
             TextFieldUpdate::Set(raw) => ValidatedText::Set(normalize_base_url(&raw)?),
@@ -807,6 +868,7 @@ impl CredentialStore {
             (CredentialProvider::Monid, validated_monid),
             (CredentialProvider::TikHub, validated_tikhub),
             (CredentialProvider::DeepSeek, validated_ai_key),
+            (CredentialProvider::FeishuWebhook, validated_feishu),
         ];
 
         for (provider, update) in &secret_updates {
@@ -908,6 +970,7 @@ impl CredentialStore {
         let monid = self.provider_status(CredentialProvider::Monid, local_map, cache);
         let tikhub = self.provider_status(CredentialProvider::TikHub, local_map, cache);
         let ai_provider = self.provider_status(CredentialProvider::DeepSeek, local_map, cache);
+        let feishu = self.provider_status(CredentialProvider::FeishuWebhook, local_map, cache);
 
         let (base_url, base_url_from_env) = self
             .resolve_ai_base_url_with_map(local_map)
@@ -929,6 +992,7 @@ impl CredentialStore {
                 model,
                 model_from_env,
             },
+            feishu,
             data_source,
             data_source_from_env,
             can_persist: self.can_persist(),
@@ -1017,11 +1081,12 @@ impl CredentialStore {
             CredentialProvider::Monid,
             CredentialProvider::TikHub,
             CredentialProvider::DeepSeek,
+            CredentialProvider::FeishuWebhook,
         ] {
             let key_name = provider.local_file_key();
             if stored
                 .get(key_name)
-                .is_some_and(|raw| normalize_key(raw).is_some())
+                .is_some_and(|raw| normalize_provider_secret(provider, raw).is_ok())
             {
                 continue;
             }
@@ -1063,6 +1128,34 @@ enum ValidatedText {
     ResetDefault,
 }
 
+fn normalize_provider_secret(
+    provider: CredentialProvider,
+    raw: &str,
+) -> Result<SecretString, CredentialError> {
+    if provider == CredentialProvider::FeishuWebhook {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_KEY_BYTES {
+            return Err(CredentialError::InvalidKeyFormat(provider));
+        }
+        let parsed =
+            reqwest::Url::parse(trimmed).map_err(|_| CredentialError::InvalidKeyFormat(provider))?;
+        let is_loopback = parsed.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        let valid_scheme =
+            parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback);
+        if !valid_scheme || parsed.host_str().is_none() || !parsed.username().is_empty() {
+            return Err(CredentialError::InvalidKeyFormat(provider));
+        }
+        return Ok(SecretString::new(trimmed.to_string()));
+    }
+    normalize_key(raw).ok_or(CredentialError::InvalidKeyFormat(provider))
+}
+
 fn validate_secret_update(
     update: SecretFieldUpdate,
     provider: CredentialProvider,
@@ -1070,8 +1163,7 @@ fn validate_secret_update(
     match update {
         SecretFieldUpdate::Unchanged => Ok(ValidatedSecret::Unchanged),
         SecretFieldUpdate::Set(raw) => {
-            let secret =
-                normalize_key(&raw).ok_or(CredentialError::InvalidKeyFormat(provider))?;
+            let secret = normalize_provider_secret(provider, &raw)?;
             Ok(ValidatedSecret::Set(secret))
         }
         SecretFieldUpdate::Remove => Ok(ValidatedSecret::Remove),
@@ -2093,6 +2185,138 @@ mod tests {
             & 0o777;
         assert_eq!(target_mode, 0o755);
         assert!(!target_dir.join(LOCAL_FILE_NAME).exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_legacy_keychain_auto_migrates_to_local_file_once() {
+        let tmp = make_temp_test_dir("auto_migrate_kc");
+        let root = tmp.join("ws");
+        let keychain = MockKeychain::with_items(vec![
+            (CredentialProvider::TikHub, "tikhub_legacy_auto_migrate_99"),
+            (CredentialProvider::DeepSeek, "sk-legacy-auto-migrate-88"),
+        ]);
+
+        let store = CredentialStore::with_test_keychain(
+            Some(root.clone()),
+            false,
+            true,
+            true,
+            BTreeMap::new(),
+            keychain.clone(),
+        );
+
+        // Before first resolve, masked_status checks Keychain without reading data or migrating.
+        let before = store.masked_status();
+        assert_eq!(before.tikhub.source, CredentialSource::Keychain);
+        assert_eq!(before.ai.source, CredentialSource::Keychain);
+        assert!(!root.join(LOCAL_FILE_NAME).exists());
+
+        // First resolve of TikHub migrates TikHub to 0600 credentials.json and removes it from Keychain.
+        assert_eq!(
+            store.resolve_tikhub_key().unwrap().expose_secret(),
+            "tikhub_legacy_auto_migrate_99"
+        );
+        assert!(root.join(LOCAL_FILE_NAME).exists());
+        assert_eq!(
+            keychain.exists(CredentialProvider::TikHub),
+            KeychainLookupStatus::NotFound
+        );
+        // DeepSeek wasn't resolved yet, so it remains in Keychain until resolved.
+        assert_eq!(
+            keychain.exists(CredentialProvider::DeepSeek),
+            KeychainLookupStatus::Present
+        );
+
+        let mid = store.masked_status();
+        assert_eq!(mid.tikhub.source, CredentialSource::LocalFile);
+        assert_eq!(mid.ai.source, CredentialSource::Keychain);
+
+        // First resolve of AI migrates DeepSeek too, preserving TikHub in credentials.json.
+        let ai_cfg = store.resolve_ai_config().unwrap();
+        assert_eq!(ai_cfg.api_key.expose_secret(), "sk-legacy-auto-migrate-88");
+        assert_eq!(ai_cfg.key_source, CredentialSource::LocalFile);
+        assert_eq!(
+            keychain.exists(CredentialProvider::DeepSeek),
+            KeychainLookupStatus::NotFound
+        );
+
+        // A brand-new store instance (simulating app restart/rebuild) reads both from LocalFile with empty Keychain.
+        let reloaded = CredentialStore::with_test_keychain(
+            Some(root),
+            false,
+            true,
+            true,
+            BTreeMap::new(),
+            keychain,
+        );
+        let after = reloaded.masked_status();
+        assert_eq!(after.tikhub.source, CredentialSource::LocalFile);
+        assert_eq!(after.ai.source, CredentialSource::LocalFile);
+        assert_eq!(
+            reloaded.resolve_tikhub_key().unwrap().expose_secret(),
+            "tikhub_legacy_auto_migrate_99"
+        );
+        assert_eq!(
+            reloaded.resolve_ai_config().unwrap().api_key.expose_secret(),
+            "sk-legacy-auto-migrate-88"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn feishu_webhook_validation_masking_and_resolution() {
+        let tmp = make_temp_test_dir("feishu_webhook");
+        let root = tmp.join("ws");
+        let store = CredentialStore::with_test_keychain(
+            Some(root),
+            false,
+            true,
+            false,
+            BTreeMap::new(),
+            Arc::new(MockKeychain::default()),
+        );
+
+        let invalid = store.save_integration_credentials(SaveCredentialsInput {
+            feishu_webhook: Some(SecretFieldUpdate::Set(
+                "http://example.com/hook/not-https".to_string(),
+            )),
+            ..Default::default()
+        });
+        assert!(matches!(
+            invalid,
+            Err(CredentialError::InvalidKeyFormat(CredentialProvider::FeishuWebhook))
+        ));
+
+        let hook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-xyz1234";
+        let snapshot = store
+            .save_integration_credentials(SaveCredentialsInput {
+                feishu_webhook: Some(SecretFieldUpdate::Set(hook_url.to_string())),
+                prefer_local_file: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(snapshot.feishu.configured);
+        assert_eq!(snapshot.feishu.source, CredentialSource::LocalFile);
+        let preview = snapshot.feishu.masked_preview.as_deref().unwrap_or("");
+        assert!(!preview.contains("secret-token-xyz1234"));
+
+        let resolved = store.resolve_feishu_webhook().unwrap();
+        assert_eq!(resolved.expose_secret(), hook_url);
+
+        // Local IPv6 bracketed loopback [::1] and ::1 HTTP webhook accepted
+        let v6_hook = "http://[::1]:3980/feishu-hook";
+        store
+            .save_integration_credentials(SaveCredentialsInput {
+                feishu_webhook: Some(SecretFieldUpdate::Set(v6_hook.to_string())),
+                prefer_local_file: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.resolve_feishu_webhook().unwrap().expose_secret(), v6_hook);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

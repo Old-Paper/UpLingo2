@@ -382,11 +382,12 @@ impl RemoteImageCache {
         }))
     }
 
-    pub async fn ensure_cached(
+    async fn ensure_cached_unchecked(
         &self,
         folder: ImageFolder,
         name: &str,
         raw_url: &str,
+        restore_epoch: u64,
     ) -> Result<PathBuf, MediaError> {
         if !is_safe_cache_key_name(name) {
             return Err(MediaError::InvalidInput(format!(
@@ -543,13 +544,70 @@ impl RemoteImageCache {
                         let _ = changed;
                         Err(MediaError::Cancelled)
                     }
-                    fetched = self.fetch_and_install(folder, name, &normalized_url, &source_fingerprint, &cancel_rx_inner) => fetched
+                    fetched = self.fetch_and_install(folder, name, &normalized_url, &source_fingerprint, &cancel_rx_inner, restore_epoch) => fetched
                 };
 
                 guard.finish(&outcome);
                 outcome
             }
         }
+    }
+
+    pub async fn ensure_cached(
+        &self,
+        folder: ImageFolder,
+        name: &str,
+        raw_url: &str,
+    ) -> Result<PathBuf, MediaError> {
+        let restore_epoch = {
+            let _workspace_guard = crate::commands::gateway::workspace_refresh_barrier()
+                .read_owned()
+                .await;
+            crate::commands::gateway::workspace_restore_epoch()
+        };
+        self.ensure_cached_unchecked(folder, name, raw_url, restore_epoch)
+            .await
+    }
+
+    /// Downloads an image without writing anything into the persistent cache.
+    /// The caller owns the commit decision and should call `install` only while
+    /// holding the workspace refresh barrier and after validating its epoch.
+    pub async fn download_if_needed(
+        &self,
+        folder: ImageFolder,
+        name: &str,
+        raw_url: &str,
+    ) -> Result<Option<CachedRemoteImage>, MediaError> {
+        if !is_safe_cache_key_name(name) {
+            return Err(MediaError::InvalidInput(format!(
+                "unsafe image cache key '{name}'"
+            )));
+        }
+        let normalized_url = normalize_remote_media_url(raw_url).ok_or_else(|| {
+            MediaError::NotAllowed(format!(
+                "image URL rejected by HTTPS/CDN allowlist: {}",
+                raw_url
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(128)
+                    .collect::<String>()
+            ))
+        })?;
+        let source_fingerprint = sha256_hex(normalized_url.as_str().as_bytes());
+        if let Some(existing_path) = self.file(folder, name) {
+            if let Some(meta) = self.read_meta(folder, name) {
+                if meta.source_fingerprint == source_fingerprint && existing_path.is_file() {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        self.fetch_with_403_retry(&normalized_url, &source_fingerprint, &cancel_rx)
+            .await
+            .map(Some)
     }
 
     async fn fetch_and_install(
@@ -559,11 +617,19 @@ impl RemoteImageCache {
         normalized_url: &Url,
         source_fingerprint: &str,
         cancel_rx: &watch::Receiver<bool>,
+        restore_epoch: u64,
     ) -> Result<PathBuf, MediaError> {
         let fetched = self
             .fetch_with_403_retry(normalized_url, source_fingerprint, cancel_rx)
             .await?;
         if *cancel_rx.borrow() {
+            return Err(MediaError::Cancelled);
+        }
+
+        let _workspace_guard = crate::commands::gateway::workspace_refresh_barrier()
+            .read_owned()
+            .await;
+        if crate::commands::gateway::workspace_restore_epoch() != restore_epoch {
             return Err(MediaError::Cancelled);
         }
 

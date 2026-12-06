@@ -11,8 +11,9 @@ use crate::state::{
     WorkReviewNote, WorksListState, WorkspaceStore,
 };
 use crate::{
-    build_app_info, AppConfig, AppInfo, ManagedCredentialStore, ManagedImageCache,
-    ManagedScheduler, ManagedWorkspaceStore, WorkspaceStartupStatus,
+    build_app_info, AppConfig, AppInfo, ManagedAccountUndo, ManagedActiveDownloads,
+    ManagedActiveTranscriptions, ManagedCredentialStore, ManagedImageCache, ManagedScheduler,
+    ManagedWorkspaceStore, WorkspaceStartupStatus,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -413,7 +414,7 @@ impl From<&BenchmarkVideo> for BenchmarkVideoDto {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishScheduleDto {
     pub id: String,
@@ -425,6 +426,11 @@ pub struct PublishScheduleDto {
     pub notes: String,
     pub benchmark_video_id: Option<String>,
     pub linked_work_id: Option<String>,
+    pub origin_type: Option<String>,
+    pub benchmark_clip_range: Option<[f64; 2]>,
+    pub hook_archetype: Option<String>,
+    pub platform_variants: Option<BTreeMap<String, String>>,
+    pub triage_state: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -441,6 +447,11 @@ impl From<&PublishScheduleRecord> for PublishScheduleDto {
             notes: r.notes.clone(),
             benchmark_video_id: r.benchmark_video_id.clone(),
             linked_work_id: r.linked_work_id.clone(),
+            origin_type: r.origin_type.clone(),
+            benchmark_clip_range: r.benchmark_clip_range,
+            hook_archetype: r.hook_archetype.clone(),
+            platform_variants: r.platform_variants.clone(),
+            triage_state: r.triage_state.clone(),
             created_at: r.created_at.clone(),
             updated_at: r.updated_at.clone(),
         }
@@ -604,8 +615,8 @@ pub fn build_workspace_snapshot_from_store(
             (k, BenchmarkWorksCacheDto::from_cache(&v, plat, image_cache))
         })
         .collect();
-    let benchmark_videos = state
-        .benchmark_videos()
+    let benchmark_videos = store
+        .benchmark_videos_hydrated()
         .iter()
         .map(BenchmarkVideoDto::from)
         .collect();
@@ -802,18 +813,30 @@ pub fn create_backup(managed: tauri::State<'_, ManagedWorkspaceStore>) -> Result
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn restore_backup<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     managed: tauri::State<'_, ManagedWorkspaceStore>,
     cred_store: tauri::State<'_, ManagedCredentialStore>,
     image_cache: tauri::State<'_, ManagedImageCache>,
     scheduler: tauri::State<'_, ManagedScheduler>,
+    active_downloads: tauri::State<'_, ManagedActiveDownloads>,
+    active_transcriptions: tauri::State<'_, ManagedActiveTranscriptions>,
+    undo_state: tauri::State<'_, ManagedAccountUndo>,
     file_name: String,
 ) -> Result<RestoreBackupResult, String> {
+    let _workspace_guard = super::gateway::workspace_refresh_barrier()
+        .write_owned()
+        .await;
     let sched_snap = Some(scheduler.scheduler.status_snapshot(Utc::now()).await);
     let startup_status = managed.startup_status();
     let (message, revision, snapshot) = managed.with_store_mut(|store| {
         let message = restore_backup_inner(store, &file_name)?;
+        super::gateway::bump_workspace_restore_epoch();
+        active_downloads.cancel_all();
+        active_transcriptions.cancel_all();
+        let stale_video_files = undo_state.clear_and_drain_video_files();
+        store.cleanup_unreferenced_benchmark_video_files(&stale_video_files);
         let rev = store.snapshot().revision;
         let snap = build_workspace_snapshot_from_store(
             store,
@@ -840,6 +863,349 @@ pub fn get_safe_data_dir(config: tauri::State<'_, AppConfig>) -> SafeDataDirDto 
             .into_owned(),
         is_isolated_root: config.paths.is_isolated_root,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCorpusHitDto {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub subtitle: String,
+    pub snippet: String,
+    pub brand: Option<String>,
+    pub platform: Option<String>,
+    pub target_tab: String,
+    pub account_id: Option<String>,
+    pub work_id: Option<String>,
+    pub benchmark_video_id: Option<String>,
+    pub timestamp_sec: Option<f64>,
+    pub focus_section: Option<String>,
+}
+
+fn corpus_matches_tokens(text: &str, tokens: &[String]) -> Option<usize> {
+    if text.trim().is_empty() || tokens.is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let mut first_pos: Option<usize> = None;
+    for tok in tokens {
+        let pos = lower.find(tok.as_str())?;
+        if first_pos.is_none_or(|prev| pos < prev) {
+            first_pos = Some(pos);
+        }
+    }
+    first_pos
+}
+
+fn extract_utf8_snippet(text: &str, lower_match_byte_hint: usize) -> String {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    // Lowercase match byte index may differ slightly for non-ASCII case folding, so clamp safely
+    let char_idx = chars
+        .iter()
+        .position(|(b, _)| *b >= lower_match_byte_hint)
+        .unwrap_or_else(|| chars.len().saturating_sub(1));
+    let start_c = char_idx.saturating_sub(24);
+    let end_c = (char_idx + 48).min(chars.len());
+    let slice: String = chars[start_c..end_c].iter().map(|(_, ch)| *ch).collect();
+    let clean = slice.replace(['\r', '\n'], " ").trim().to_string();
+    let mut out = String::new();
+    if start_c > 0 {
+        out.push('…');
+    }
+    out.push_str(&clean);
+    if end_c < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn parse_clock_token_secs(raw: &str) -> Option<f64> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    match parts.len() {
+        2 => {
+            let mins: u64 = parts[0].parse().ok()?;
+            let secs: u64 = parts[1].parse().ok()?;
+            if secs < 60 {
+                Some((mins * 60 + secs) as f64)
+            } else {
+                None
+            }
+        }
+        3 => {
+            let hrs: u64 = parts[0].parse().ok()?;
+            let mins: u64 = parts[1].parse().ok()?;
+            let secs: u64 = parts[2].parse().ok()?;
+            if mins < 60 && secs < 60 {
+                Some((hrs * 3600 + mins * 60 + secs) as f64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_nearest_timestamp_secs(text: &str, lower_match_hint: usize) -> Option<f64> {
+    let bytes = text.as_bytes();
+    let mut safe_end = lower_match_hint.saturating_add(48).min(bytes.len());
+    while safe_end > 0 && !text.is_char_boundary(safe_end) {
+        safe_end -= 1;
+    }
+    let prefix = &text[..safe_end];
+    let mut best: Option<f64> = None;
+    let mut cursor = 0usize;
+    while let Some(open_rel) = prefix[cursor..].find('[') {
+        let open_idx = cursor + open_rel;
+        if let Some(close_rel) = prefix[open_idx + 1..].find(']') {
+            let inner = &prefix[open_idx + 1..open_idx + 1 + close_rel];
+            if let Some(sec) = parse_clock_token_secs(inner) {
+                if open_idx <= lower_match_hint || best.is_none() {
+                    best = Some(sec);
+                }
+            }
+            cursor = open_idx + 1 + close_rel + 1;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+pub fn search_workspace_corpus_in_store(
+    store: &WorkspaceStore,
+    query: &str,
+    brand: Option<&str>,
+    limit: Option<usize>,
+) -> Vec<WorkspaceCorpusHitDto> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 2 {
+        return Vec::new();
+    }
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let max_hits = limit.unwrap_or(20).clamp(1, 50);
+    let brand_filter = brand.map(str::trim).filter(|b| !b.is_empty());
+    let state = store.state();
+    let root_dir = &store.paths().root_dir;
+
+    let accounts = state.accounts();
+    let account_by_id: BTreeMap<String, AccountRecord> = accounts
+        .iter()
+        .map(|a| (a.id.clone(), a.clone()))
+        .collect();
+    let mut work_meta: BTreeMap<String, (AccountRecord, String)> = BTreeMap::new();
+    for acc in &accounts {
+        for cw in state.follower_works(&acc.id) {
+            let full_id = format!("{}:{}", acc.id, cw.work.id);
+            work_meta.insert(full_id, (acc.clone(), cw.work.title.clone()));
+            work_meta
+                .entry(cw.work.id.clone())
+                .or_insert_with(|| (acc.clone(), cw.work.title.clone()));
+        }
+    }
+
+    let mut hits = Vec::new();
+
+    // 1. Search workReviews
+    for (work_key, review) in state.work_reviews() {
+        let meta = work_meta.get(&work_key);
+        let acc_brand = meta.map(|(a, _)| a.brand.as_str());
+        if let Some(bf) = brand_filter {
+            if acc_brand != Some(bf) {
+                continue;
+            }
+        }
+        let combined = [review.shortcomings.as_str(), review.improvements.as_str()].join(" · ");
+        let Some(pos) = corpus_matches_tokens(&combined, &tokens) else {
+            continue;
+        };
+        let (acc_id, work_id, title, plat) = match meta {
+            Some((a, wt)) => (
+                Some(a.id.clone()),
+                Some(work_key.clone()),
+                wt.clone(),
+                Some(a.platform.clone()),
+            ),
+            None => (None, Some(work_key.clone()), work_key.clone(), None),
+        };
+        hits.push(WorkspaceCorpusHitDto {
+            id: format!("corpus:review:{work_key}"),
+            kind: "reviewNote".into(),
+            title,
+            subtitle: format!(
+                "{}复盘笔记",
+                plat.as_deref().map(|p| format!("{p} · ")).unwrap_or_default()
+            ),
+            snippet: extract_utf8_snippet(&combined, pos),
+            brand: acc_brand.map(ToString::to_string),
+            platform: plat,
+            target_tab: "review".into(),
+            account_id: acc_id,
+            work_id,
+            benchmark_video_id: None,
+            timestamp_sec: None,
+            focus_section: None,
+        });
+    }
+
+    // 2. Search local comments & cached AI insights
+    for acc in &accounts {
+        if let Some(bf) = brand_filter {
+            if acc.brand != bf {
+                continue;
+            }
+        }
+        for cw in state.follower_works(&acc.id) {
+            let Ok(Some(cfile)) =
+                crate::ai::comments::load_work_comments(root_dir, &acc.id, &cw.work.id)
+            else {
+                continue;
+            };
+            if let Some(ref insight) = cfile.ai_insight {
+                let insight_text = [
+                    insight.praise_points.join("；"),
+                    insight.pain_points.join("；"),
+                    insight.topic_ideas.join("；"),
+                    insight.next_improvement.clone(),
+                ]
+                .join(" · ");
+                if let Some(pos) = corpus_matches_tokens(&insight_text, &tokens) {
+                    hits.push(WorkspaceCorpusHitDto {
+                        id: format!("corpus:cinsight:{}:{}", acc.id, cw.work.id),
+                        kind: "commentInsight".into(),
+                        title: cw.work.title.clone(),
+                        subtitle: format!("{} · 评论区 AI 洞察", acc.platform),
+                        snippet: extract_utf8_snippet(&insight_text, pos),
+                        brand: Some(acc.brand.clone()),
+                        platform: Some(acc.platform.clone()),
+                        target_tab: "review".into(),
+                        account_id: Some(acc.id.clone()),
+                        work_id: Some(format!("{}:{}", acc.id, cw.work.id)),
+                        benchmark_video_id: None,
+                        timestamp_sec: None,
+                        focus_section: Some("comments".into()),
+                    });
+                }
+            }
+            for comment in cfile.comments.iter().take(300) {
+                let c_text = format!("{}：{}", comment.author, comment.text);
+                if let Some(pos) = corpus_matches_tokens(&c_text, &tokens) {
+                    hits.push(WorkspaceCorpusHitDto {
+                        id: format!("corpus:comment:{}:{}:{}", acc.id, cw.work.id, comment.id),
+                        kind: "comment".into(),
+                        title: cw.work.title.clone(),
+                        subtitle: format!(
+                            "{} · 评论（{} · {} 赞）",
+                            acc.platform,
+                            comment.author,
+                            comment.likes.unwrap_or(0)
+                        ),
+                        snippet: extract_utf8_snippet(&c_text, pos),
+                        brand: Some(acc.brand.clone()),
+                        platform: Some(acc.platform.clone()),
+                        target_tab: "review".into(),
+                        account_id: Some(acc.id.clone()),
+                        work_id: Some(format!("{}:{}", acc.id, cw.work.id)),
+                        benchmark_video_id: None,
+                        timestamp_sec: None,
+                        focus_section: Some("comments".into()),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    let _ = account_by_id;
+
+    // 3. Search benchmark videos (notes + cold/inline transcript + AI breakdown)
+    for bv in store.benchmark_videos_hydrated() {
+        let bv_title = if bv.title.trim().is_empty() {
+            bv.author.clone()
+        } else {
+            bv.title.clone()
+        };
+        if let Some(pos) = corpus_matches_tokens(&bv.notes, &tokens) {
+            hits.push(WorkspaceCorpusHitDto {
+                id: format!("corpus:bm-note:{}", bv.id),
+                kind: "benchmarkNote".into(),
+                title: bv_title.clone(),
+                subtitle: format!("{} · 对标笔记", bv.platform),
+                snippet: extract_utf8_snippet(&bv.notes, pos),
+                brand: None,
+                platform: Some(bv.platform.clone()),
+                target_tab: "benchmarks".into(),
+                account_id: None,
+                work_id: None,
+                benchmark_video_id: Some(bv.id.clone()),
+                timestamp_sec: extract_nearest_timestamp_secs(&bv.notes, pos),
+                focus_section: None,
+            });
+        }
+        if let Some(pos) = corpus_matches_tokens(&bv.transcript, &tokens) {
+            hits.push(WorkspaceCorpusHitDto {
+                id: format!("corpus:bm-tr:{}", bv.id),
+                kind: "benchmarkTranscript".into(),
+                title: bv_title.clone(),
+                subtitle: format!("{} · 对标逐字稿", bv.platform),
+                snippet: extract_utf8_snippet(&bv.transcript, pos),
+                brand: None,
+                platform: Some(bv.platform.clone()),
+                target_tab: "benchmarks".into(),
+                account_id: None,
+                work_id: None,
+                benchmark_video_id: Some(bv.id.clone()),
+                timestamp_sec: extract_nearest_timestamp_secs(&bv.transcript, pos),
+                focus_section: None,
+            });
+        }
+        if let Some(pos) = corpus_matches_tokens(&bv.ai_breakdown, &tokens) {
+            hits.push(WorkspaceCorpusHitDto {
+                id: format!("corpus:bm-ai:{}", bv.id),
+                kind: "benchmarkAi".into(),
+                title: bv_title,
+                subtitle: format!("{} · 对标 AI 拆解", bv.platform),
+                snippet: extract_utf8_snippet(&bv.ai_breakdown, pos),
+                brand: None,
+                platform: Some(bv.platform),
+                target_tab: "benchmarks".into(),
+                account_id: None,
+                work_id: None,
+                benchmark_video_id: Some(bv.id),
+                timestamp_sec: extract_nearest_timestamp_secs(&bv.ai_breakdown, pos),
+                focus_section: None,
+            });
+        }
+    }
+
+    hits.truncate(max_hits);
+    hits
+}
+
+#[tauri::command]
+pub fn search_workspace_corpus(
+    managed: tauri::State<'_, ManagedWorkspaceStore>,
+    query: String,
+    brand: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<WorkspaceCorpusHitDto>, String> {
+    managed.with_store(|store| {
+        Ok(search_workspace_corpus_in_store(
+            store,
+            &query,
+            brand.as_deref(),
+            limit,
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -886,5 +1252,129 @@ mod tests {
         };
         let dto = BenchmarkWorksCacheDto::from_cache(&cache_data, "B站", Some(&cache));
         assert!(dto.works[0].cover_url.is_some());
+    }
+
+    #[test]
+    fn search_workspace_corpus_finds_reviews_comments_insights_and_cold_transcript_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let mut store = crate::state::WorkspaceStore::open(dir.path(), true).unwrap();
+
+        let acc = store
+            .create_account(
+                "检索品牌",
+                "B站",
+                "检索主号",
+                Some("https://space.bilibili.com/777"),
+                Some("note"),
+                Some("777"),
+            )
+            .unwrap();
+        store
+            .state_mut()
+            .merge_follower_works(
+                &acc.id,
+                "B站",
+                "777",
+                None,
+                vec![FollowerWork {
+                    id: "w_search_1".into(),
+                    title: "脚本拆解测试作品".into(),
+                    url: None,
+                    published_at: Some(now),
+                    views: Some(500),
+                    likes: Some(40),
+                    comments: Some(3),
+                    shares: Some(1),
+                    collects: Some(2),
+                }],
+                crate::state::WorksListState {
+                    binding: "777".into(),
+                    seen: vec!["w_search_1".into()],
+                    seen_count_hint: Some(1),
+                    complete: true,
+                    resume: None,
+                    retry_after: None,
+                },
+                now,
+            );
+        store
+            .save_work_review(
+                &format!("{}:w_search_1", acc.id),
+                None,
+                "开场节奏拖沓导致留存偏低",
+                "下次前3秒给视觉对比",
+                now,
+            )
+            .unwrap();
+
+        crate::ai::comments::save_work_comments(
+            dir.path(),
+            &crate::ai::comments::WorkCommentFile {
+                platform: "B站".into(),
+                account_id: acc.id.clone(),
+                work_id: "w_search_1".into(),
+                fetched_at: now,
+                total: Some(1),
+                truncated: false,
+                closed: None,
+                comments: vec![crate::ai::comments::WorkComment {
+                    id: "c1".into(),
+                    author: "观众甲".into(),
+                    text: "请问黄金三秒模板在哪里下载".into(),
+                    time: None,
+                    time_approximate: None,
+                    time_text: None,
+                    likes: Some(15),
+                    ip: None,
+                    reply_total: None,
+                    replies: None,
+                }],
+                ai_insight: Some(crate::ai::AiCommentInsight {
+                    generated_at: "2026-12-03T00:00:00Z".into(),
+                    analyzed_comment_count: 1,
+                    praise_points: vec!["节奏紧凑".into()],
+                    pain_points: vec!["黄金三秒模板找不到".into()],
+                    topic_ideas: vec!["黄金三秒模板实操演示".into()],
+                    next_improvement: "置顶留言放模板链接".into(),
+                }),
+            },
+        )
+        .unwrap();
+
+        let bv = store
+            .add_benchmark_video(
+                "B站",
+                "https://www.bilibili.com/video/BV1search",
+                Some("BV1search"),
+                "对标博主",
+                "爆款拆解案例",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        store
+            .update_benchmark_video(&bv.id, now, |v| {
+                v.transcript = "[01:15] 这一段黄金三秒反转特别有效\n[02:00] 收尾行动号召".into();
+                v.ai_breakdown = "AI 总结：前段强反转".into();
+            })
+            .unwrap();
+
+        let hits = search_workspace_corpus_in_store(&store, "黄金三秒", Some("检索品牌"), Some(20));
+        assert!(hits.iter().any(|h| h.kind == "commentInsight" && h.focus_section.as_deref() == Some("comments")));
+        assert!(hits.iter().any(|h| h.kind == "comment" && h.focus_section.as_deref() == Some("comments")));
+        let bv_hit = hits.iter().find(|h| h.kind == "benchmarkTranscript").unwrap();
+        assert_eq!(bv_hit.timestamp_sec, Some(75.0));
+
+        // Review note hit & UTF-8 Chinese snippet boundary safety
+        let review_hits = search_workspace_corpus_in_store(&store, "视觉对比", None, Some(20));
+        assert!(review_hits.iter().any(|h| h.kind == "reviewNote" && !h.snippet.is_empty()));
     }
 }

@@ -9,11 +9,14 @@ import {
   type AccountDto,
   type GatewayCandidate,
 } from '../../api';
-import { sidecarLogin } from '../../api/sidecar';
+import { platformToSidecarSlug, sidecarLogin } from '../../api/sidecar';
+import { useModalDialog } from '../../hooks/useDesktopWindowPolish';
 import { useNavigation } from '../../state/navigation';
 import { useWorkspace } from '../../state/workspace';
 import {
   ALL_SUPPORTED_PLATFORMS,
+  API_SUPPORTED_PLATFORMS,
+  CachedMediaImage,
   KeySetupPrompt,
   PlatformLogo,
   SketchButton,
@@ -21,15 +24,6 @@ import {
   normalizePlatformName,
 } from '../sketchbook';
 import type { SidecarFeedback } from './SidecarGuideCard';
-
-const API_SUPPORTED_PLATFORMS = new Set([
-  'B站',
-  '小红书',
-  '抖音',
-  '视频号',
-  'YouTube',
-  'TikTok',
-]);
 
 export type AccountConnectMode = 'create' | 'connect' | 'edit';
 
@@ -260,27 +254,7 @@ export function AccountConnectModal({
     }
   }, [open, mode, takenPlatformsForBrand, selectedPlatform]);
 
-  // Native <dialog> showModal / close
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-
-    if (open) {
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal();
-        } else {
-          dialog.setAttribute('open', '');
-        }
-      }
-    } else if (dialog.open) {
-      if (typeof dialog.close === 'function') {
-        dialog.close();
-      } else {
-        dialog.removeAttribute('open');
-      }
-    }
-  }, [open]);
+  useModalDialog(dialogRef, open);
 
   const handleClose = () => {
     if (submitting) return;
@@ -502,9 +476,11 @@ export function AccountConnectModal({
       }
       let loginFeedback: SidecarFeedback | undefined;
       try {
+        const slug = platformToSidecarSlug(saved.platform);
         const res = await sidecarLogin({
           brand: saved.brand,
           targetBrand: saved.brand,
+          ...(slug ? { only: [slug] } : {}),
         });
         loginFeedback = {
           kind: res.ok ? 'info' : 'error',
@@ -780,7 +756,9 @@ export function AccountConnectModal({
                   >
                     {candidates.map((c, idx) => (
                       <option key={c.id} value={idx}>
-                        {c.name} ({c.handle}) · ID: {c.id}
+                        {c.handle && c.handle !== c.id
+                          ? `${c.name} (@${c.handle}) · ID: ${c.id}`
+                          : `${c.name} · ID: ${c.id}`}
                       </option>
                     ))}
                   </select>
@@ -796,8 +774,10 @@ export function AccountConnectModal({
                     {selectedCandidate.avatarUrl &&
                     !failedCandidateAvatars.has(selectedCandidate.id) ? (
                       <div className="sketch-avatar-badge">
-                        <img
+                        <CachedMediaImage
                           src={selectedCandidate.avatarUrl}
+                          folder="avatars"
+                          cacheKey={`cand_${selectedCandidate.id}`}
                           alt={selectedCandidate.name}
                           onError={() =>
                             setFailedCandidateAvatars((prev) =>
@@ -810,11 +790,21 @@ export function AccountConnectModal({
                       <PlatformLogo platform={selectedPlatform} size={32} />
                     )}
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 700, fontSize: '13px' }}>
+                      <div style={{ fontWeight: 600, fontSize: '13px' }}>
                         {selectedCandidate.name}
                       </div>
-                      <div style={{ fontSize: '12px', color: 'var(--sketch-ink-muted)' }}>
-                        {selectedCandidate.handle} · ID: {selectedCandidate.id}
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--sketch-ink-muted)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {selectedCandidate.handle && selectedCandidate.handle !== selectedCandidate.id
+                          ? `${selectedCandidate.handle} · ID: ${selectedCandidate.id}`
+                          : `ID: ${selectedCandidate.id}`}
                       </div>
                       <div style={{ fontSize: '11px', color: 'var(--sketch-ink-muted)' }}>
                         {selectedCandidate.followers !== null ? (

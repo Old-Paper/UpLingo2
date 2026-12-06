@@ -1,4 +1,5 @@
 pub mod backups;
+pub mod benchmark_texts;
 pub mod canonical;
 pub mod lock;
 pub mod model;
@@ -20,9 +21,10 @@ pub use model::{
 pub use mutations::{
     compute_review_checklist, is_platform_without_public_plays, local_civil_day,
     normalize_platform_name, parse_snapshot_time, AgentInboxScanReport, CalendarScheduleEntry,
-    CsvImportPreview, CsvInvalidRow, CsvPreviewRow, DeletedAccountTombstone, DelimitedRow,
-    DelimitedTable, PendingSnapshotView, PublishedWorkView, ReconciledSchedulesResult,
-    RecordSnapshotOutcome, RecordSnapshotParams, ReviewStepStatus, WorkReviewChecklist,
+    CsvImportPreview, CsvInvalidRow, CsvPreviewRow, DeletedAccountTombstone,
+    DeletedBenchmarkVideoTombstone, DelimitedRow, DelimitedTable, PendingSnapshotView,
+    PrioritizePublishCreateInput, PrioritizePublishScheduleOutcome, PublishScheduleRollbackItem, PublishedWorkView, ReconciledSchedulesResult, RecordSnapshotOutcome, RecordSnapshotParams,
+    RemovedBenchmarkAccountTombstone, ReviewStepStatus, WorkReviewChecklist,
     BENCHMARK_ACCOUNT_LIMIT, BENCHMARK_VIDEO_LIMIT, FOLLOWER_WORKS_KEPT,
 };
 pub use numeric::{ChineseNumberParser, MetricCeiling};
@@ -54,6 +56,8 @@ pub enum StateError {
     CorruptState(String),
     #[error("state I/O error: {0}")]
     Io(String),
+    #[error("validation error: {0}")]
+    Validation(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,7 +264,9 @@ impl WorkspaceStore {
 
                         let migrated = loaded.migrate_to_envelope();
                         let reconciled = loaded.reconcile_episode_projection();
-                        let known_hash = if migrated || reconciled {
+                        let pruned_wechat_zeros =
+                            loaded.prune_wechat_placeholder_zero_snapshots() > 0;
+                        let known_hash = if migrated || reconciled || pruned_wechat_zeros {
                             None
                         } else {
                             Some(loaded.snapshot.hash.clone())
@@ -272,8 +278,14 @@ impl WorkspaceStore {
                         );
                         self.state = loaded;
 
-                        if migrated || reconciled || meta_updated {
-                            let reason = if migrated { "migrate" } else { "reconcile" };
+                        if migrated || reconciled || pruned_wechat_zeros || meta_updated {
+                            let reason = if migrated {
+                                "migrate"
+                            } else if pruned_wechat_zeros {
+                                "prune_wechat_placeholder_zero"
+                            } else {
+                                "reconcile"
+                            };
                             match persist_state(
                                 &self.paths,
                                 &mut self.state,

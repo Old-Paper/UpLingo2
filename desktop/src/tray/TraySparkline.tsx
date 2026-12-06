@@ -5,6 +5,32 @@ export interface TraySparklineProps {
   height?: number;
 }
 
+/**
+ * Relative-baseline damped Y projection (P0-06): prevents tiny fluctuations (e.g. +20 on 5,000)
+ * from being stretched to the same full-height 45° slope as major surges (e.g. +4,198),
+ * while remaining strictly bounded in `[top, bottom]` and strictly monotonic in `val`.
+ */
+export function computeSparklineY(
+  val: number,
+  minVal: number,
+  maxVal: number,
+  top: number,
+  bottom: number,
+): number {
+  if (!Number.isFinite(top) || !Number.isFinite(bottom)) return 0;
+  const midY = (top + bottom) / 2;
+  if (!Number.isFinite(val) || !Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
+    return midY;
+  }
+  const spread = maxVal - minVal;
+  if (!(spread > 0) || !Number.isFinite(spread)) return midY;
+  const magnitude = Math.max(Math.abs(minVal), Math.abs(maxVal));
+  const effectiveSpread = Math.max(spread, magnitude * 0.03, 50);
+  const midVal = minVal + spread / 2;
+  const y = midY - ((val - midVal) / effectiveSpread) * (bottom - top);
+  return Math.max(top, Math.min(bottom, y));
+}
+
 export function TraySparkline({
   points,
   color,
@@ -69,7 +95,6 @@ export function TraySparkline({
 
   const minVal = Math.min(...present);
   const maxVal = Math.max(...present);
-  const spread = maxVal - minVal;
   const denom = Math.max(1, points.length - 1);
 
   type Coord = { x: number; y: number };
@@ -89,8 +114,7 @@ export function TraySparkline({
       points.length === 1
         ? (left + right) / 2
         : left + (idx / denom) * (right - left);
-    const y =
-      spread > 0 ? bottom - ((val - minVal) / spread) * (bottom - top) : midY;
+    const y = computeSparklineY(val, minVal, maxVal, top, bottom);
     const coord = { x, y };
     currentSegment.push(coord);
     lastValidPoint = coord;

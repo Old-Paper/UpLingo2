@@ -740,7 +740,7 @@ impl PublishScheduleStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PublishScheduleRecord {
     pub id: String,
     pub title: String,
@@ -751,6 +751,11 @@ pub struct PublishScheduleRecord {
     pub notes: String,
     pub benchmark_video_id: Option<String>,
     pub linked_work_id: Option<String>,
+    pub origin_type: Option<String>,
+    pub benchmark_clip_range: Option<[f64; 2]>,
+    pub hook_archetype: Option<String>,
+    pub platform_variants: Option<BTreeMap<String, String>>,
+    pub triage_state: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -797,6 +802,57 @@ impl PublishScheduleRecord {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let origin_type = dict
+            .get("originType")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let benchmark_clip_range = dict
+            .get("benchmarkClipRange")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                if arr.len() != 2 {
+                    return None;
+                }
+                let start = arr[0].as_f64()?;
+                let end = arr[1].as_f64()?;
+                if start.is_finite() && end.is_finite() && start >= 0.0 && end >= start {
+                    Some([start, end])
+                } else {
+                    None
+                }
+            });
+        let hook_archetype = dict
+            .get("hookArchetype")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let platform_variants = dict
+            .get("platformVariants")
+            .and_then(|v| v.as_object())
+            .and_then(|obj| {
+                let mut out = BTreeMap::new();
+                for (k, v) in obj {
+                    let key = k.trim();
+                    let val = v.as_str().map(str::trim).unwrap_or("");
+                    if !key.is_empty() && !val.is_empty() {
+                        out.insert(key.to_string(), val.to_string());
+                    }
+                }
+                if out.is_empty() {
+                    None
+                } else {
+                    Some(out)
+                }
+            });
+        let triage_state = dict
+            .get("triageState")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let created_at = dict
             .get("createdAt")
             .and_then(|v| v.as_str())
@@ -820,6 +876,11 @@ impl PublishScheduleRecord {
             notes,
             benchmark_video_id,
             linked_work_id,
+            origin_type,
+            benchmark_clip_range,
+            hook_archetype,
+            platform_variants,
+            triage_state,
             created_at,
             updated_at,
         })
@@ -851,6 +912,39 @@ impl PublishScheduleRecord {
             self.benchmark_video_id.as_deref(),
         );
         set_optional_preserving_null(&mut map, "linkedWorkID", self.linked_work_id.as_deref());
+        set_optional_preserving_null(&mut map, "originType", self.origin_type.as_deref());
+        set_optional_preserving_null(&mut map, "hookArchetype", self.hook_archetype.as_deref());
+        set_optional_preserving_null(&mut map, "triageState", self.triage_state.as_deref());
+        if let Some([start, end]) = self.benchmark_clip_range {
+            if let (Some(a), Some(b)) = (
+                serde_json::Number::from_f64(start),
+                serde_json::Number::from_f64(end),
+            ) {
+                map.insert(
+                    "benchmarkClipRange".into(),
+                    Value::Array(vec![Value::Number(a), Value::Number(b)]),
+                );
+            }
+        } else if !matches!(map.get("benchmarkClipRange"), Some(Value::Null)) {
+            map.remove("benchmarkClipRange");
+        }
+        if let Some(ref variants) = self.platform_variants {
+            let mut obj = Map::new();
+            for (k, v) in variants {
+                let clean_k = k.trim();
+                let clean_v = v.trim();
+                if !clean_k.is_empty() && !clean_v.is_empty() {
+                    obj.insert(clean_k.to_string(), Value::String(clean_v.to_string()));
+                }
+            }
+            if !obj.is_empty() {
+                map.insert("platformVariants".into(), Value::Object(obj));
+            } else if !matches!(map.get("platformVariants"), Some(Value::Null)) {
+                map.remove("platformVariants");
+            }
+        } else if !matches!(map.get("platformVariants"), Some(Value::Null)) {
+            map.remove("platformVariants");
+        }
         Value::Object(map)
     }
 }

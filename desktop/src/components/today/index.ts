@@ -5,3 +5,4 @@ export * from './PlatformCardGrid';
 export * from './PlatformPeekPopover';
 export * from './FollowerInsightsCard';
 export * from './RecentWorksGrid';
+export * from './TodayShareCardModal';

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate 32x32 RGBA transparent-background Windows tray icons matching
-macos/Assets/icon-source/draw-icon.swift's minimalist phyllotaxis motif.
+archived macos/Assets/icon-source/draw-icon.swift's minimalist phyllotaxis motif (tag archive/macos-native).
 
 Outputs:
   - desktop/src-tauri/icons/tray-win-light.png (for Windows Light taskbar: #18181B rings + #E05336 seed)

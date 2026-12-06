@@ -6,6 +6,7 @@ import {
   type LocalEnvironmentReportDto,
 } from '../../api';
 import {
+  platformToSidecarSlug,
   sidecarCollect,
   sidecarDoctor,
   sidecarFetchComments,
@@ -15,7 +16,13 @@ import {
   type SidecarWidgetStatus,
 } from '../../api/sidecar';
 import { useNavigation } from '../../state/navigation';
-import { PlatformLogo, SketchButton, SketchCard, normalizePlatformName } from '../sketchbook';
+import {
+  clearBrandExpiredHealth,
+  makeSidecarHealthKey,
+  recordDoctorPlatformStates,
+  useSidecarHealthMap,
+} from '../../state/sidecarHealth';
+import { PlatformLogo, QrCodeSvg, SketchButton, SketchCard, normalizePlatformName } from '../sketchbook';
 
 export interface SidecarFeedback {
   kind: 'info' | 'error';
@@ -50,9 +57,12 @@ export function SidecarGuideCard({
   onDismiss,
 }: SidecarGuideCardProps) {
   const { navigateTo } = useNavigation();
+  const sidecarHealthMap = useSidecarHealthMap();
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedDepCmd, setCopiedDepCmd] = useState<string | null>(null);
   const [widgetStatus, setWidgetStatus] = useState<SidecarWidgetStatus | null>(null);
+  const [qrInstallUrl, setQrInstallUrl] = useState<string | null>(null);
+  const [showQr, setShowQr] = useState(false);
   const [envReport, setEnvReport] = useState<LocalEnvironmentReportDto | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const initialPropFeedback = normalizeFeedbackProp(initialFeedback);
@@ -227,6 +237,20 @@ export function SidecarGuideCard({
       setFeedback({ kind: res.ok ? 'info' : 'error', text: res.message });
     });
 
+  const handlePlatformLogin = (targetBrand: string, platformLabel: string, slug: string) =>
+    void runAction(`login:${targetBrand}:${slug}`, async () => {
+      setFeedback({
+        kind: 'info',
+        text: `正在只打开「${targetBrand}」的 ${platformLabel} 登录页…`,
+      });
+      const res = await sidecarLogin({
+        brand: targetBrand,
+        targetBrand,
+        only: [slug],
+      });
+      setFeedback({ kind: res.ok ? 'info' : 'error', text: res.message });
+    });
+
   const handleBrandDoctor = (targetBrand: string) =>
     void runAction(`doctor:${targetBrand}`, async () => {
       setFeedback({
@@ -234,6 +258,7 @@ export function SidecarGuideCard({
         text: `正在检查「${targetBrand}」专用浏览器登录状态（约 15–60 秒）…`,
       });
       const res = await sidecarDoctor({ brand: targetBrand, targetBrand });
+      recordDoctorPlatformStates(targetBrand, res.platformStates);
       setFeedback({ kind: res.ok ? 'info' : 'error', text: res.summary });
     });
 
@@ -244,6 +269,9 @@ export function SidecarGuideCard({
         text: `正在从「${targetBrand}」专用浏览器采集粉丝与播放…`,
       });
       const res = await sidecarCollect({ brand: targetBrand, targetBrand });
+      if (res.ok && res.problems.length === 0) {
+        clearBrandExpiredHealth(targetBrand);
+      }
       await onStateChanged?.();
       setFeedback({ kind: res.ok ? 'info' : 'error', text: res.summary });
     });
@@ -268,6 +296,11 @@ export function SidecarGuideCard({
         text: '正在从所有品牌的专用浏览器采集粉丝与播放…',
       });
       const res = await sidecarCollect({});
+      if (res.ok && res.problems.length === 0) {
+        for (const row of brandRows) {
+          clearBrandExpiredHealth(row.brand);
+        }
+      }
       await onStateChanged?.();
       setFeedback({ kind: res.ok ? 'info' : 'error', text: res.summary });
     });
@@ -284,6 +317,9 @@ export function SidecarGuideCard({
     void runAction('widget-copy', async () => {
       const res = await sidecarWidgetControl({ action: 'copyInstallUrl' });
       setWidgetStatus(res.status);
+      if (res.installUrl) {
+        setQrInstallUrl(res.installUrl);
+      }
       if (res.installUrl && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(res.installUrl);
       }
@@ -294,9 +330,25 @@ export function SidecarGuideCard({
       });
     });
 
+  const handleToggleQr = () => {
+    if (showQr) {
+      setShowQr(false);
+      return;
+    }
+    void runAction('widget-qr', async () => {
+      const res = await sidecarWidgetControl({ action: 'copyInstallUrl' });
+      setWidgetStatus(res.status);
+      if (res.installUrl) {
+        setQrInstallUrl(res.installUrl);
+        setShowQr(true);
+      }
+    });
+  };
+
   const handleScanInbox = () =>
     void runAction('scan-inbox', async () => {
       const report = await scanAgentInbox();
+      window.dispatchEvent(new CustomEvent('inchwise:inbox-scanned', { detail: report }));
       await onStateChanged?.();
       const parts = [`扫描投递完成：导入 ${report.importedCount} 条待审快照`];
       if (report.rejectedFiles.length > 0) {
@@ -322,21 +374,13 @@ export function SidecarGuideCard({
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <PlatformLogo platform={platform || '视频号'} size={18} />
-          <strong style={{ fontSize: '14px' }}>浏览器助手（Sidecar）</strong>
+          <strong style={{ fontSize: '14px' }}>浏览器免密同步</strong>
           <span
             className={`sketch-badge ${widgetRunning ? 'sketch-badge--ok' : 'sketch-badge--muted'}`}
             data-testid="sidecar-widget-pill"
           >
-            {widgetRunning ? '小组件网关运行中' : '不花 TikHub 额度'}
+            {widgetRunning ? '小组件已开启' : '免 API 额度'}
           </span>
-          {widgetStatus?.tokenConfigured && widgetStatus.maskedToken ? (
-            <span
-              style={{ fontSize: '11px', color: 'var(--sketch-ink-muted)' }}
-              data-testid="sidecar-widget-token-mask"
-            >
-              口令 {widgetStatus.maskedToken}
-            </span>
-          ) : null}
         </div>
         {onDismiss ? (
           <SketchButton variant="inline" size="sm" onClick={onDismiss}>
@@ -346,7 +390,7 @@ export function SidecarGuideCard({
       </div>
 
       <p style={{ margin: 0, fontSize: '12px', color: 'var(--sketch-ink-muted)' }}>
-        通过 Chrome / Edge CDP 协议为每个品牌启动独立浏览器，登录创作者后台直接采集精确粉丝数、30 天曲线与作品评论，不消耗 Monid / TikHub API 额度。
+        为每个品牌启动独立浏览器，登录创作者后台即可直接同步精确粉丝数、30 天曲线与作品评论，不消耗云端 API 额度。点击单个平台按钮可只打开该平台扫码，不会重复打开已登录的其他网站。
       </p>
 
       {missingTools.length > 0 ? (
@@ -398,58 +442,119 @@ export function SidecarGuideCard({
               data-testid={`sidecar-brand-row-${row.brand}`}
               style={{
                 display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
+                flexDirection: 'column',
                 gap: '8px',
-                flexWrap: 'wrap',
-                padding: '8px 10px',
-                border: '1px solid var(--sketch-ink-faint)',
-                borderRadius: '8px',
+                padding: '10px 12px',
+                backgroundColor: 'var(--sketch-subtle-paper)',
+                borderRadius: 'var(--radius-md)',
               }}
             >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontWeight: 600, fontSize: '13px' }}>{row.brand}</div>
-                <div style={{ fontSize: '11px', color: 'var(--sketch-ink-muted)' }}>
-                  {row.platforms.join('、')}
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <strong style={{ fontWeight: 600, fontSize: '13px' }}>{row.brand}</strong>
+                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <SketchButton
+                    variant="quiet"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => handleBrandCollect(row.brand)}
+                    data-testid={`sidecar-collect-btn-${row.brand}`}
+                  >
+                    同步数据
+                  </SketchButton>
+                  <SketchButton
+                    variant="inline"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => handleBrandLogin(row.brand)}
+                    data-testid={`sidecar-login-btn-${row.brand}`}
+                    title="打开该品牌下所有已添加平台的登录页"
+                  >
+                    全部重新扫码
+                  </SketchButton>
+                  <SketchButton
+                    variant="inline"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => handleBrandDoctor(row.brand)}
+                    data-testid={`sidecar-doctor-btn-${row.brand}`}
+                  >
+                    检查登录
+                  </SketchButton>
+                  <SketchButton
+                    variant="inline"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => handleBrandComments(row.brand)}
+                    data-testid={`sidecar-comments-btn-${row.brand}`}
+                  >
+                    拉评论
+                  </SketchButton>
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                <SketchButton
-                  variant="quiet"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() => handleBrandLogin(row.brand)}
-                  data-testid={`sidecar-login-btn-${row.brand}`}
-                >
-                  登录
-                </SketchButton>
-                <SketchButton
-                  variant="quiet"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() => handleBrandDoctor(row.brand)}
-                  data-testid={`sidecar-doctor-btn-${row.brand}`}
-                >
-                  体检
-                </SketchButton>
-                <SketchButton
-                  variant="quiet"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() => handleBrandCollect(row.brand)}
-                  data-testid={`sidecar-collect-btn-${row.brand}`}
-                >
-                  采集
-                </SketchButton>
-                <SketchButton
-                  variant="quiet"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() => handleBrandComments(row.brand)}
-                  data-testid={`sidecar-comments-btn-${row.brand}`}
-                >
-                  拉评论
-                </SketchButton>
+
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '6px',
+                  alignItems: 'center',
+                }}
+              >
+                <span style={{ fontSize: '11px', color: 'var(--sketch-ink-muted)', marginRight: '2px' }}>
+                  单平台扫码：
+                </span>
+                {row.platforms.map((plat) => {
+                  const slug = platformToSidecarSlug(plat);
+                  if (!slug) {
+                    return (
+                      <span
+                        key={plat}
+                        className="sketch-badge sketch-badge--muted"
+                        style={{ fontSize: '11px' }}
+                      >
+                        {plat}
+                      </span>
+                    );
+                  }
+                  const healthEntry = sidecarHealthMap[makeSidecarHealthKey(row.brand, plat)];
+                  const isExpired = healthEntry?.loggedIn === false;
+                  return (
+                    <SketchButton
+                      key={plat}
+                      variant="quiet"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => handlePlatformLogin(row.brand, plat, slug)}
+                      data-testid={`sidecar-login-platform-btn-${row.brand}-${slug}`}
+                      title={
+                        isExpired
+                          ? `登录已失效（${healthEntry.detail || '请重新扫码'}），点击只打开「${row.brand}」的 ${plat} 登录页`
+                          : `只打开「${row.brand}」的 ${plat} 登录页扫码`
+                      }
+                      aria-label={`单平台扫码：${row.brand} ${plat}`}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                        <PlatformLogo platform={plat} size={13} />
+                        <span>{plat}</span>
+                        {isExpired ? (
+                          <span
+                            className="wb-account-health-dot wb-account-health-dot--expired"
+                            data-testid={`sidecar-platform-expired-dot-${row.brand}-${slug}`}
+                            aria-label="登录已失效"
+                          />
+                        ) : null}
+                      </span>
+                    </SketchButton>
+                  );
+                })}
               </div>
             </div>
           ))}
@@ -458,49 +563,110 @@ export function SidecarGuideCard({
 
       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
         <SketchButton
-          variant="primaryInk"
+          variant="quiet"
           size="sm"
           disabled={isBusy}
           onClick={handleCollectAll}
           data-testid="sidecar-collect-all-btn"
         >
-          用登录账号刷新全部
-        </SketchButton>
-        <SketchButton
-          variant="quiet"
-          size="sm"
-          disabled={isBusy}
-          onClick={handleToggleWidget}
-          data-testid="sidecar-widget-toggle-btn"
-        >
-          {widgetRunning ? '停止小组件' : '启动 iPhone 小组件'}
-        </SketchButton>
-        <SketchButton
-          variant="quiet"
-          size="sm"
-          disabled={isBusy}
-          onClick={handleCopyWidgetUrl}
-          data-testid="sidecar-widget-copy-btn"
-        >
-          复制小组件地址
-        </SketchButton>
-        <SketchButton
-          variant="quiet"
-          size="sm"
-          disabled={isBusy}
-          onClick={handleScanInbox}
-          data-testid="sidecar-scan-inbox-btn"
-        >
-          扫描投递
+          同步全部品牌
         </SketchButton>
         <SketchButton
           variant="inline"
           size="sm"
           onClick={() => navigateTo({ tab: 'settings', settingsSection: 'connections' })}
         >
-          检查 Node / 浏览器依赖 →
+          检查运行依赖 →
         </SketchButton>
       </div>
+
+      <details style={{ fontSize: '12px', color: 'var(--sketch-ink-muted)' }}>
+        <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
+          高级工具：iPhone 小组件与外部投递
+        </summary>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '8px' }}>
+          <SketchButton
+            variant="quiet"
+            size="sm"
+            disabled={isBusy}
+            onClick={handleToggleWidget}
+            data-testid="sidecar-widget-toggle-btn"
+          >
+            {widgetRunning ? '停止小组件' : '启动 iPhone 小组件'}
+          </SketchButton>
+          <SketchButton
+            variant="quiet"
+            size="sm"
+            disabled={isBusy}
+            onClick={handleCopyWidgetUrl}
+            data-testid="sidecar-widget-copy-btn"
+          >
+            复制小组件地址
+          </SketchButton>
+          <SketchButton
+            variant="quiet"
+            size="sm"
+            disabled={isBusy}
+            onClick={handleToggleQr}
+            data-testid="sidecar-widget-qr-btn"
+          >
+            {showQr ? '收起二维码' : '扫码安装'}
+          </SketchButton>
+          <SketchButton
+            variant="quiet"
+            size="sm"
+            disabled={isBusy}
+            onClick={handleScanInbox}
+            data-testid="sidecar-scan-inbox-btn"
+          >
+            扫描外部投递
+          </SketchButton>
+        </div>
+        {showQr && qrInstallUrl ? (
+          <div
+            data-testid="sidecar-widget-qr-panel"
+            style={{
+              marginTop: '10px',
+              padding: '10px 12px',
+              borderRadius: '10px',
+              backgroundColor: 'var(--sketch-subtle-paper)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '12px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <QrCodeSvg
+              value={qrInstallUrl}
+              size={140}
+              data-testid="sidecar-widget-qr-svg"
+            />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, flex: '1 1 180px' }}>
+              <strong style={{ fontSize: '12px', color: 'var(--sketch-ink)' }}>
+                iPhone 相机扫码直达安装页
+              </strong>
+              <span className="sketch-mono" style={{ fontSize: '11px', color: 'var(--sketch-ink-muted)', wordBreak: 'break-all' }}>
+                {(() => {
+                  try {
+                    return `${new URL(qrInstallUrl).origin}/widget`;
+                  } catch {
+                    return widgetStatus?.baseUrl ?? '';
+                  }
+                })()}
+              </span>
+              {qrInstallUrl.includes('127.0.0.1') || qrInstallUrl.includes('localhost') ? (
+                <span style={{ fontSize: '11px', color: 'var(--sketch-warning-amber)' }}>
+                  当前未检测到局域网地址，手机扫码前请先接入同一 Wi-Fi 或启用外网隧道。
+                </span>
+              ) : (
+                <span style={{ fontSize: '11px', color: 'var(--sketch-ink-muted)' }}>
+                  请确保 iPhone 与当前 Mac 在同一局域网，或已开启公网隧道。
+                </span>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </details>
 
       {feedback ? (
         <div

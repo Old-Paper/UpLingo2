@@ -24,10 +24,10 @@ export const cases = [
     id: 'FI-16-T1-01',
     feature: 'FI-16',
     tier: 1,
-    title: 'Real repo macos/Assets/ & desktop/src-tauri/icons/ PNG/ICNS completeness & parity',
+    title: 'Real repo desktop/src-tauri/icons/macos-assets/ & desktop/src-tauri/icons/ PNG/ICNS completeness & parity',
     tags: ['icons', 'macos', 'icns', 'png'],
     async run() {
-      const macAssets = path.join(REPO_ROOT, 'macos', 'Assets');
+      const macAssets = path.join(REPO_ROOT, 'desktop', 'src-tauri', 'icons', 'macos-assets');
       const lightPng = parsePng(fs.readFileSync(path.join(macAssets, 'AppIcon-1024.png')));
       const darkPng = parsePng(fs.readFileSync(path.join(macAssets, 'AppIcon-Dark-1024.png')));
       assert.equal(lightPng.width, 1024);
@@ -65,7 +65,7 @@ export const cases = [
     title: 'Light vs Dark 1024x1024 pixel & interior luminance diff via Playwright <canvas>',
     tags: ['icons', 'canvas', 'light-dark'],
     async run(ctx) {
-      const macAssets = path.join(REPO_ROOT, 'macos', 'Assets');
+      const macAssets = path.join(REPO_ROOT, 'desktop', 'src-tauri', 'icons', 'macos-assets');
       const lightBuf = fs.readFileSync(path.join(macAssets, 'AppIcon-1024.png'));
       const darkBuf = fs.readFileSync(path.join(macAssets, 'AppIcon-Dark-1024.png'));
       assert.equal(lightBuf.equals(darkBuf), false, 'Light and Dark icon bytes must differ');
@@ -172,8 +172,11 @@ export const cases = [
       });
       assert.equal(explicitDark.selectedIcns, 'AppIcon-Dark.icns');
 
-      const infoPlist = fs.readFileSync(path.join(REPO_ROOT, 'macos', 'Info.plist'), 'utf8');
-      assert.ok(infoPlist.includes('<key>CFBundleIconFile</key>'));
+      const legacyInfoPlist = path.join(REPO_ROOT, 'macos', 'Info.plist');
+      if (fs.existsSync(legacyInfoPlist)) {
+        const infoPlist = fs.readFileSync(legacyInfoPlist, 'utf8');
+        assert.ok(infoPlist.includes('<key>CFBundleIconFile</key>'));
+      }
 
       if (ctx.mode === 'app') {
         const tauriConfPath = path.join(REPO_ROOT, 'desktop', 'src-tauri', 'tauri.conf.json');

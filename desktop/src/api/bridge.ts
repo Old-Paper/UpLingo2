@@ -3,6 +3,16 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { openPath, openUrl } from '@tauri-apps/plugin-opener';
 import { getDefaultMockBridge, type DesktopMockBridge } from './mockBridge';
 
+let activeDemoBridge: DesktopMockBridge | null = null;
+
+export function setDemoBridge(bridge: DesktopMockBridge | null): void {
+  activeDemoBridge = bridge;
+}
+
+export function isDemoBridgeActive(): boolean {
+  return activeDemoBridge !== null;
+}
+
 export function isTauriRuntime(): boolean {
   return isTauri();
 }
@@ -16,13 +26,18 @@ function getWebBridge(): DesktopMockBridge {
 
 /**
  * Strict runtime isolation:
- * - When `isTauriRuntime()` is true, ALWAYS invoke Tauri IPC directly and NEVER fall back to any mock bridge.
+ * - When an isolated in-memory Demo Bridge is active, ALWAYS route ALL IPC/events to it
+ *   so zero calls can ever reach Tauri or mutate real `state.json`.
+ * - Otherwise, when `isTauriRuntime()` is true, ALWAYS invoke Tauri IPC directly and NEVER fall back to any mock bridge.
  * - When `isTauriRuntime()` is false, route to injected `window.__INCHWISE_MOCK_BRIDGE__` or InMemoryDesktopBridge.
  */
 export async function invokeIpc<T>(
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<T> {
+  if (activeDemoBridge) {
+    return (await activeDemoBridge.invoke(cmd, args)) as T;
+  }
   if (isTauriRuntime()) {
     return args === undefined ? invoke<T>(cmd) : invoke<T>(cmd, args);
   }
@@ -33,6 +48,9 @@ export async function listenIpc<T>(
   event: string,
   handler: (payload: T) => void,
 ): Promise<UnlistenFn> {
+  if (activeDemoBridge) {
+    return activeDemoBridge.listen<T>(event, handler);
+  }
   if (isTauriRuntime()) {
     return listen<T>(event, (ev) => {
       handler(ev.payload);
@@ -56,6 +74,12 @@ export function validateHttpUrl(rawUrl: string): string {
 
 export async function openExternalUrl(rawUrl: string): Promise<void> {
   const safeUrl = validateHttpUrl(rawUrl);
+  if (activeDemoBridge) {
+    if (activeDemoBridge.openExternalUrl) {
+      await activeDemoBridge.openExternalUrl(safeUrl);
+    }
+    return;
+  }
   if (isTauriRuntime()) {
     await openUrl(safeUrl);
     return;
@@ -74,6 +98,12 @@ export async function openLocalDirectory(dirPath: string): Promise<void> {
   const cleanPath = dirPath.trim();
   if (!cleanPath) {
     throw new Error('目录路径为空');
+  }
+  if (activeDemoBridge) {
+    if (activeDemoBridge.openLocalDirectory) {
+      await activeDemoBridge.openLocalDirectory(cleanPath);
+    }
+    return;
   }
   if (isTauriRuntime()) {
     await openPath(cleanPath);

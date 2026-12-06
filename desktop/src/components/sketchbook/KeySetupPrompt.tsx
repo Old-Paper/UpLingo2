@@ -17,7 +17,10 @@ export function KeySetupPrompt({
   onConfigure,
   testId = 'goto-configure-key',
 }: KeySetupPromptProps) {
-  const { openSetupWizard } = useNavigation();
+  const { openSetupWizard, isSetupWizardOpen } = useNavigation();
+  if (isSetupWizardOpen) {
+    return null;
+  }
   const defaultTitle =
     kind === 'gateway'
       ? '尚未配置数据网关密钥（Monid / TikHub）'
@@ -60,7 +63,7 @@ export function KeySetupPrompt({
       </div>
       <div className="sketch-banner-actions">
         <SketchButton
-          variant="primaryInk"
+          variant="quiet"
           size="sm"
           onClick={handleClick}
           data-testid={testId}

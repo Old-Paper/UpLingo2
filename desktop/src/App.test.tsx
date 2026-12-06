@@ -31,7 +31,7 @@ describe('App M2-1 Sketchbook Shell, Navigation & Startup Diagnostics', () => {
     vi.mocked(tauriEvent.listen).mockResolvedValue(() => {});
   });
 
-  it('auto-opens 2-step BYOK wizard on first launch outside Tauri and renders 6-tab navigation shell', async () => {
+  it('launches non-blocking on first launch outside Tauri, opens BYOK wizard on demand, and renders 6-tab navigation shell', async () => {
     vi.mocked(tauriCore.isTauri).mockReturnValue(false);
 
     render(<App />);
@@ -41,8 +41,11 @@ describe('App M2-1 Sketchbook Shell, Navigation & Startup Diagnostics', () => {
     );
     expect(tauriCore.invoke).not.toHaveBeenCalled();
 
-    // Auto-opened BYOK wizard because onboardingCompleted is false & no gateway key is configured
+    // Non-blocking cold start: BYOK wizard stays closed until user opens it via goto-configure-key
     const dialog = screen.getByTestId('byok-wizard-dialog');
+    expect(dialog).not.toHaveAttribute('open');
+
+    fireEvent.click(await screen.findByTestId('goto-configure-key'));
     await waitFor(() => {
       expect(dialog).toHaveAttribute('open');
     });

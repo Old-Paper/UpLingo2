@@ -1,17 +1,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { SIDECAR_ROOT } from './config.mjs';
+import { defaultSidecarDataDir } from './config.mjs';
 
-const DEFAULT_DB = path.join(SIDECAR_ROOT, 'data', 'hub.db');
+export function defaultSidecarDbPath(opts = {}) {
+  const platform = opts?.platform ?? process.platform;
+  const pathMod = platform === 'win32' ? path.win32 : path;
+  const env = opts?.env ?? process.env;
+  const dataDir = defaultSidecarDataDir({
+    ...opts,
+    platform,
+    env: { ...env, SIDECAR_DB: '' },
+  });
+  return pathMod.join(dataDir, 'hub.db');
+}
 
-export function openSidecarDB(dbPath = process.env.SIDECAR_DB || DEFAULT_DB) {
+export function openSidecarDB(dbPathArg) {
+  const resolvedDefaultDb = defaultSidecarDbPath();
+  const dbPath = dbPathArg || process.env.SIDECAR_DB || resolvedDefaultDb;
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   }
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
-  if (dbPath !== ':memory:') restrictToOwner(dbPath, { ownFolder: path.resolve(dbPath) === path.resolve(DEFAULT_DB) });
+  if (dbPath !== ':memory:') {
+    restrictToOwner(dbPath, { ownFolder: path.resolve(dbPath) === path.resolve(resolvedDefaultDb) });
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS meta (
       key TEXT PRIMARY KEY,

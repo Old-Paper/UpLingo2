@@ -158,6 +158,7 @@ async fn fetch_works_list_impl(
 
     // Phase 1: Catch up (only when we already have seen IDs from an earlier refresh).
     let mut below: Option<WorksCursor> = None;
+    let mut catch_up_unbridged_at_limit = false;
     if !seen_before.is_empty() {
         let mut cursor: Option<WorksCursor> = None;
         loop {
@@ -188,13 +189,19 @@ async fn fetch_works_list_impl(
                 }
             }
             let next = page.next_cursor;
-            if page_ids.iter().any(|id| seen_before.contains(id))
-                || next.is_none()
-                || pages >= WORKS_PAGE_LIMIT
-            {
+            let reached_seen = page_ids.iter().any(|id| seen_before.contains(id));
+            if reached_seen || next.is_none() || pages >= WORKS_PAGE_LIMIT {
                 if next.is_none() {
                     state.complete = true;
                     state.resume = None;
+                } else if !reached_seen && pages >= WORKS_PAGE_LIMIT {
+                    // CE-05 fix: hit page cap before bridging to `seen_before`.
+                    // Persist `next` as `state.resume` (strictly newer than any prior resume)
+                    // and mark `complete = false` so the next refresh continues from page 31
+                    // instead of silently losing works in the unbridged gap.
+                    catch_up_unbridged_at_limit = true;
+                    state.complete = false;
+                    state.resume = next.as_ref().map(cursor_to_btree);
                 }
                 below = next;
                 break;
@@ -203,6 +210,12 @@ async fn fetch_works_list_impl(
         }
         let catch_up_ids: Vec<String> = works.iter().map(|w| w.id.clone()).collect();
         remember_ids(&mut state, &catch_up_ids);
+    }
+
+    if catch_up_unbridged_at_limit {
+        return Ok(finish!(Some(
+            "达到单次翻页上限，下次刷新将继续补齐更早作品。".to_string()
+        )));
     }
 
     if state.complete {

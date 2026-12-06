@@ -1,6 +1,6 @@
 // Complete Typed IPC Contract for Inchwise 1.0 (70 Tauri Commands + 5 Tauri Events)
 
-export type CredentialProvider = 'monid' | 'tikHub' | 'deepSeek';
+export type CredentialProvider = 'monid' | 'tikHub' | 'deepSeek' | 'feishuWebhook';
 
 export type CredentialSource =
   | 'environment'
@@ -168,6 +168,7 @@ export interface RecordSnapshotInput {
   source?: string | null;
   capturedAt?: string | null;
   statusOverride?: string | null;
+  replaceSnapshotId?: string | null;
 }
 
 export interface RecordSnapshotResultDto {
@@ -293,6 +294,9 @@ export interface SaveWorkReviewInput {
   improvements: string;
 }
 
+export type ScheduleOriginType = 'benchmarkClip' | 'commentQuestion' | 'manual';
+export type ScheduleTriageState = 'inbox' | 'scheduled' | 'evergreen';
+
 export interface PublishScheduleDto {
   id: string;
   title: string;
@@ -303,6 +307,11 @@ export interface PublishScheduleDto {
   notes: string;
   benchmarkVideoId: string | null;
   linkedWorkId: string | null;
+  originType?: ScheduleOriginType | string | null;
+  benchmarkClipRange?: [number, number] | null;
+  hookArchetype?: string | null;
+  platformVariants?: Record<string, string> | null;
+  triageState?: ScheduleTriageState | string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -316,6 +325,11 @@ export interface CreatePublishScheduleInput {
   notes?: string | null;
   benchmarkVideoId?: string | null;
   linkedWorkId?: string | null;
+  originType?: string | null;
+  benchmarkClipRange?: [number, number] | null;
+  hookArchetype?: string | null;
+  platformVariants?: Record<string, string> | null;
+  triageState?: string | null;
 }
 
 export interface UpdatePublishScheduleInput {
@@ -328,6 +342,36 @@ export interface UpdatePublishScheduleInput {
   notes?: string | null;
   benchmarkVideoId?: string | null;
   linkedWorkId?: string | null;
+  originType?: string | null;
+  benchmarkClipRange?: [number, number] | null;
+  hookArchetype?: string | null;
+  platformVariants?: Record<string, string> | null;
+  triageState?: string | null;
+}
+
+export interface PublishScheduleRollbackItem {
+  id: string;
+  scheduledDay: string;
+  status: string;
+  triageState?: string | null;
+}
+
+export interface PrioritizePublishScheduleInput {
+  scheduleId?: string | null;
+  targetDay: string;
+  create?: CreatePublishScheduleInput | null;
+}
+
+export interface PrioritizePublishScheduleResult {
+  prioritized: PublishScheduleDto;
+  createdId: string | null;
+  shiftedCount: number;
+  rollback: PublishScheduleRollbackItem[];
+}
+
+export interface RestorePublishSchedulesBatchInput {
+  deleteId?: string | null;
+  restore: PublishScheduleRollbackItem[];
 }
 
 export interface PublishedWorkView {
@@ -525,6 +569,7 @@ export interface CredentialStatusSnapshot {
   monid: ProviderCredentialStatus;
   tikhub: ProviderCredentialStatus;
   ai: AiCredentialStatus;
+  feishu?: ProviderCredentialStatus;
   dataSource: DataSourcePreference;
   dataSourceFromEnv: boolean;
   canPersist: boolean;
@@ -536,10 +581,24 @@ export interface SaveCredentialsInput {
   monidApiKey?: SecretFieldUpdate | null;
   tikhubApiKey?: SecretFieldUpdate | null;
   aiApiKey?: SecretFieldUpdate | null;
+  feishuWebhook?: SecretFieldUpdate | null;
   aiBaseUrl?: TextFieldUpdate | null;
   aiModel?: TextFieldUpdate | null;
   dataSource?: DataSourcePreference | null;
   preferLocalFile?: boolean | null;
+}
+
+export interface SendFeishuNotificationInput {
+  kind?: string | null;
+  title: string;
+  body: string;
+  brand?: string | null;
+  webUrl?: string | null;
+}
+
+export interface SendFeishuNotificationResult {
+  sent: boolean;
+  message: string;
 }
 
 export interface MigrateKeychainResult {
@@ -580,6 +639,7 @@ export interface WorkCommentFile {
   truncated?: boolean;
   closed?: boolean | null;
   comments?: WorkComment[];
+  aiInsight?: AiCommentInsight | null;
 }
 
 export interface CommentQuestion {
@@ -711,7 +771,7 @@ export interface WorkspaceSnapshotDto {
   schedulerStatus: SchedulerStatusSnapshot | null;
 }
 
-// ── 5. Tauri Events (All 7) ─────────────────────────────────────────
+// ── 5. Tauri Events (All 8) ─────────────────────────────────────────
 
 export const TAURI_EVENTS = {
   STATE_UPDATED: 'workspace://state-updated',
@@ -720,6 +780,7 @@ export const TAURI_EVENTS = {
   SCHEDULER_STATUS: 'scheduler://refresh-status',
   TRANSCRIBE_PROGRESS: 'benchmark://transcribe-progress',
   TRAY_NAVIGATE_ACCOUNT: 'tray://navigate-account',
+  TRAY_NAVIGATE: 'tray://navigate',
   SYSTEM_THEME_CHANGED: 'system://theme-changed',
 } as const;
 
@@ -762,6 +823,18 @@ export interface OpenAccountFromTrayInput {
   accountId?: string | null;
 }
 
+export interface TrayNavigateEvent {
+  tab: string;
+  brand: string | null;
+  day: string | null;
+}
+
+export interface OpenTabFromTrayInput {
+  tab: string;
+  brand?: string | null;
+  day?: string | null;
+}
+
 export interface SystemThemeChangedEvent {
   theme: 'light' | 'dark';
   source: string;
@@ -774,5 +847,29 @@ export interface TauriEventMap {
   [TAURI_EVENTS.SCHEDULER_STATUS]: SchedulerStatusSnapshot;
   [TAURI_EVENTS.TRANSCRIBE_PROGRESS]: TranscribeProgressEvent;
   [TAURI_EVENTS.TRAY_NAVIGATE_ACCOUNT]: TrayNavigateAccountEvent;
+  [TAURI_EVENTS.TRAY_NAVIGATE]: TrayNavigateEvent;
   [TAURI_EVENTS.SYSTEM_THEME_CHANGED]: SystemThemeChangedEvent;
+}
+
+export interface WorkspaceCorpusHitDto {
+  id: string;
+  kind:
+    | 'reviewNote'
+    | 'comment'
+    | 'commentInsight'
+    | 'benchmarkNote'
+    | 'benchmarkTranscript'
+    | 'benchmarkAi'
+    | string;
+  title: string;
+  subtitle: string;
+  snippet: string;
+  brand: string | null;
+  platform: string | null;
+  targetTab: 'review' | 'benchmarks' | string;
+  accountId: string | null;
+  workId: string | null;
+  benchmarkVideoId: string | null;
+  timestampSec: number | null;
+  focusSection: string | null;
 }

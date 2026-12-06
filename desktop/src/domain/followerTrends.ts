@@ -8,6 +8,7 @@ import type { NavigationTarget } from '../state/navigation';
 import {
   ALL_SUPPORTED_PLATFORMS,
   formatCompactNumber,
+  formatIntegerZh,
   normalizePlatformName,
 } from '../components/sketchbook';
 
@@ -46,6 +47,7 @@ export interface AccountTrendSummary {
   isLagging: boolean;
   sparkline30: Array<number | null>;
   dailyDeltas30: Array<number | null>;
+  sparkDates30?: string[];
 }
 
 export interface PlatformTrendSeries {
@@ -133,6 +135,22 @@ export function getLocalTodayDay(now: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+export function extractLocalDateKey(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(trimmed)) {
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return getLocalTodayDay(parsed);
+    }
+  }
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+  return match ? match[1] : null;
+}
+
 export function addDaysToCivilDay(day: string, offsetDays: number): string {
   const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
   if (!parts) return day;
@@ -187,10 +205,31 @@ export function formatHeroFollowers(value: number | null): string {
   if (value >= 10_000) {
     return `${(value / 10_000).toFixed(2)} 万`;
   }
-  return new Intl.NumberFormat('zh-CN').format(Math.round(value));
+  return formatIntegerZh(value);
 }
 
 // ── Works Aggregation ─────────────────────────────────────────────────
+
+export function comparePublishedWorksDesc(
+  a: { publishedAt: string | null; fetchedAt: string | null; accountId: string; pageIndex: number | null; id: string; rawWorkId?: string },
+  b: { publishedAt: string | null; fetchedAt: string | null; accountId: string; pageIndex: number | null; id: string; rawWorkId?: string },
+): number {
+  const pubA = a.publishedAt ?? '';
+  const pubB = b.publishedAt ?? '';
+  if (pubA && !pubB) return -1;
+  if (!pubA && pubB) return 1;
+  if (pubA !== pubB) return pubB.localeCompare(pubA);
+
+  const fetchA = a.fetchedAt ?? '';
+  const fetchB = b.fetchedAt ?? '';
+  if (fetchA !== fetchB) return fetchB.localeCompare(fetchA);
+
+  if (a.accountId !== b.accountId) return a.accountId.localeCompare(b.accountId);
+  const pageA = a.pageIndex ?? Number.MAX_SAFE_INTEGER;
+  const pageB = b.pageIndex ?? Number.MAX_SAFE_INTEGER;
+  if (pageA !== pageB) return pageA - pageB;
+  return (a.rawWorkId ?? a.id).localeCompare(b.rawWorkId ?? b.id);
+}
 
 export function buildPublishedWorks(snapshot: WorkspaceSnapshotDto | null): PublishedWorkItem[] {
   if (!snapshot) return [];
@@ -210,7 +249,7 @@ export function buildPublishedWorks(snapshot: WorkspaceSnapshotDto | null): Publ
       const dedupKey = `${accountId}::${work.id}`;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
-      const dayMatch = work.publishedAt ? /^(\d{4}-\d{2}-\d{2})/.exec(work.publishedAt) : null;
+      const publishedDay = extractLocalDateKey(work.publishedAt);
       items.push({
         id: work.id,
         accountId,
@@ -220,7 +259,7 @@ export function buildPublishedWorks(snapshot: WorkspaceSnapshotDto | null): Publ
         title: work.title,
         url: work.url,
         publishedAt: work.publishedAt,
-        publishedDay: dayMatch ? dayMatch[1] : null,
+        publishedDay,
         fetchedAt: work.fetchedAt,
         views: work.views,
         likes: work.likes,
@@ -233,35 +272,50 @@ export function buildPublishedWorks(snapshot: WorkspaceSnapshotDto | null): Publ
     }
   }
 
-  items.sort((a, b) => {
-    const pubA = a.publishedAt ?? '';
-    const pubB = b.publishedAt ?? '';
-    if (pubA && !pubB) return -1;
-    if (!pubA && pubB) return 1;
-    if (pubA !== pubB) return pubB.localeCompare(pubA);
-
-    const fetchA = a.fetchedAt ?? '';
-    const fetchB = b.fetchedAt ?? '';
-    if (fetchA !== fetchB) return fetchB.localeCompare(fetchA);
-
-    if (a.accountId !== b.accountId) return a.accountId.localeCompare(b.accountId);
-    const pageA = a.pageIndex ?? Number.MAX_SAFE_INTEGER;
-    const pageB = b.pageIndex ?? Number.MAX_SAFE_INTEGER;
-    if (pageA !== pageB) return pageA - pageB;
-    return a.id.localeCompare(b.id);
-  });
-
+  items.sort(comparePublishedWorksDesc);
   return items;
 }
 
 // ── Trend Aggregation ─────────────────────────────────────────────────
 
+const PLATFORM_RANK_MAP = new Map<string, number>(
+  ALL_SUPPORTED_PLATFORMS.map((p, idx) => [p, idx]),
+);
+
+const civilDayWindowCache = new Map<string, string[]>();
+
+function buildCivilDayWindow(anchorDay: string, startOffset: number, endOffset: number): string[] {
+  const cacheKey = `${anchorDay}|${startOffset}|${endOffset}`;
+  const cached = civilDayWindowCache.get(cacheKey);
+  if (cached) return cached;
+
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(anchorDay);
+  const count = Math.max(0, endOffset - startOffset + 1);
+  let out: string[];
+  if (!parts) {
+    out = Array.from({ length: count }, () => anchorDay);
+  } else {
+    const baseMs = Date.UTC(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]));
+    out = new Array<string>(count);
+    for (let i = 0; i < count; i++) {
+      const dt = new Date(baseMs + (startOffset + i) * 86_400_000);
+      const y = dt.getUTCFullYear();
+      const m = dt.getUTCMonth() + 1;
+      const d = dt.getUTCDate();
+      out[i] = `${y}-${m < 10 ? '0' : ''}${m}-${d < 10 ? '0' : ''}${d}`;
+    }
+  }
+  if (civilDayWindowCache.size >= 32) {
+    civilDayWindowCache.clear();
+  }
+  civilDayWindowCache.set(cacheKey, out);
+  return out;
+}
+
 function orderPlatforms(platforms: Iterable<string>): string[] {
-  const rank = new Map<string, number>();
-  ALL_SUPPORTED_PLATFORMS.forEach((p, idx) => rank.set(p, idx));
   return Array.from(new Set(platforms)).sort((a, b) => {
-    const ra = rank.get(a);
-    const rb = rank.get(b);
+    const ra = PLATFORM_RANK_MAP.get(a);
+    const rb = PLATFORM_RANK_MAP.get(b);
     if (ra !== undefined && rb !== undefined) return ra - rb;
     if (ra !== undefined) return -1;
     if (rb !== undefined) return 1;
@@ -277,6 +331,207 @@ function compareSnapshotsDesc(a: AccountSnapshotDto, b: AccountSnapshotDto): num
     return a.id < b.id ? 1 : -1;
   }
   return 0;
+}
+
+export interface SnapshotTrendIndex {
+  snapshotsByAccount: Map<string, Map<string, AccountSnapshotDto>>;
+  latestByAccount: Map<string, AccountSnapshotDto>;
+  sortedHistoryByAccount: Map<string, Array<{ date: string; followers: number }>>;
+  pendingCount: number;
+}
+
+interface SnapshotTrendCacheEntry {
+  length: number;
+  first: AccountSnapshotDto | undefined;
+  last: AccountSnapshotDto | undefined;
+  mid: AccountSnapshotDto | undefined;
+  firstSig: string;
+  midSig: string;
+  lastSig: string;
+  byToday: Map<string, SnapshotTrendIndex>;
+}
+
+function snapshotSampleSig(s: AccountSnapshotDto | undefined): string {
+  if (!s) return '';
+  return `${s.id}|${s.accountId}|${s.date}|${s.followers}|${s.status}|${s.capturedAt}`;
+}
+
+const snapshotTrendIndexCache = new WeakMap<
+  readonly AccountSnapshotDto[],
+  SnapshotTrendCacheEntry
+>();
+
+const EMPTY_SNAPSHOT_TREND_INDEX: SnapshotTrendIndex = {
+  snapshotsByAccount: new Map(),
+  latestByAccount: new Map(),
+  sortedHistoryByAccount: new Map(),
+  pendingCount: 0,
+};
+
+export function getSnapshotTrendIndex(
+  accountSnapshots: readonly AccountSnapshotDto[] | undefined,
+  today: string,
+): SnapshotTrendIndex {
+  if (!accountSnapshots || accountSnapshots.length === 0) {
+    return EMPTY_SNAPSHOT_TREND_INDEX;
+  }
+  const len = accountSnapshots.length;
+  const first = accountSnapshots[0];
+  const last = accountSnapshots[len - 1];
+  const mid = accountSnapshots[len >>> 1];
+  const firstSig = snapshotSampleSig(first);
+  const midSig = snapshotSampleSig(mid);
+  const lastSig = snapshotSampleSig(last);
+
+  let entry = snapshotTrendIndexCache.get(accountSnapshots);
+  if (
+    entry &&
+    entry.length === len &&
+    entry.first === first &&
+    entry.last === last &&
+    entry.mid === mid &&
+    entry.firstSig === firstSig &&
+    entry.midSig === midSig &&
+    entry.lastSig === lastSig
+  ) {
+    const cached = entry.byToday.get(today);
+    if (cached) return cached;
+  } else {
+    entry = {
+      length: len,
+      first,
+      last,
+      mid,
+      firstSig,
+      midSig,
+      lastSig,
+      byToday: new Map(),
+    };
+    snapshotTrendIndexCache.set(accountSnapshots, entry);
+  }
+
+  const snapshotsByAccount = new Map<string, Map<string, AccountSnapshotDto>>();
+  const latestByAccount = new Map<string, AccountSnapshotDto>();
+  let pendingCount = 0;
+
+  for (let i = 0; i < len; i++) {
+    const snap = accountSnapshots[i];
+    if (snap.status === 'pending') {
+      pendingCount += 1;
+      continue;
+    }
+    if (snap.status !== 'active' || snap.date > today) continue;
+    let byDay = snapshotsByAccount.get(snap.accountId);
+    if (!byDay) {
+      byDay = new Map();
+      snapshotsByAccount.set(snap.accountId, byDay);
+    }
+    const existing = byDay.get(snap.date);
+    if (!existing || compareSnapshotsDesc(snap, existing) < 0) {
+      byDay.set(snap.date, snap);
+    }
+    const curLatest = latestByAccount.get(snap.accountId);
+    if (
+      !curLatest ||
+      snap.date > curLatest.date ||
+      (snap.date === curLatest.date && compareSnapshotsDesc(snap, curLatest) < 0)
+    ) {
+      latestByAccount.set(snap.accountId, snap);
+    }
+  }
+
+  const sortedHistoryByAccount = new Map<string, Array<{ date: string; followers: number }>>();
+  for (const [accountId, byDay] of snapshotsByAccount.entries()) {
+    if (byDay.size === 0) continue;
+    const entries = new Array<{ date: string; followers: number }>(byDay.size);
+    let idx = 0;
+    for (const s of byDay.values()) {
+      entries[idx++] = { date: s.date, followers: s.followers };
+    }
+    entries.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+    sortedHistoryByAccount.set(accountId, entries);
+  }
+
+  const built: SnapshotTrendIndex = {
+    snapshotsByAccount,
+    latestByAccount,
+    sortedHistoryByAccount,
+    pendingCount,
+  };
+  if (entry.byToday.size >= 4) {
+    entry.byToday.clear();
+  }
+  entry.byToday.set(today, built);
+  return built;
+}
+
+export interface BrandTodayFollowersSummary {
+  brand: string;
+  totalFollowers: number;
+  hasFollowers: boolean;
+  todayDelta: number | null;
+}
+
+/**
+ * Shared brand-level follower total & today delta helper used by TodayPage and BrandAccountTree
+ * so both views apply the exact same carry-forward rule as `computeFollowerTrend`.
+ */
+export function computeBrandTodayFollowersSummary(
+  accounts: readonly AccountDto[],
+  snapshots: readonly AccountSnapshotDto[] | undefined,
+  brand: string,
+  todayDay: string = getLocalTodayDay(),
+): BrandTodayFollowersSummary {
+  const cleanBrand = brand.trim();
+  const brandAccounts = accounts.filter((a) => a.enabled && a.brand.trim() === cleanBrand);
+  if (brandAccounts.length === 0) {
+    return { brand: cleanBrand, totalFollowers: 0, hasFollowers: false, todayDelta: null };
+  }
+
+  const yesterdayDay = addDaysToCivilDay(todayDay, -1);
+  const { snapshotsByAccount, latestByAccount } = getSnapshotTrendIndex(snapshots, todayDay);
+
+  let totalFollowers = 0;
+  let hasFollowers = false;
+  let todaySum = 0;
+  let yesterdaySum = 0;
+  let hasAnyToday = false;
+
+  for (const acc of brandAccounts) {
+    const latest = latestByAccount.get(acc.id);
+    if (!latest) continue;
+    hasFollowers = true;
+    totalFollowers += latest.followers;
+
+    const accMap = snapshotsByAccount.get(acc.id);
+    const todaySnap = accMap?.get(todayDay);
+    let priorSnap = accMap?.get(yesterdayDay);
+    if (!priorSnap && accMap) {
+      let bestDay = '';
+      for (const [d, s] of accMap.entries()) {
+        if (d <= yesterdayDay && d > bestDay) {
+          bestDay = d;
+          priorSnap = s;
+        }
+      }
+    }
+
+    if (todaySnap) {
+      hasAnyToday = true;
+      todaySum += todaySnap.followers;
+      yesterdaySum += priorSnap ? priorSnap.followers : todaySnap.followers;
+    } else {
+      todaySum += latest.followers;
+      yesterdaySum += priorSnap ? priorSnap.followers : latest.followers;
+    }
+  }
+
+  return {
+    brand: cleanBrand,
+    totalFollowers,
+    hasFollowers,
+    todayDelta: hasAnyToday ? todaySum - yesterdaySum : null,
+  };
 }
 
 function computeRangeGain(
@@ -317,17 +572,13 @@ export function computeFollowerTrend(
   const days = options.days;
 
   // Build days + 1 calendar days: index 0 is baseline, 1..days are displayed
-  const fullDates: string[] = [];
-  for (let offset = -days; offset <= 0; offset++) {
-    fullDates.push(addDaysToCivilDay(today, offset));
-  }
+  const fullDates = buildCivilDayWindow(today, -days, 0);
+  const fullLen = fullDates.length;
   const displayedDates = fullDates.slice(1);
 
-  // Also 30-day window for peek sparklines
-  const sparkDatesFull: string[] = [];
-  for (let offset = -30; offset <= 0; offset++) {
-    sparkDatesFull.push(addDaysToCivilDay(today, offset));
-  }
+  // Also 30-day window for peek sparklines (reuse tail of fullDates when days >= 30)
+  const sparkDatesFull =
+    days >= 30 ? null : buildCivilDayWindow(today, -30, 0);
 
   const enabledAccounts = (snapshot?.accounts ?? []).filter((a) => a.enabled);
   const availableBrands: string[] = [];
@@ -369,30 +620,11 @@ export function computeFollowerTrend(
     return true;
   });
 
-  // Group active snapshots (date <= today) per account and per day
-  const snapshotsByAccount = new Map<string, Map<string, AccountSnapshotDto>>();
-  const latestByAccount = new Map<string, AccountSnapshotDto>();
-
-  for (const snap of snapshot?.accountSnapshots ?? []) {
-    if (snap.status !== 'active' || snap.date > today) continue;
-    let byDay = snapshotsByAccount.get(snap.accountId);
-    if (!byDay) {
-      byDay = new Map();
-      snapshotsByAccount.set(snap.accountId, byDay);
-    }
-    const existing = byDay.get(snap.date);
-    if (!existing || compareSnapshotsDesc(snap, existing) < 0) {
-      byDay.set(snap.date, snap);
-    }
-    const curLatest = latestByAccount.get(snap.accountId);
-    if (
-      !curLatest ||
-      snap.date > curLatest.date ||
-      (snap.date === curLatest.date && compareSnapshotsDesc(snap, curLatest) < 0)
-    ) {
-      latestByAccount.set(snap.accountId, snap);
-    }
-  }
+  // Group active snapshots (date <= today) per account and per day (cached per snapshot array + today)
+  const { snapshotsByAccount, latestByAccount, sortedHistoryByAccount } = getSnapshotTrendIndex(
+    snapshot?.accountSnapshots,
+    today,
+  );
 
   // Max latest date across filtered accounts (for lagging detection)
   let maxLatestDate: string | null = null;
@@ -420,20 +652,39 @@ export function computeFollowerTrend(
 
   const currentFollowers = hasAnyFollowers ? currentFollowersSum : null;
 
-  // Build platform series
-  const platformsToRender = orderPlatforms(
-    filteredAccounts.map((a) => normalizePlatformName(a.platform)),
-  );
+  // Build platform series (single-pass grouping by normalized platform)
+  const accountsByPlatform = new Map<string, AccountDto[]>();
+  const normalizedPlatByAccountId = new Map<string, string>();
+  for (const acc of filteredAccounts) {
+    const plat = normalizePlatformName(acc.platform);
+    normalizedPlatByAccountId.set(acc.id, plat);
+    let bucket = accountsByPlatform.get(plat);
+    if (!bucket) {
+      bucket = [];
+      accountsByPlatform.set(plat, bucket);
+    }
+    bucket.push(acc);
+  }
+  const platformsToRender = orderPlatforms(accountsByPlatform.keys());
+
+  const accSeriesByAccountId = new Map<string, Array<number | null>>();
+  const platformFullPoints: Array<Array<number | null>> = [];
 
   const platformSeries: PlatformTrendSeries[] = platformsToRender.map((platform) => {
-    const accs = filteredAccounts.filter(
-      (a) => normalizePlatformName(a.platform) === platform,
-    );
+    const accs = accountsByPlatform.get(platform) ?? [];
 
     let platLatestFollowersSum = 0;
     let platHasFollowers = false;
     let platLatestDate: string | null = null;
     let platLatestCapturedAt: string | null = null;
+
+    // Accumulate platform fullPoints in a single pass while extracting each account's series once
+    const fullPoints = new Array<number | null>(fullLen);
+    if (accs.length === 0) {
+      fullPoints.fill(null);
+    } else {
+      fullPoints.fill(0);
+    }
 
     const accountSummaries: AccountTrendSummary[] = accs.map((acc) => {
       const byDay = snapshotsByAccount.get(acc.id);
@@ -448,22 +699,46 @@ export function computeFollowerTrend(
           platLatestCapturedAt = latest.capturedAt;
         }
       }
-      const accSeriesFull = fullDates.map((d) => byDay?.get(d)?.followers ?? null);
-      const accDisplayed = accSeriesFull.slice(1);
+      const accSeriesFull = new Array<number | null>(fullLen);
+      for (let dIdx = 0; dIdx < fullLen; dIdx++) {
+        const val = byDay?.get(fullDates[dIdx])?.followers ?? null;
+        accSeriesFull[dIdx] = val;
+        if (val === null) {
+          fullPoints[dIdx] = null;
+        } else if (fullPoints[dIdx] !== null) {
+          fullPoints[dIdx] = (fullPoints[dIdx] as number) + val;
+        }
+      }
+      accSeriesByAccountId.set(acc.id, accSeriesFull);
+
       const accBaseline = accSeriesFull[0];
-      const accLast = accDisplayed[accDisplayed.length - 1] ?? null;
-      const accPrev = accSeriesFull[accSeriesFull.length - 2] ?? null;
+      const accLast = accSeriesFull[fullLen - 1] ?? null;
+      const accPrev = accSeriesFull[fullLen - 2] ?? null;
       const todayDelta =
         accLast !== null && accPrev !== null ? accLast - accPrev : null;
       const periodDelta =
         accLast !== null && accBaseline !== null ? accLast - accBaseline : null;
 
-      const sparkFull = sparkDatesFull.map((d) => byDay?.get(d)?.followers ?? null);
+      let sparkFull: Array<number | null>;
+      if (sparkDatesFull === null) {
+        // days >= 30: reuse last 31 entries already resolved in accSeriesFull
+        sparkFull = days === 30 ? accSeriesFull : accSeriesFull.slice(fullLen - 31);
+      } else {
+        const sLen = sparkDatesFull.length;
+        sparkFull = new Array<number | null>(sLen);
+        for (let sIdx = 0; sIdx < sLen; sIdx++) {
+          sparkFull[sIdx] = byDay?.get(sparkDatesFull[sIdx])?.followers ?? null;
+        }
+      }
       const sparkline30 = sparkFull.slice(1);
-      const dailyDeltas30 = sparkline30.map((val, idx) => {
-        const prev = sparkFull[idx];
-        return val !== null && prev !== null ? val - prev : null;
-      });
+      const sparkDates30 =
+        sparkDatesFull === null ? fullDates.slice(fullLen - 30) : sparkDatesFull.slice(1);
+      const dailyDeltas30 = new Array<number | null>(sparkline30.length);
+      for (let sIdx = 0; sIdx < sparkline30.length; sIdx++) {
+        const val = sparkline30[sIdx];
+        const prev = sparkFull[sIdx];
+        dailyDeltas30[sIdx] = val !== null && prev !== null ? val - prev : null;
+      }
 
       return {
         account: acc,
@@ -475,28 +750,21 @@ export function computeFollowerTrend(
         isLagging: Boolean(latest && maxLatestDate && latest.date < maxLatestDate),
         sparkline30,
         dailyDeltas30,
+        sparkDates30,
       };
     });
 
     accountSummaries.sort((a, b) => (b.latestFollowers ?? -1) - (a.latestFollowers ?? -1));
-
-    const fullPoints = fullDates.map((d) => {
-      if (accs.length === 0) return null;
-      let sum = 0;
-      for (const acc of accs) {
-        const snap = snapshotsByAccount.get(acc.id)?.get(d);
-        if (!snap) return null;
-        sum += snap.followers;
-      }
-      return sum;
-    });
+    platformFullPoints.push(fullPoints);
 
     const points = fullPoints.slice(1);
     const baselineFollowers = fullPoints[0];
-    const dailyDeltas = points.map((val, idx) => {
-      const prev = fullPoints[idx];
-      return val !== null && prev !== null ? val - prev : null;
-    });
+    const dailyDeltas = new Array<number | null>(points.length);
+    for (let i = 0; i < points.length; i++) {
+      const val = points[i];
+      const prev = fullPoints[i];
+      dailyDeltas[i] = val !== null && prev !== null ? val - prev : null;
+    }
 
     const lastPoint = points[points.length - 1] ?? null;
     const periodDelta =
@@ -522,17 +790,26 @@ export function computeFollowerTrend(
     };
   });
 
-  // All-platforms total series: non-null ONLY when ALL filtered accounts have data on day d
-  const fullAllTotals = fullDates.map((d) => {
-    if (filteredAccounts.length === 0) return null;
-    let sum = 0;
-    for (const acc of filteredAccounts) {
-      const snap = snapshotsByAccount.get(acc.id)?.get(d);
-      if (!snap) return null;
-      sum += snap.followers;
+  // All-platforms total series: non-null ONLY when ALL filtered accounts have data on day d.
+  // Sum directly from pre-computed platformFullPoints (O(D * P) with zero extra Map lookups).
+  const fullAllTotals = new Array<number | null>(fullLen);
+  if (filteredAccounts.length === 0 || platformFullPoints.length === 0) {
+    fullAllTotals.fill(null);
+  } else {
+    for (let dIdx = 0; dIdx < fullLen; dIdx++) {
+      let sum = 0;
+      let complete = true;
+      for (let pIdx = 0; pIdx < platformFullPoints.length; pIdx++) {
+        const val = platformFullPoints[pIdx][dIdx];
+        if (val === null) {
+          complete = false;
+          break;
+        }
+        sum += val;
+      }
+      fullAllTotals[dIdx] = complete ? sum : null;
     }
-    return sum;
-  });
+  }
 
   const allTotals = fullAllTotals.slice(1);
   const baselineTotal = fullAllTotals[0];
@@ -552,83 +829,81 @@ export function computeFollowerTrend(
   // 1) Carry-forward last known snapshot when an account hasn't refreshed on day d yet
   // 2) Baseline-anchor newly-bound accounts before their first snapshot to avoid fake vertical jumps
   // Only populates days within [earliestSnapshotDate .. maxLatestDate] where at least one account has history <= d.
-  const sortedHistoryByAccount = new Map<string, Array<{ date: string; followers: number }>>();
-  for (const acc of filteredAccounts) {
-    const byDay = snapshotsByAccount.get(acc.id);
-    if (!byDay || byDay.size === 0) continue;
-    const entries = Array.from(byDay.values())
-      .map((s) => ({ date: s.date, followers: s.followers }))
-      .sort((a, b) => a.date.localeCompare(b.date));
-    sortedHistoryByAccount.set(acc.id, entries);
-  }
-
   const accountsWithHistory = filteredAccounts.filter(
     (acc) => (sortedHistoryByAccount.get(acc.id)?.length ?? 0) > 0,
   );
+  // Pre-resolved arrays & monotonic two-pointer cursors turn O(D * A * H) into O((D + H) * A)
+  const historyRows = accountsWithHistory.map((acc) => ({
+    accountId: acc.id,
+    plat: normalizedPlatByAccountId.get(acc.id) ?? normalizePlatformName(acc.platform),
+    series: accSeriesByAccountId.get(acc.id),
+    hist: sortedHistoryByAccount.get(acc.id)!,
+    cursor: 0,
+  }));
+  let earliestHistoryDate: string | null = null;
+  for (const row of historyRows) {
+    const first = row.hist[0].date;
+    if (earliestHistoryDate === null || first < earliestHistoryDate) {
+      earliestHistoryDate = first;
+    }
+  }
 
-  const fullContinuousEntries = fullDates.map((d): {
+  const EMPTY_PLATFORMS: string[] = [];
+  const fullContinuousEntries = fullDates.map((d, dIdx): {
     total: number | null;
     hasAnyExactOnDay: boolean;
     meta: ContinuousDayMeta;
   } => {
-    if (accountsWithHistory.length === 0 || !maxLatestDate || d > maxLatestDate) {
+    if (
+      historyRows.length === 0 ||
+      !maxLatestDate ||
+      d > maxLatestDate ||
+      earliestHistoryDate === null ||
+      d < earliestHistoryDate
+    ) {
       return {
         total: null,
         hasAnyExactOnDay: false,
-        meta: { exact: false, carriedPlatforms: [], anchoredPlatforms: [] },
-      };
-    }
-
-    let anyAccountExistedByDay = false;
-    for (const acc of accountsWithHistory) {
-      const hist = sortedHistoryByAccount.get(acc.id)!;
-      if (hist[0].date <= d) {
-        anyAccountExistedByDay = true;
-        break;
-      }
-    }
-    if (!anyAccountExistedByDay) {
-      return {
-        total: null,
-        hasAnyExactOnDay: false,
-        meta: { exact: false, carriedPlatforms: [], anchoredPlatforms: [] },
+        meta: { exact: false, carriedPlatforms: EMPTY_PLATFORMS, anchoredPlatforms: EMPTY_PLATFORMS },
       };
     }
 
     let sum = 0;
     let hasAnyExactOnDay = false;
-    const carriedSet = new Set<string>();
-    const anchoredSet = new Set<string>();
+    let carriedSet: Set<string> | null = null;
+    let anchoredSet: Set<string> | null = null;
 
-    for (const acc of accountsWithHistory) {
-      const plat = normalizePlatformName(acc.platform);
-      const exactSnap = snapshotsByAccount.get(acc.id)?.get(d);
-      if (exactSnap) {
-        sum += exactSnap.followers;
+    for (let i = 0; i < historyRows.length; i++) {
+      const row = historyRows[i];
+      const exactFollowers = row.series ? row.series[dIdx] : null;
+      if (exactFollowers !== null) {
+        sum += exactFollowers;
         hasAnyExactOnDay = true;
+        // Keep cursor caught up to d for subsequent carried days
+        while (row.cursor + 1 < row.hist.length && row.hist[row.cursor + 1].date <= d) {
+          row.cursor += 1;
+        }
         continue;
       }
-      const hist = sortedHistoryByAccount.get(acc.id)!;
+      const hist = row.hist;
       if (hist[0].date > d) {
         // Newly-bound account: anchor pre-history to first known count so delta = 0 (no fake cliff)
         sum += hist[0].followers;
-        anchoredSet.add(plat);
+        if (!anchoredSet) anchoredSet = new Set();
+        anchoredSet.add(row.plat);
       } else {
-        // Carry forward the most recent snapshot <= d
-        let latestBefore = hist[0];
-        for (let i = hist.length - 1; i >= 0; i--) {
-          if (hist[i].date <= d) {
-            latestBefore = hist[i];
-            break;
-          }
+        // Carry forward the most recent snapshot <= d using monotonic pointer
+        while (row.cursor + 1 < hist.length && hist[row.cursor + 1].date <= d) {
+          row.cursor += 1;
         }
-        sum += latestBefore.followers;
-        carriedSet.add(plat);
+        sum += hist[row.cursor].followers;
+        if (!carriedSet) carriedSet = new Set();
+        carriedSet.add(row.plat);
       }
     }
 
-    const carriedPlatforms = orderPlatforms(Array.from(carriedSet));
-    const anchoredPlatforms = orderPlatforms(Array.from(anchoredSet));
+    const carriedPlatforms = carriedSet ? orderPlatforms(carriedSet) : EMPTY_PLATFORMS;
+    const anchoredPlatforms = anchoredSet ? orderPlatforms(anchoredSet) : EMPTY_PLATFORMS;
     return {
       total: sum,
       hasAnyExactOnDay,
@@ -938,22 +1213,22 @@ export function computeSystemHealth(
   todayDay: string = getLocalTodayDay(),
 ): SystemHealthSignal[] {
   const accounts = (snapshot?.accounts ?? []).filter((a) => a.enabled);
-  const activeSnapshots = (snapshot?.accountSnapshots ?? []).filter(
-    (s) => s.status === 'active' && s.date <= todayDay,
-  );
 
-  // 1. Followers freshness
+  // 1. Followers freshness & 4. Pending count in O(A) via cached SnapshotTrendIndex
+  const { latestByAccount, pendingCount } = getSnapshotTrendIndex(
+    snapshot?.accountSnapshots,
+    todayDay,
+  );
   let updatedTodayCount = 0;
   let mostRecentHistoricalDate: string | null = null;
-  for (const acc of accounts) {
-    const accSnaps = activeSnapshots.filter((s) => s.accountId === acc.id);
-    if (accSnaps.some((s) => s.date === todayDay)) {
+  for (let i = 0; i < accounts.length; i++) {
+    const latest = latestByAccount.get(accounts[i].id);
+    if (!latest) continue;
+    if (latest.date === todayDay) {
       updatedTodayCount += 1;
     }
-    for (const s of accSnaps) {
-      if (!mostRecentHistoricalDate || s.date > mostRecentHistoricalDate) {
-        mostRecentHistoricalDate = s.date;
-      }
+    if (!mostRecentHistoricalDate || latest.date > mostRecentHistoricalDate) {
+      mostRecentHistoricalDate = latest.date;
     }
   }
 
@@ -1081,10 +1356,7 @@ export function computeSystemHealth(
     };
   }
 
-  // 4. Pending snapshots
-  const pendingCount = (snapshot?.accountSnapshots ?? []).filter(
-    (s) => s.status === 'pending',
-  ).length;
+  // 4. Pending snapshots (already counted in single pass above)
   const pendingSignal: SystemHealthSignal =
     pendingCount > 0
       ? {

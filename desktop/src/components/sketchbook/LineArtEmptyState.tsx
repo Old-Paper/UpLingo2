@@ -7,6 +7,7 @@ export interface LineArtAction {
   label: string;
   onClick: () => void;
   prominent?: boolean;
+  testId?: string;
 }
 
 export interface LineArtEmptyStateProps {
@@ -17,6 +18,7 @@ export interface LineArtEmptyStateProps {
   width?: number;
   height?: number;
   action?: LineArtAction;
+  secondaryAction?: LineArtAction;
   className?: string;
 }
 
@@ -247,6 +249,7 @@ export function LineArtEmptyState({
   width = 140,
   height = 100,
   action,
+  secondaryAction,
   className,
 }: LineArtEmptyStateProps) {
   const clipId = useId();
@@ -270,13 +273,27 @@ export function LineArtEmptyState({
       </svg>
       <h2 className="sketch-empty-title">{title}</h2>
       <p className="sketch-empty-subtitle">{subtitle}</p>
-      {action ? (
-        <SketchButton
-          variant={action.prominent ? 'primaryInk' : 'quiet'}
-          onClick={action.onClick}
-        >
-          {action.label}
-        </SketchButton>
+      {action || secondaryAction ? (
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '8px' }}>
+          {action ? (
+            <SketchButton
+              variant={action.prominent ? 'primaryInk' : 'quiet'}
+              onClick={action.onClick}
+              data-testid={action.testId}
+            >
+              {action.label}
+            </SketchButton>
+          ) : null}
+          {secondaryAction ? (
+            <SketchButton
+              variant={secondaryAction.prominent ? 'primaryInk' : 'quiet'}
+              onClick={secondaryAction.onClick}
+              data-testid={secondaryAction.testId}
+            >
+              {secondaryAction.label}
+            </SketchButton>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

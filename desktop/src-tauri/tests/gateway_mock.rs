@@ -2070,6 +2070,30 @@ fn cdn_allowlist_31_domains_wechat_rules_and_stream_extraction() {
         "墨点实验室",
     );
     assert_eq!(ranked[0].id, "2");
+
+    // Exact-name ties lift higher-follower accounts first
+    let tied = ranked_exact_first(
+        vec![
+            GatewayCandidate {
+                id: "MS4wLow".into(),
+                name: "小五狼".into(),
+                handle: "MS4wLow".into(),
+                avatar_url: None,
+                followers: Some(12),
+                profile_url: None,
+            },
+            GatewayCandidate {
+                id: "MS4wReal".into(),
+                name: "小五狼".into(),
+                handle: "xiaowulang88".into(),
+                avatar_url: None,
+                followers: Some(482_000),
+                profile_url: None,
+            },
+        ],
+        "小五狼",
+    );
+    assert_eq!(tied[0].id, "MS4wReal");
 }
 
 #[tokio::test]

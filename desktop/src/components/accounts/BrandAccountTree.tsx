@@ -5,11 +5,15 @@ import {
   type AccountSnapshotDto,
   type PlatformBindingDto,
 } from '../../api';
+import { platformToSidecarSlug } from '../../api/sidecar';
 import {
   addDaysToCivilDay,
+  computeBrandTodayFollowersSummary,
   getLocalTodayDay,
 } from '../../domain/followerTrends';
+import { makeSidecarHealthKey, useSidecarHealthMap } from '../../state/sidecarHealth';
 import {
+  API_SUPPORTED_PLATFORMS,
   CreatorAvatar,
   DeltaBadge,
   PlatformLogo,
@@ -18,15 +22,6 @@ import {
   normalizePlatformName,
   resolveBrandAvatarUrl,
 } from '../sketchbook';
-
-const API_SUPPORTED_PLATFORMS = new Set([
-  'B站',
-  '小红书',
-  '抖音',
-  '视频号',
-  'YouTube',
-  'TikTok',
-]);
 
 export interface BrandAccountTreeProps {
   accounts: AccountDto[];
@@ -39,6 +34,8 @@ export interface BrandAccountTreeProps {
   onSelectAccount: (account: AccountDto) => void;
   onConnectAccount: (account: AccountDto) => void;
   onOpenSidecarForAccount: (account: AccountDto) => void;
+  onReloginExpiredAccount?: (account: AccountDto, slug: string) => void;
+  onRefreshStaleAccount?: (account: AccountDto) => void;
   onBrandRenamed: (oldBrand: string, newBrand: string) => Promise<void>;
   onOpenCreate: (brand?: string | null) => void;
   onToggleSidecar: () => void;
@@ -57,6 +54,8 @@ export function BrandAccountTree({
   onSelectAccount,
   onConnectAccount,
   onOpenSidecarForAccount,
+  onReloginExpiredAccount,
+  onRefreshStaleAccount,
   onBrandRenamed,
   onOpenCreate,
   onToggleSidecar,
@@ -67,9 +66,10 @@ export function BrandAccountTree({
   const [renameDraft, setRenameDraft] = useState('');
   const [renameErr, setRenameErr] = useState<string | null>(null);
   const [savingRename, setSavingRename] = useState(false);
+  const sidecarHealthMap = useSidecarHealthMap();
 
   const today = getLocalTodayDay();
-  const yesterday = addDaysToCivilDay(today, -1);
+  const staleCutoff = addDaysToCivilDay(today, -3);
 
   const brandOrder: string[] = [];
   const seen = new Set<string>();
@@ -82,7 +82,6 @@ export function BrandAccountTree({
   }
 
   const latestMap = new Map<string, AccountSnapshotDto>();
-  const yesterdayMap = new Map<string, AccountSnapshotDto>();
   for (const snap of snapshots) {
     if (snap.status !== 'active') continue;
     const prevLatest = latestMap.get(snap.accountId);
@@ -92,12 +91,6 @@ export function BrandAccountTree({
       (snap.date === prevLatest.date && snap.capturedAt > prevLatest.capturedAt)
     ) {
       latestMap.set(snap.accountId, snap);
-    }
-    if (snap.date === yesterday) {
-      const prevY = yesterdayMap.get(snap.accountId);
-      if (!prevY || snap.capturedAt > prevY.capturedAt) {
-        yesterdayMap.set(snap.accountId, snap);
-      }
     }
   }
 
@@ -143,7 +136,7 @@ export function BrandAccountTree({
             账号 · {accounts.length}
           </strong>
           <SketchButton
-            variant="primaryInk"
+            variant="quiet"
             size="sm"
             onClick={() => onOpenCreate(selectedBrand)}
             data-testid="accounts-header-create-btn"
@@ -176,26 +169,16 @@ export function BrandAccountTree({
       <div className="wb-studio-list-scroll sketch-scrollable">
         {brandOrder.map((brand) => {
           const brandAccs = accounts.filter((a) => a.brand.trim() === brand);
-          const enabledAccs = brandAccs.filter((a) => a.enabled);
-          let totalFollowers = 0;
-          let hasFollowers = false;
-          let todayDeltaSum = 0;
-          let hasTodayDelta = false;
-
-          for (const acc of enabledAccs) {
-            const latest = latestMap.get(acc.id);
-            if (latest) {
-              hasFollowers = true;
-              totalFollowers += latest.followers;
-              if (latest.date === today) {
-                const ySnap = yesterdayMap.get(acc.id);
-                if (ySnap) {
-                  todayDeltaSum += latest.followers - ySnap.followers;
-                  hasTodayDelta = true;
-                }
-              }
-            }
-          }
+          const brandSummary = computeBrandTodayFollowersSummary(
+            accounts,
+            snapshots,
+            brand,
+            today,
+          );
+          const totalFollowers = brandSummary.totalFollowers;
+          const hasFollowers = brandSummary.hasFollowers;
+          const todayDeltaSum = brandSummary.todayDelta ?? 0;
+          const hasTodayDelta = brandSummary.todayDelta !== null;
 
           const isBrandSelected = selectedBrand === brand;
           const isEditing = renamingBrand === brand;
@@ -236,7 +219,7 @@ export function BrandAccountTree({
                       />
                       <div style={{ display: 'flex', gap: '4px' }}>
                         <SketchButton
-                          variant="primaryInk"
+                          variant="quiet"
                           size="sm"
                           onClick={() => void commitRename(brand)}
                           disabled={savingRename}
@@ -325,10 +308,18 @@ export function BrandAccountTree({
               <div className="wb-brand-platform-list">
                 {brandAccs.map((acc) => {
                   const plat = normalizePlatformName(acc.platform);
+                  const slug = platformToSidecarSlug(plat);
                   const latest = latestMap.get(acc.id);
                   const isSel = selectedAccountId === acc.id;
                   const isBound = Boolean(bindings[acc.id]);
                   const isApi = API_SUPPORTED_PLATFORMS.has(plat);
+                  const healthEntry = sidecarHealthMap[makeSidecarHealthKey(acc.brand, plat)];
+                  const isLoginExpired = acc.enabled && healthEntry?.loggedIn === false;
+                  const isStale =
+                    acc.enabled &&
+                    !isLoginExpired &&
+                    Boolean(latest) &&
+                    latest!.date <= staleCutoff;
                   const showQuickConnect = acc.enabled && !isBound && isApi;
                   const showQuickWechatScan = acc.enabled && isBound && plat === '视频号';
 
@@ -359,6 +350,23 @@ export function BrandAccountTree({
                               </span>
                             ) : null}
                           </span>
+                          {isLoginExpired ? (
+                            <span
+                              className="wb-account-health-dot wb-account-health-dot--expired"
+                              title={`登录可能已失效：${healthEntry?.detail || '请重新扫码'}`}
+                              data-testid={`account-health-dot-${acc.id}`}
+                              data-health="expired"
+                              aria-label="登录已失效"
+                            />
+                          ) : isStale ? (
+                            <span
+                              className="wb-account-health-dot wb-account-health-dot--stale"
+                              title={`数据已超过 3 天未更新（上次 ${latest!.date}）`}
+                              data-testid={`account-health-dot-${acc.id}`}
+                              data-health="stale"
+                              aria-label="数据已过期"
+                            />
+                          ) : null}
                         </span>
                         <span className="tabular-nums" style={{ fontSize: '11.5px', color: 'var(--sketch-ink-muted)', flexShrink: 0 }}>
                           {!acc.enabled ? (
@@ -373,7 +381,19 @@ export function BrandAccountTree({
                         </span>
                       </button>
 
-                      {showQuickConnect ? (
+                      {isLoginExpired && slug && onReloginExpiredAccount ? (
+                        <button
+                          type="button"
+                          className="sketch-btn sketch-btn--inline sketch-btn--sm wb-tree-inline-action wb-tree-inline-action--warn"
+                          onClick={() => {
+                            onSelectAccount(acc);
+                            onReloginExpiredAccount(acc, slug);
+                          }}
+                          data-testid={`row-relogin-${acc.id}`}
+                        >
+                          扫码续期
+                        </button>
+                      ) : showQuickConnect ? (
                         <button
                           type="button"
                           className="sketch-btn sketch-btn--inline sketch-btn--sm wb-tree-inline-action"
@@ -383,7 +403,7 @@ export function BrandAccountTree({
                           }}
                           data-testid={`row-connect-${acc.id}`}
                         >
-                          {plat === '视频号' ? '绑定…' : '连接…'}
+                          连接
                         </button>
                       ) : showQuickWechatScan ? (
                         <button
@@ -395,7 +415,19 @@ export function BrandAccountTree({
                           }}
                           data-testid={`row-wechat-scan-${acc.id}`}
                         >
-                          扫码…
+                          扫码
+                        </button>
+                      ) : isStale && onRefreshStaleAccount ? (
+                        <button
+                          type="button"
+                          className="sketch-btn sketch-btn--inline sketch-btn--sm wb-tree-inline-action"
+                          onClick={() => {
+                            onSelectAccount(acc);
+                            onRefreshStaleAccount(acc);
+                          }}
+                          data-testid={`row-refresh-${acc.id}`}
+                        >
+                          刷新
                         </button>
                       ) : null}
                     </div>

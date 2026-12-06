@@ -1,6 +1,5 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { SIDECAR_ROOT, SLUG_TO_CN } from './config.mjs';
+import { SLUG_TO_CN } from './config.mjs';
+import { readTunnelUrl } from './widget-server.mjs';
 
 const COLOR_RULES = [
   [/^(✅|🎉)/, 'green'],
@@ -114,12 +113,14 @@ export function formatDailyTelemetryText({ brand, followersQueued = 0, proposals
   ].join('\n');
 }
 
-function defaultTunnelUrl() {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(SIDECAR_ROOT, 'data', 'tunnel.json'), 'utf8')).url || '';
-  } catch {
-    return '';
-  }
+function defaultTunnelUrl(config, deps = {}) {
+  return readTunnelUrl({
+    config,
+    env: deps.env,
+    platform: deps.platform,
+    rootOverride: deps.rootOverride,
+    tunnelFilePath: deps.tunnelFilePath,
+  });
 }
 
 export function createNotifier(config, deps = {}) {
@@ -128,7 +129,7 @@ export function createNotifier(config, deps = {}) {
 
   return async function notify(text, { brand = '', quiet = false } = {}) {
     if (!quiet) console.log(`[飞书${brand ? `:${brand}` : ''}] ${String(text).replace(/\n/g, ' | ')}`);
-    const card = toFeishuCard(text, { brand, webUrl: deps.webUrl || defaultTunnelUrl() });
+    const card = toFeishuCard(text, { brand, webUrl: deps.webUrl || defaultTunnelUrl(config, deps) });
     if (!webhook) return { sent: false, card };
     try {
       const r = await fetchImpl(webhook, {

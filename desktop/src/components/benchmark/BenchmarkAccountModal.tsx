@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   addBenchmarkAccount,
+  openExternalUrl,
   refreshBenchmarks,
   resolveGatewayAccount,
   searchGatewayUsers,
@@ -10,17 +11,40 @@ import {
   type PlatformBindingDto,
 } from '../../api';
 import {
+  CachedMediaImage,
+  formatCompactNumber,
   KeySetupPrompt,
   normalizePlatformName,
   PlatformLogo,
   SketchButton,
 } from '../sketchbook';
+import { useModalDialog } from '../../hooks/useDesktopWindowPolish';
 import {
   BENCHMARK_ACCOUNT_LIMIT,
   BENCHMARK_ACCOUNT_PLATFORMS,
   inferBenchmarkPlatform,
   parseDirectBenchmarkAccount,
 } from '../../domain/benchmark';
+
+function formatCandidateSubtitle(cand: GatewayCandidate): {
+  summary: string;
+  fullTitle: string;
+} {
+  const cleanHandle = cand.handle?.trim() ?? '';
+  const cleanId = cand.id.trim();
+  const compactId =
+    cleanId.length > 22 ? `${cleanId.slice(0, 10)}…${cleanId.slice(-6)}` : cleanId;
+  if (cleanHandle && cleanHandle !== cleanId && !cleanHandle.startsWith('MS4w')) {
+    const shownHandle = cleanHandle.startsWith('@') ? cleanHandle : `@${cleanHandle}`;
+    const summary =
+      cleanId.length <= 16 ? `${shownHandle} · ID: ${cleanId}` : `${shownHandle} · ID: ${compactId}`;
+    return { summary, fullTitle: `${shownHandle} · ${cleanId}` };
+  }
+  return {
+    summary: `ID: ${compactId}`,
+    fullTitle: cleanId,
+  };
+}
 
 export interface BenchmarkAccountModalProps {
   open: boolean;
@@ -54,8 +78,10 @@ export function BenchmarkAccountModal({
   const [displayName, setDisplayName] = useState('');
   const displayNameRef = useRef(displayName);
   displayNameRef.current = displayName;
+  const autoFilledNameRef = useRef<string | null>(null);
   const [candidates, setCandidates] = useState<GatewayCandidate[]>([]);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [failedAvatarIds, setFailedAvatarIds] = useState<Set<string>>(() => new Set());
   const [searching, setSearching] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -79,32 +105,16 @@ export function BenchmarkAccountModal({
     setSelectedPlatform('自动识别平台');
     setQueryInput('');
     setDisplayName('');
+    autoFilledNameRef.current = null;
     setCandidates([]);
     setSelectedIdx(0);
+    setFailedAvatarIds(new Set());
     setSearching(false);
     setSubmitting(false);
     setErrorMsg(null);
   }, [open]);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open) {
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal();
-        } else {
-          dialog.setAttribute('open', '');
-        }
-      }
-    } else if (dialog.open) {
-      if (typeof dialog.close === 'function') {
-        dialog.close();
-      } else {
-        dialog.removeAttribute('open');
-      }
-    }
-  }, [open]);
+  useModalDialog(dialogRef, open);
 
   const directParsed = useMemo(
     () => parseDirectBenchmarkAccount(queryInput, selectedPlatform),
@@ -160,6 +170,7 @@ export function BenchmarkAccountModal({
     setSearching(true);
     setErrorMsg(null);
     setCandidates([]);
+    setFailedAvatarIds(new Set());
     try {
       let list = await resolveGatewayAccount(plat, clean);
       if (seq !== requestSeqRef.current || !openRef.current) return;
@@ -172,8 +183,11 @@ export function BenchmarkAccountModal({
       } else {
         setCandidates(list);
         setSelectedIdx(0);
-        if (!displayNameRef.current.trim()) {
+        const curName = displayNameRef.current.trim();
+        const prevAuto = autoFilledNameRef.current?.trim() ?? null;
+        if (!curName || (prevAuto !== null && curName === prevAuto)) {
           setDisplayName(list[0].name);
+          autoFilledNameRef.current = list[0].name;
         }
       }
     } catch (err) {
@@ -187,17 +201,19 @@ export function BenchmarkAccountModal({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitCandidate = async (chosenOverride?: GatewayCandidate) => {
     if (submittingRef.current || submitting) return;
     setErrorMsg(null);
 
-    const chosen = candidates[selectedIdx] ?? null;
+    const chosen = chosenOverride ?? candidates[selectedIdx] ?? null;
     const targetPlatform =
       directParsed?.platform ?? inferredPlatform ?? null;
     const targetBinding = directParsed?.binding ?? chosen?.id ?? null;
     const targetName =
-      displayName.trim() || chosen?.name?.trim() || targetBinding || '';
+      (chosenOverride ? chosenOverride.name?.trim() : displayName.trim()) ||
+      chosen?.name?.trim() ||
+      targetBinding ||
+      '';
     const targetUrl = directParsed?.url ?? chosen?.profileUrl ?? null;
 
     if (!targetPlatform || !targetBinding) {
@@ -232,6 +248,16 @@ export function BenchmarkAccountModal({
       setSubmitting(false);
     }
   };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitCandidate();
+  };
+
+  const chosenCandidate = candidates[selectedIdx] ?? null;
+  const submitTargetName = (displayName.trim() || chosenCandidate?.name?.trim() || '').trim();
+  const shortSubmitName =
+    submitTargetName.length > 10 ? `${submitTargetName.slice(0, 10)}…` : submitTargetName;
 
   return (
     <dialog
@@ -294,6 +320,13 @@ export function BenchmarkAccountModal({
                 setSelectedPlatform(e.target.value);
                 setCandidates([]);
                 setSelectedIdx(0);
+                if (
+                  autoFilledNameRef.current !== null &&
+                  displayNameRef.current.trim() === autoFilledNameRef.current.trim()
+                ) {
+                  setDisplayName('');
+                  autoFilledNameRef.current = null;
+                }
               }}
               data-testid="benchmark-account-platform-select"
             >
@@ -325,6 +358,13 @@ export function BenchmarkAccountModal({
                   setQueryInput(e.target.value);
                   setCandidates([]);
                   setSelectedIdx(0);
+                  if (
+                    autoFilledNameRef.current !== null &&
+                    displayNameRef.current.trim() === autoFilledNameRef.current.trim()
+                  ) {
+                    setDisplayName('');
+                    autoFilledNameRef.current = null;
+                  }
                 }}
                 data-testid="benchmark-account-input"
               />
@@ -349,41 +389,175 @@ export function BenchmarkAccountModal({
 
           {candidates.length > 0 ? (
             <div className="sketch-field">
-              <span className="sketch-field-label">查询候选</span>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {candidates.map((cand, idx) => (
-                  <button
-                    key={cand.id}
-                    type="button"
-                    className="sketch-candidate-card"
-                    style={{
-                      width: '100%',
-                      textAlign: 'left',
-                      borderColor:
-                        idx === selectedIdx
-                          ? 'var(--sketch-ink-strong-border)'
+              <span className="sketch-field-label">
+                查询候选（找到 {candidates.length} 位 · 点击选择，双击可直接添加）
+              </span>
+              <div
+                className="sketch-scrollable"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  maxHeight: 290,
+                  overflowY: 'auto',
+                  paddingRight: 2,
+                }}
+                data-testid="benchmark-candidate-list"
+              >
+                {candidates.map((cand, idx) => {
+                  const isSelected = idx === selectedIdx;
+                  const showAvatar = Boolean(cand.avatarUrl) && !failedAvatarIds.has(cand.id);
+                  const subtitle = formatCandidateSubtitle(cand);
+                  const hasProfileUrl =
+                    Boolean(cand.profileUrl) && /^https?:\/\//i.test(cand.profileUrl!);
+                  return (
+                    <div
+                      key={cand.id}
+                      className="sketch-candidate-card"
+                      data-selected={isSelected ? 'true' : 'false'}
+                      style={{
+                        padding: '10px 12px',
+                        borderColor: isSelected
+                          ? 'var(--sketch-brand-blue)'
                           : 'var(--sketch-ink-border)',
-                    }}
-                    onClick={() => {
-                      setSelectedIdx(idx);
-                      setDisplayName(cand.name);
-                    }}
-                    data-testid={`benchmark-candidate-${cand.id}`}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      <PlatformLogo platform={inferredPlatform ?? 'B站'} size={18} />
-                      <span>
-                        <strong>{cand.name}</strong>
-                        <span style={{ display: 'block', fontSize: 'var(--text-caption)', color: 'var(--sketch-ink-muted)' }}>
-                          {cand.handle} · ID: {cand.id}
+                        backgroundColor: isSelected
+                          ? 'var(--sketch-selection-bg)'
+                          : 'var(--sketch-subtle-paper)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        style={{
+                          flex: '1 1 0',
+                          minWidth: 0,
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          border: 0,
+                          background: 'transparent',
+                          padding: 0,
+                          textAlign: 'left',
+                          color: 'inherit',
+                          cursor: 'pointer',
+                        }}
+                        aria-pressed={isSelected}
+                        onClick={() => {
+                          setSelectedIdx(idx);
+                          const curName = displayNameRef.current.trim();
+                          const prevAuto = autoFilledNameRef.current?.trim() ?? null;
+                          if (!curName || (prevAuto !== null && curName === prevAuto)) {
+                            setDisplayName(cand.name);
+                            autoFilledNameRef.current = cand.name;
+                          }
+                        }}
+                        onDoubleClick={() => {
+                          setSelectedIdx(idx);
+                          setDisplayName(cand.name);
+                          autoFilledNameRef.current = cand.name;
+                          void submitCandidate(cand);
+                        }}
+                        data-testid={`benchmark-candidate-${cand.id}`}
+                      >
+                        {showAvatar ? (
+                          <span className="sketch-avatar-badge" style={{ width: 36, height: 36 }}>
+                            <CachedMediaImage
+                              src={cand.avatarUrl}
+                              folder="avatars"
+                              cacheKey={`bm_cand_${cand.id}`}
+                              alt={cand.name}
+                              onError={() =>
+                                setFailedAvatarIds((prev) => new Set(prev).add(cand.id))
+                              }
+                            />
+                          </span>
+                        ) : (
+                          <span
+                            className="sketch-avatar-badge"
+                            style={{ width: 36, height: 36 }}
+                            aria-hidden="true"
+                          >
+                            <PlatformLogo platform={inferredPlatform ?? 'B站'} size={22} />
+                          </span>
+                        )}
+                        <span style={{ minWidth: 0, flex: '1 1 auto' }}>
+                          <span
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <strong style={{ fontSize: '13.5px', lineHeight: 1.3 }}>
+                              {cand.name}
+                            </strong>
+                            <span
+                              className="tabular-nums"
+                              style={{
+                                fontSize: '11.5px',
+                                fontWeight: 600,
+                                color:
+                                  cand.followers !== null
+                                    ? 'var(--sketch-ink-muted)'
+                                    : 'var(--sketch-ink-faint-text, var(--sketch-ink-muted))',
+                              }}
+                            >
+                              {cand.followers !== null
+                                ? `粉丝 ${formatCompactNumber(cand.followers)}`
+                                : '粉丝待同步'}
+                            </span>
+                          </span>
+                          <span
+                            title={subtitle.fullTitle}
+                            style={{
+                              display: 'block',
+                              fontSize: 'var(--text-caption)',
+                              color: 'var(--sketch-ink-muted)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              marginTop: 2,
+                            }}
+                          >
+                            {subtitle.summary}
+                          </span>
                         </span>
-                      </span>
-                    </span>
-                    <span className="sketch-badge sketch-badge--muted">
-                      {idx === selectedIdx ? '已选' : '选择'}
-                    </span>
-                  </button>
-                ))}
+                      </button>
+
+                      <div
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {hasProfileUrl ? (
+                          <SketchButton
+                            variant="quiet"
+                            size="sm"
+                            onClick={() =>
+                              void openExternalUrl(cand.profileUrl!).catch(() => {})
+                            }
+                            data-testid={`benchmark-candidate-profile-${cand.id}`}
+                          >
+                            主页 ↗
+                          </SketchButton>
+                        ) : null}
+                        <span
+                          className={
+                            isSelected
+                              ? 'sketch-badge sketch-badge--ok'
+                              : 'sketch-badge sketch-badge--muted'
+                          }
+                          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                        >
+                          {isSelected ? '✓ 已选' : '选择'}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           ) : null}
@@ -418,7 +592,11 @@ export function BenchmarkAccountModal({
               disabled={submitting}
               data-testid="benchmark-account-submit"
             >
-              {submitting ? '添加中…' : '确认添加'}
+              {submitting
+                ? '添加中…'
+                : shortSubmitName
+                  ? `确认添加「${shortSubmitName}」`
+                  : '确认添加'}
             </SketchButton>
           </div>
         </div>

@@ -6,11 +6,25 @@ import {
 } from '../../domain/followerTrends';
 import type { NavigationTarget } from '../../state/navigation';
 import {
+  CachedMediaImage,
   LineArtEmptyState,
   PlatformLogo,
   SketchButton,
   formatCompactNumber,
 } from '../sketchbook';
+
+function formatTodayBadgeTime(publishedAt: string | null): string {
+  if (!publishedAt || !/[T ]\d{2}:\d{2}/.test(publishedAt)) {
+    return '今天';
+  }
+  const parsed = new Date(publishedAt);
+  if (Number.isNaN(parsed.getTime())) {
+    return '今天';
+  }
+  const hh = String(parsed.getHours()).padStart(2, '0');
+  const mm = String(parsed.getMinutes()).padStart(2, '0');
+  return `今天 · ${hh}:${mm}`;
+}
 
 export interface RecentWorksGridProps {
   works: PublishedWorkItem[];
@@ -101,7 +115,25 @@ export function RecentWorksGrid({
             {topWorks.map((work) => {
               const coverKey = `${work.accountId}::${work.id}`;
               const showCover = Boolean(work.coverUrl) && !failedCovers.has(coverKey);
+              const isSvgPoster =
+                showCover && Boolean(work.coverUrl?.startsWith('data:image/svg+xml'));
+              const useQuoteCard = !showCover || isSvgPoster;
               const isToday = work.publishedDay === todayDay;
+
+              const renderQuotePoster = (withPlaceholderTestId: boolean) => (
+                <div
+                  className="sketch-work-editorial-poster"
+                  data-testid={
+                    withPlaceholderTestId ? `work-cover-placeholder-${work.id}` : undefined
+                  }
+                >
+                  <div className="sketch-work-editorial-eyebrow" aria-hidden="true">
+                    <PlatformLogo platform={work.platform} size={14} />
+                    <span>{work.accountName || work.platform}</span>
+                  </div>
+                  <div className="sketch-work-editorial-headline">{work.title}</div>
+                </div>
+              );
 
               return (
                 <button
@@ -117,56 +149,45 @@ export function RecentWorksGrid({
                     })
                   }
                 >
-                  <div className="sketch-work-cover">
-                    {showCover ? (
-                      <img
-                        src={work.coverUrl!}
+                  <div
+                    className={
+                      useQuoteCard
+                        ? 'sketch-work-cover sketch-work-cover--editorial'
+                        : 'sketch-work-cover'
+                    }
+                  >
+                    {showCover && !isSvgPoster ? (
+                      <CachedMediaImage
+                        src={work.coverUrl}
+                        folder="workCovers"
+                        cacheKey={`${work.accountId}_${work.id}`}
                         alt={work.title}
-                        referrerPolicy="no-referrer"
+                        fallback={renderQuotePoster(false)}
                         onError={() =>
                           setFailedCovers((prev) => new Set(prev).add(coverKey))
                         }
                       />
                     ) : (
-                      <div
-                        className="sketch-work-cover-placeholder"
-                        data-testid={`work-cover-placeholder-${work.id}`}
-                        aria-hidden="true"
-                      >
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-                          <circle
-                            cx="12"
-                            cy="12"
-                            r="10"
-                            stroke="currentColor"
-                            strokeWidth="1.2"
-                          />
-                          <polygon
-                            points="10,8 16,12 10,16"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.3"
-                            strokeLinejoin="round"
-                          />
-                        </svg>
-                      </div>
+                      renderQuotePoster(!showCover)
                     )}
-                    {isToday ? <span className="sketch-work-today-badge">今天</span> : null}
                   </div>
 
-                  <div
-                    style={{
-                      fontSize: '12px',
-                      fontWeight: 600,
-                      lineHeight: 1.35,
-                      display: '-webkit-box',
-                      WebkitLineClamp: 2,
-                      WebkitBoxOrient: 'vertical',
-                      overflow: 'hidden',
-                    }}
-                  >
-                    {work.title}
-                  </div>
+                  {!useQuoteCard ? (
+                    <div
+                      style={{
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        lineHeight: 1.35,
+                        textWrap: 'pretty',
+                        display: '-webkit-box',
+                        WebkitLineClamp: 2,
+                        WebkitBoxOrient: 'vertical',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      {work.title}
+                    </div>
+                  ) : null}
 
                   <div
                     style={{
@@ -189,8 +210,12 @@ export function RecentWorksGrid({
                             : work.accountName}
                       </span>
                     </span>
-                    <span>
-                      {work.publishedDay ? formatMonthDay(work.publishedDay) : '日期未知'}
+                    <span className="tabular-nums">
+                      {isToday
+                        ? formatTodayBadgeTime(work.publishedAt)
+                        : work.publishedDay
+                          ? formatMonthDay(work.publishedDay)
+                          : '日期未知'}
                     </span>
                   </div>
                 </button>

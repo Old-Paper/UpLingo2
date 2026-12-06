@@ -10,6 +10,7 @@ import {
   type TauriEventMap,
   type TranscribeProgressEvent,
   type TrayNavigateAccountEvent,
+  type TrayNavigateEvent,
 } from './types';
 
 export function subscribeTauriEvent<K extends keyof TauriEventMap>(
@@ -53,6 +54,12 @@ export function subscribeTrayNavigateAccount(
   handler: (payload: TrayNavigateAccountEvent) => void,
 ): Promise<UnlistenFn> {
   return subscribeTauriEvent(TAURI_EVENTS.TRAY_NAVIGATE_ACCOUNT, handler);
+}
+
+export function subscribeTrayNavigate(
+  handler: (payload: TrayNavigateEvent) => void,
+): Promise<UnlistenFn> {
+  return subscribeTauriEvent(TAURI_EVENTS.TRAY_NAVIGATE, handler);
 }
 
 export function subscribeSystemThemeChanged(

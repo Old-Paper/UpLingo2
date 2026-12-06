@@ -1,6 +1,6 @@
 [package]
 name = "inchwise-desktop"
-version = "1.0.0"
+version = "1.1.2"
 description = "Inchwise cross-platform desktop workspace"
 authors = ["Inchwise Contributors"]
 edition = "2021"

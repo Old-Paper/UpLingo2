@@ -173,7 +173,7 @@ export function GeneralSettingsTab() {
             </p>
           </div>
           <SketchButton
-            variant={enabled ? 'primaryInk' : 'quiet'}
+            variant="quiet"
             size="sm"
             onClick={() => void applySchedulerPatch({ enabled: !enabled })}
             disabled={saving}
@@ -290,7 +290,7 @@ export function GeneralSettingsTab() {
             </div>
           </div>
           <SketchButton
-            variant={preferences.trayIconEnabled ? 'primaryInk' : 'quiet'}
+            variant="quiet"
             size="sm"
             onClick={() => void handleTrayToggle()}
             disabled={trayBusy}

@@ -221,7 +221,13 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
     window.__INCHWISE_MOCK_BRIDGE__ = bridge;
     render(<App />);
 
-    const scanBtn = await screen.findByTestId('scan-agent-inbox-btn');
+    // Empty pending queue is completely hidden
+    expect(await screen.findByTestId('brand-account-tree')).toBeInTheDocument();
+    expect(screen.queryByTestId('pending-review-section')).not.toBeInTheDocument();
+
+    // Scan inbox via Sidecar guide card
+    fireEvent.click(screen.getByTestId('accounts-toggle-sidecar-btn'));
+    const scanBtn = await screen.findByTestId('sidecar-scan-inbox-btn');
     fireEvent.click(scanBtn);
 
     expect(await screen.findByTestId('pending-count-badge')).toHaveTextContent('待确认 1 条');
@@ -253,7 +259,8 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
     render(<App />);
     await screen.findByTestId('account-detail-header');
 
-    // Delete active account (accB)
+    // Delete active account (accB) via overflow menu
+    fireEvent.click(screen.getByTestId('account-more-menu-btn'));
     fireEvent.click(screen.getByTestId('account-delete-btn'));
     fireEvent.click(screen.getByTestId('account-confirm-delete-btn'));
 
@@ -289,12 +296,14 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
     expect(await screen.findByTestId(`snapshot-row-${today}`)).toBeInTheDocument();
 
     // Verify single-slot tombstone: deleting accB then accDy overwrites accB's undoId
+    fireEvent.click(screen.getByTestId('account-more-menu-btn'));
     fireEvent.click(screen.getByTestId('account-delete-btn'));
     fireEvent.click(screen.getByTestId('account-confirm-delete-btn'));
     await screen.findByTestId('account-undo-toast');
 
     // Delete second account accDy
     fireEvent.click(screen.getByTestId(`brand-platform-row-${accDy.id}`));
+    fireEvent.click(screen.getByTestId('account-more-menu-btn'));
     fireEvent.click(screen.getByTestId('account-delete-btn'));
     fireEvent.click(screen.getByTestId('account-confirm-delete-btn'));
     await waitFor(() => {
@@ -494,6 +503,7 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
 
     // Edit mode checkbox has explicit label association
     fireEvent.click(screen.getByTestId(`brand-platform-row-${accB.id}`));
+    fireEvent.click(screen.getByTestId('account-more-menu-btn'));
     fireEvent.click(screen.getByTestId('account-edit-btn'));
     expect(
       screen.getByLabelText('启用该账号（参与「今天」总览统计与一键刷新）'),
@@ -561,8 +571,9 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
       expect(Number(c.getAttribute('r'))).toBeGreaterThanOrEqual(25);
     }
 
-    // Scan inbox to load a pending snapshot, then click Approve twice synchronously in the same frame
-    fireEvent.click(screen.getByTestId('scan-agent-inbox-btn'));
+    // Scan inbox via Sidecar guide card to load a pending snapshot, then click Approve twice synchronously in the same frame
+    fireEvent.click(screen.getByTestId('accounts-toggle-sidecar-btn'));
+    fireEvent.click(await screen.findByTestId('sidecar-scan-inbox-btn'));
     expect(await screen.findByTestId('pending-count-badge')).toHaveTextContent('待确认 1 条');
     const pendingList = (await origInvoke('list_pending_snapshots')) as Array<{ snapshot: { id: string } }>;
     const pendingId = pendingList[0].snapshot.id;
@@ -618,7 +629,8 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
     window.__INCHWISE_MOCK_BRIDGE__ = bridge;
     render(<App />);
 
-    fireEvent.click(await screen.findByTestId('scan-agent-inbox-btn'));
+    fireEvent.click(await screen.findByTestId('accounts-toggle-sidecar-btn'));
+    fireEvent.click(await screen.findByTestId('sidecar-scan-inbox-btn'));
     expect(await screen.findByTestId('pending-count-badge')).toHaveTextContent('待确认 2 条');
 
     const pendingList = (await origInvoke('list_pending_snapshots')) as Array<{ snapshot: { id: string } }>;

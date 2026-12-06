@@ -19,6 +19,7 @@ pub const EVENT_DOWNLOAD_PROGRESS: &str = "media://download-progress";
 pub const EVENT_SCHEDULER_STATUS: &str = "scheduler://refresh-status";
 pub const EVENT_TRANSCRIBE_PROGRESS: &str = "benchmark://transcribe-progress";
 pub const EVENT_TRAY_NAVIGATE_ACCOUNT: &str = "tray://navigate-account";
+pub const EVENT_TRAY_NAVIGATE: &str = "tray://navigate";
 pub const EVENT_SYSTEM_THEME_CHANGED: &str = "system://theme-changed";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

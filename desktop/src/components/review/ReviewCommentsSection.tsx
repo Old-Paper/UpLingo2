@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualList } from '../../hooks/useVirtualList';
 import {
   analyzeWorkCommentsLocal,
+  createPublishSchedule,
   loadWorkComments,
   saveWorkComments,
   summarizeWorkCommentsAi,
@@ -9,6 +11,8 @@ import {
   type WorkComment,
   type WorkCommentFile,
 } from '../../api';
+import { getLocalTodayDay } from '../../domain/followerTrends';
+import { useOptionalWorkspace } from '../../state/workspace';
 import { KeySetupPrompt, SketchButton, SketchCard } from '../sketchbook';
 import { COMMENT_SUPPORTED_PLATFORMS, type ReviewWorkItem } from '../../domain/workReview';
 
@@ -19,7 +23,7 @@ export interface ReviewCommentsSectionProps {
 }
 
 const COLLAPSED_COUNT = 8;
-const MAX_SHOWN_ROWS = 300;
+const MAX_SHOWN_ROWS = 5000;
 const MAX_REPLIES_PER_COMMENT = 3;
 
 export function ReviewCommentsSection({
@@ -28,6 +32,7 @@ export function ReviewCommentsSection({
   onFillImprovement,
 }: ReviewCommentsSectionProps) {
   const supported = COMMENT_SUPPORTED_PLATFORMS.has(work.platform);
+  const optionalWs = useOptionalWorkspace();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [commentFile, setCommentFile] = useState<WorkCommentFile | null>(null);
@@ -38,6 +43,8 @@ export function ReviewCommentsSection({
   const [aiLoading, setAiLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsAiKeyError, setNeedsAiKeyError] = useState(false);
+  const [addedPoolKeys, setAddedPoolKeys] = useState<Record<string, boolean>>({});
+  const [addingPoolKey, setAddingPoolKey] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -47,6 +54,8 @@ export function ReviewCommentsSection({
     setExpanded(false);
     setErrorMsg(null);
     setNeedsAiKeyError(false);
+    setAddedPoolKeys({});
+    setAddingPoolKey(null);
 
     if (!supported) {
       return;
@@ -58,6 +67,7 @@ export function ReviewCommentsSection({
         if (!active) return;
         setCommentFile(res.file);
         setInsights(res.insights);
+        setAiInsight(res.file?.aiInsight ?? null);
       })
       .catch((err) => {
         if (!active) return;
@@ -87,6 +97,15 @@ export function ReviewCommentsSection({
     return sortedComments.slice(0, limit);
   }, [sortedComments, expanded]);
 
+  const shouldVirtualizeComments = expanded && displayedComments.length > 60;
+  const commentVirtual = useVirtualList({
+    count: displayedComments.length,
+    estimateItemHeight: 108,
+    overscan: 6,
+    enabled: shouldVirtualizeComments,
+    fallbackViewportHeight: 560,
+  });
+
   const handleImportJson = async (file: File | null | undefined) => {
     if (!file) return;
     setErrorMsg(null);
@@ -112,6 +131,7 @@ export function ReviewCommentsSection({
       const res = await saveWorkComments(nextFile);
       setCommentFile(res.file);
       setInsights(res.insights);
+      setAiInsight(res.file?.aiInsight ?? null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -139,6 +159,7 @@ export function ReviewCommentsSection({
         work.platform,
       );
       setAiInsight(res);
+      setCommentFile((prev) => (prev ? { ...prev, aiInsight: res } : prev));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('密钥') || msg.includes('API Key') || msg.includes('NotConfigured')) {
@@ -198,7 +219,7 @@ export function ReviewCommentsSection({
                     本地词频分析
                   </SketchButton>
                   <SketchButton
-                    variant="primaryInk"
+                    variant={aiInsight ? 'quiet' : 'primaryInk'}
                     size="sm"
                     disabled={aiLoading}
                     onClick={() => void handleRunAiSummary()}
@@ -271,18 +292,59 @@ export function ReviewCommentsSection({
                     </div>
                   ) : null}
                   {insights.questions.length > 0 ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <span style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink-muted)' }}>
                         高赞提问：
                       </span>
-                      {insights.questions.slice(0, 3).map((q, idx) => (
-                        <span
-                          key={idx}
-                          style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink)' }}
-                        >
-                          · {q.text}（{q.likes} 赞）
-                        </span>
-                      ))}
+                      {insights.questions.slice(0, 3).map((q, idx) => {
+                        const poolKey = `q:${idx}:${q.text}`;
+                        const isAdded = Boolean(addedPoolKeys[poolKey]);
+                        return (
+                          <div
+                            key={idx}
+                            className="wb-toolbar-row"
+                            style={{ gap: 8, alignItems: 'center' }}
+                          >
+                            <span
+                              style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink)', minWidth: 0 }}
+                            >
+                              · {q.text}（{q.likes} 赞）
+                            </span>
+                            <SketchButton
+                              variant="inline"
+                              size="sm"
+                              disabled={isAdded || addingPoolKey === poolKey}
+                              onClick={async () => {
+                                setAddingPoolKey(poolKey);
+                                setErrorMsg(null);
+                                try {
+                                  const cleanTitle = q.text.replace(/[？?！!]+$/g, '').trim() || q.text.trim();
+                                  await createPublishSchedule({
+                                    title: cleanTitle.slice(0, 48),
+                                    brand: work.brand,
+                                    platforms: [work.platform],
+                                    scheduledDay: getLocalTodayDay(),
+                                    status: '待写稿',
+                                    notes: `【来自作品《${work.title}》高赞追问（${q.likes} 赞）】\n${q.text}`,
+                                    originType: 'commentQuestion',
+                                    triageState: 'inbox',
+                                    hookArchetype: '痛点提问',
+                                  });
+                                  await optionalWs?.refreshSnapshot();
+                                  setAddedPoolKeys((prev) => ({ ...prev, [poolKey]: true }));
+                                } catch (err) {
+                                  setErrorMsg(err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setAddingPoolKey(null);
+                                }
+                              }}
+                              data-testid={`review-question-to-pool-btn-${idx}`}
+                            >
+                              {isAdded ? '已收入 ✓' : '+ 收入选题池'}
+                            </SketchButton>
+                          </div>
+                        );
+                      })}
                     </div>
                   ) : null}
                 </div>
@@ -290,14 +352,14 @@ export function ReviewCommentsSection({
             ) : null}
 
             {aiInsight ? (
-              <SketchCard variant="subtle" hatched data-testid="review-comments-ai-card">
+              <SketchCard variant="subtle" data-testid="review-comments-ai-card">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <div className="wb-toolbar-row">
                     <strong style={{ fontSize: 'var(--text-secondary)' }}>
                       AI 评论洞察（已分析 {aiInsight.analyzedCommentCount} 条，自动脱敏）
                     </strong>
                     <SketchButton
-                      variant="primaryInk"
+                      variant="quiet"
                       size="sm"
                       onClick={handleFillAiIntoImprovements}
                       data-testid="review-ai-fill-btn"
@@ -313,7 +375,52 @@ export function ReviewCommentsSection({
                       <div>主要槽点：{aiInsight.painPoints.join('；')}</div>
                     ) : null}
                     {aiInsight.topicIdeas.length > 0 ? (
-                      <div>选题延伸：{aiInsight.topicIdeas.join('；')}</div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                        <span>选题延伸：</span>
+                        {aiInsight.topicIdeas.map((idea, idx) => {
+                          const poolKey = `ai:${idx}:${idea}`;
+                          const isAdded = Boolean(addedPoolKeys[poolKey]);
+                          return (
+                            <div
+                              key={idx}
+                              className="wb-toolbar-row"
+                              style={{ gap: 8, alignItems: 'center' }}
+                            >
+                              <span style={{ minWidth: 0 }}>· {idea}</span>
+                              <SketchButton
+                                variant="inline"
+                                size="sm"
+                                disabled={isAdded || addingPoolKey === poolKey}
+                                onClick={async () => {
+                                  setAddingPoolKey(poolKey);
+                                  setErrorMsg(null);
+                                  try {
+                                    await createPublishSchedule({
+                                      title: idea.trim().slice(0, 48),
+                                      brand: work.brand,
+                                      platforms: [work.platform],
+                                      scheduledDay: getLocalTodayDay(),
+                                      status: '待写稿',
+                                      notes: `【来自作品《${work.title}》AI 评论选题延伸】\n${idea}`,
+                                      originType: 'commentQuestion',
+                                      triageState: 'inbox',
+                                    });
+                                    await optionalWs?.refreshSnapshot();
+                                    setAddedPoolKeys((prev) => ({ ...prev, [poolKey]: true }));
+                                  } catch (err) {
+                                    setErrorMsg(err instanceof Error ? err.message : String(err));
+                                  } finally {
+                                    setAddingPoolKey(null);
+                                  }
+                                }}
+                                data-testid={`review-ai-topic-to-pool-btn-${idx}`}
+                              >
+                                {isAdded ? '已收入 ✓' : '+ 收入选题池'}
+                              </SketchButton>
+                            </div>
+                          );
+                        })}
+                      </div>
                     ) : null}
                     <div>
                       <strong>下条建议：</strong>
@@ -324,41 +431,89 @@ export function ReviewCommentsSection({
               </SketchCard>
             ) : null}
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }} data-testid="review-comments-list">
-              {displayedComments.map((c) => (
-                <div key={c.id} className="wb-comment-card">
-                  <div className="wb-toolbar-row" style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink-muted)' }}>
-                    <span>{c.author || '匿名观众'}</span>
-                    <span className="tabular-nums">
-                      {c.likes ? `${c.likes} 赞` : ''}
-                      {c.timeText ? ` · ${c.timeText}` : ''}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 'var(--text-secondary)', lineHeight: 1.5 }}>{c.text}</div>
-                  {c.replies && c.replies.length > 0 ? (
-                    <div className="wb-comment-replies">
-                      {c.replies.slice(0, MAX_REPLIES_PER_COMMENT).map((r) => (
-                        <div key={r.id}>
-                          <strong>{r.author || '回复'}：</strong>
-                          {r.text}
+            {commentVirtual.enabled ? (
+              <div
+                ref={commentVirtual.containerRef}
+                onScroll={commentVirtual.handleScroll}
+                className="sketch-scrollable"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  maxHeight: 560,
+                  overflowY: 'auto',
+                }}
+                data-testid="review-comments-list"
+                data-virtualized="true"
+              >
+                {commentVirtual.paddingTop > 0 ? (
+                  <div style={{ height: commentVirtual.paddingTop, flexShrink: 0 }} aria-hidden="true" />
+                ) : null}
+                {displayedComments
+                  .slice(commentVirtual.startIndex, commentVirtual.endIndex + 1)
+                  .map((c) => (
+                    <div key={c.id} className="wb-comment-card">
+                      <div className="wb-toolbar-row" style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink-muted)' }}>
+                        <span>{c.author || '匿名观众'}</span>
+                        <span className="tabular-nums">
+                          {c.likes ? `${c.likes} 赞` : ''}
+                          {c.timeText ? ` · ${c.timeText}` : ''}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 'var(--text-secondary)', lineHeight: 1.5 }}>{c.text}</div>
+                      {c.replies && c.replies.length > 0 ? (
+                        <div className="wb-comment-replies">
+                          {c.replies.slice(0, MAX_REPLIES_PER_COMMENT).map((r) => (
+                            <div key={r.id}>
+                              <strong>{r.author || '回复'}：</strong>
+                              {r.text}
+                            </div>
+                          ))}
                         </div>
-                      ))}
+                      ) : null}
                     </div>
-                  ) : null}
-                </div>
-              ))}
+                  ))}
+                {commentVirtual.paddingBottom > 0 ? (
+                  <div style={{ height: commentVirtual.paddingBottom, flexShrink: 0 }} aria-hidden="true" />
+                ) : null}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }} data-testid="review-comments-list">
+                {displayedComments.map((c) => (
+                  <div key={c.id} className="wb-comment-card">
+                    <div className="wb-toolbar-row" style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink-muted)' }}>
+                      <span>{c.author || '匿名观众'}</span>
+                      <span className="tabular-nums">
+                        {c.likes ? `${c.likes} 赞` : ''}
+                        {c.timeText ? ` · ${c.timeText}` : ''}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 'var(--text-secondary)', lineHeight: 1.5 }}>{c.text}</div>
+                    {c.replies && c.replies.length > 0 ? (
+                      <div className="wb-comment-replies">
+                        {c.replies.slice(0, MAX_REPLIES_PER_COMMENT).map((r) => (
+                          <div key={r.id}>
+                            <strong>{r.author || '回复'}：</strong>
+                            {r.text}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
 
-              {!expanded && sortedComments.length > COLLAPSED_COUNT ? (
-                <SketchButton
-                  variant="quiet"
-                  size="sm"
-                  onClick={() => setExpanded(true)}
-                  data-testid="review-comments-expand-btn"
-                >
-                  展开全部 {Math.min(sortedComments.length, MAX_SHOWN_ROWS)} 条和楼中楼
-                </SketchButton>
-              ) : null}
-            </div>
+                {!expanded && sortedComments.length > COLLAPSED_COUNT ? (
+                  <SketchButton
+                    variant="quiet"
+                    size="sm"
+                    onClick={() => setExpanded(true)}
+                    data-testid="review-comments-expand-btn"
+                  >
+                    展开全部 {Math.min(sortedComments.length, MAX_SHOWN_ROWS)} 条和楼中楼
+                  </SketchButton>
+                ) : null}
+              </div>
+            )}
           </>
             )}
           </>

@@ -1,6 +1,5 @@
 import { useEffect, useId, useState, type FormEvent } from 'react';
 import {
-  deleteAccountSnapshot,
   normalizeCivilDate,
   parseChineseNumber,
   recordAccountSnapshot,
@@ -81,6 +80,35 @@ export function ManualSnapshotForm({
     ? activeSnapshots.find((s) => s.date === normalizedCandidateDay) ?? null
     : null;
 
+  // ±30% slope pre-check against latest valid snapshot to catch accidental extra/missing zero
+  const slopeWarning = (() => {
+    const raw = followersRaw.trim().replace(/,/g, '');
+    if (!raw || activeSnapshots.length === 0) return null;
+    const m = /^(\d+(?:\.\d+)?)\s*(万|w|W|千|k|K)?$/.exec(raw);
+    if (!m) return null;
+    const base = Number(m[1]);
+    if (!Number.isFinite(base) || base <= 0) return null;
+    const mult =
+      m[2] === '万' || m[2] === 'w' || m[2] === 'W'
+        ? 10_000
+        : m[2] === '千' || m[2] === 'k' || m[2] === 'K'
+          ? 1_000
+          : 1;
+    const parsed = Math.round(base * mult);
+    let latest: AccountSnapshotDto | null = null;
+    for (const s of activeSnapshots) {
+      if (s.status !== 'active' || s.followers <= 0) continue;
+      if (!latest || s.date > latest.date || (s.date === latest.date && s.capturedAt > latest.capturedAt)) {
+        latest = s;
+      }
+    }
+    if (!latest || latest.followers <= 0) return null;
+    const pct = ((parsed - latest.followers) / latest.followers) * 100;
+    if (Math.abs(pct) <= 30) return null;
+    const sign = pct > 0 ? '+' : '';
+    return `较上次（${latest.followers.toLocaleString('zh-CN')}）跳变 ${sign}${Math.round(pct)}%，请确认单位无误`;
+  })();
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (saving) return;
@@ -103,11 +131,11 @@ export function ManualSnapshotForm({
         likesRaw: likesRaw.trim() || null,
         worksRaw: worksRaw.trim() || null,
         source: 'manual',
+        replaceSnapshotId:
+          editTarget && editTarget.snapshot.date !== normalizedDate
+            ? editTarget.snapshot.id
+            : null,
       });
-
-      if (editTarget && editTarget.snapshot.date !== normalizedDate) {
-        await deleteAccountSnapshot(editTarget.snapshot.id);
-      }
 
       onCancelEdit();
       setFollowersRaw('');
@@ -177,7 +205,7 @@ export function ManualSnapshotForm({
           ) : null}
           <SketchButton
             type="submit"
-            variant="primaryInk"
+            variant="quiet"
             size="sm"
             disabled={saving}
             data-testid="manual-submit-btn"
@@ -185,6 +213,15 @@ export function ManualSnapshotForm({
             {saving ? '保存中…' : editTarget ? '更新' : '保存'}
           </SketchButton>
         </div>
+
+        {slopeWarning ? (
+          <div
+            style={{ fontSize: '11px', color: 'var(--status-warn, var(--sketch-warning-amber))' }}
+            data-testid="manual-slope-warning"
+          >
+            ⚠ {slopeWarning}
+          </div>
+        ) : null}
 
         {existingSameDay ? (
           <div

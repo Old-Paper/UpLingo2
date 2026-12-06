@@ -1,8 +1,7 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PlatformBindingDto } from '../../api';
 import {
   formatMonthDay,
-  formatUpdateTimeLabel,
   type PlatformTrendSeries,
   type PublishedWorkItem,
 } from '../../domain/followerTrends';
@@ -25,31 +24,59 @@ export interface PlatformCardGridProps {
   works: PublishedWorkItem[];
   bindings: Record<string, PlatformBindingDto>;
   pinnedPlatform: string | null;
+  failedPlatforms?: Set<string>;
   onPinPlatform: (platform: string | null) => void;
   onHoverPlatform: (platform: string | null) => void;
   onHidePlatform: (platform: string) => void;
   onShowAllHidden: () => void;
   onNavigate: (target: NavigationTarget) => void;
   onAfterRefresh?: () => Promise<void>;
+  onBrowserFallback?: () => void;
 }
 
 export function PlatformCardGrid({
   seriesList,
   hiddenPlatforms,
-  todayDay,
+  todayDay: _todayDay,
   periodDays,
   works,
   bindings,
   pinnedPlatform,
+  failedPlatforms,
   onPinPlatform,
   onHoverPlatform,
   onHidePlatform,
   onShowAllHidden,
   onNavigate,
   onAfterRefresh,
+  onBrowserFallback,
 }: PlatformCardGridProps) {
   const [peekPlatform, setPeekPlatform] = useState<string | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const hoverTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+      }
+    };
+  }, []);
+
+  const scheduleHoverPlatform = (platform: string | null) => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    if (platform === null) {
+      onHoverPlatform(null);
+      return;
+    }
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null;
+      onHoverPlatform(platform);
+    }, 180);
+  };
 
   const peekSeries = peekPlatform
     ? seriesList.find((s) => s.platform === peekPlatform) ?? null
@@ -79,10 +106,10 @@ export function PlatformCardGrid({
             series.periodDelta ?? series.rangeGain?.value ?? null;
           const periodPrefix =
             series.periodDelta !== null
-              ? `${periodDays}天 `
+              ? `${periodDays} 天 `
               : series.rangeGain
-                ? `自${formatMonthDay(series.rangeGain.fromDay)} `
-                : `${periodDays}天 `;
+                ? `自 ${formatMonthDay(series.rangeGain.fromDay)} `
+                : `${periodDays} 天 `;
 
           const isSingleAccount = series.accounts.length === 1;
           const singleAcc = isSingleAccount ? series.accounts[0] : null;
@@ -113,8 +140,8 @@ export function PlatformCardGrid({
                 selected={isSelected}
                 interactive
                 className="sketch-platform-card"
-                onMouseEnter={() => onHoverPlatform(series.platform)}
-                onMouseLeave={() => onHoverPlatform(null)}
+                onMouseEnter={() => scheduleHoverPlatform(series.platform)}
+                onMouseLeave={() => scheduleHoverPlatform(null)}
               >
                 <div
                   style={{
@@ -138,7 +165,8 @@ export function PlatformCardGrid({
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: '6px',
-                      minWidth: '24px',
+                      flex: '1 1 auto',
+                      minWidth: 0,
                       minHeight: '26px',
                       overflow: 'hidden',
                     }}
@@ -156,6 +184,7 @@ export function PlatformCardGrid({
                         style={{
                           fontSize: '11.5px',
                           color: 'var(--sketch-ink-muted)',
+                          minWidth: 0,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
@@ -174,17 +203,18 @@ export function PlatformCardGrid({
                       flexShrink: 0,
                     }}
                   >
-                    <span
-                      style={{
-                        fontSize: '11px',
-                        color:
-                          singleAcc?.isLagging
-                            ? 'var(--sketch-warning-amber)'
-                            : 'var(--sketch-ink-muted)',
-                      }}
-                    >
-                      {formatUpdateTimeLabel(series.latestCapturedAt, todayDay)}
-                    </span>
+                    {singleAcc?.isLagging && singleAcc.latestDate ? (
+                      <span
+                        style={{
+                          fontSize: '11px',
+                          color: 'var(--status-warn, var(--sketch-warning-amber))',
+                          whiteSpace: 'nowrap',
+                        }}
+                        data-testid={`platform-lagging-${series.platform}`}
+                      >
+                        {formatMonthDay(singleAcc.latestDate)} 滞后
+                      </span>
+                    ) : null}
                     <button
                       type="button"
                       className="sketch-btn sketch-btn--inline sketch-btn--sm sketch-card-hover-action"
@@ -217,7 +247,7 @@ export function PlatformCardGrid({
                     width: '100%',
                   }}
                 >
-                  <div style={{ fontSize: '21px', fontWeight: 700, lineHeight: 1.18 }}>
+                  <div style={{ fontSize: '21px', fontWeight: 600, lineHeight: 1.18 }}>
                     <TabularNumber value={series.currentFollowers} format="integer" />
                   </div>
 
@@ -312,6 +342,37 @@ export function PlatformCardGrid({
                           还有 {extraCount} 个账号
                         </div>
                       ) : null}
+                    </div>
+                  ) : null}
+
+                  {failedPlatforms?.has(series.platform) && onBrowserFallback ? (
+                    <div
+                      style={{
+                        marginTop: 4,
+                        paddingTop: 6,
+                        borderTop: '1px dashed var(--sketch-ink-faint)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        fontSize: '11px',
+                        color: 'var(--status-warn, var(--sketch-warning-amber))',
+                      }}
+                      data-testid={`platform-gateway-fallback-${series.platform}`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <span>网关拥堵（绑定正常）</span>
+                      <button
+                        type="button"
+                        className="sketch-btn sketch-btn--inline sketch-btn--sm"
+                        style={{ padding: 0, minHeight: 20, fontSize: 11 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onBrowserFallback();
+                        }}
+                      >
+                        改用登录浏览器同步 →
+                      </button>
                     </div>
                   ) : null}
                 </div>

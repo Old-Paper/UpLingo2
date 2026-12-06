@@ -258,7 +258,7 @@ pub fn prune_backups_with_options(
         let day = mtime_utc.with_timezone(&Local).date_naive();
         let within_count = index < max_count;
         let within_calendar =
-            day >= earliest && day <= today && !represented_days.contains(&day);
+            max_days > 0 && day >= earliest && day <= today && !represented_days.contains(&day);
 
         if backup.size <= remaining && (within_count || within_calendar) {
             represented_days.insert(day);

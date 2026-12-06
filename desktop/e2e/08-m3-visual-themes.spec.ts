@@ -1,31 +1,16 @@
 import { mkdirSync, rmSync } from 'node:fs';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
+import {
+  assertAccountsSplitTopAligned,
+  assertBenchmarkControlsSingleRow,
+  assertPageLayoutInvariants,
+  attachConsoleErrorCollector,
+} from './helpers/layoutInvariants';
 import { buildM3FullWorkbenchSeed, installMockBridge } from './helpers/mockHarness';
 
 const SCREENSHOT_DIR = '/tmp/inchwise_m3_3_screenshots';
 
-async function assertCleanLayoutAndImages(page: Page, viewLabel: string): Promise<void> {
-  const overflow = await page.evaluate(() => ({
-    scrollWidth: document.documentElement.scrollWidth,
-    clientWidth: document.documentElement.clientWidth,
-  }));
-  expect(
-    overflow.scrollWidth,
-    `${viewLabel} horizontal overflow (${overflow.scrollWidth} > ${overflow.clientWidth})`,
-  ).toBeLessThanOrEqual(overflow.clientWidth);
-
-  const brokenImgs = await page.locator('img:visible').evaluateAll((imgs) =>
-    imgs
-      .filter((img) => {
-        const el = img as HTMLImageElement;
-        return !el.complete || el.naturalWidth === 0;
-      })
-      .map((img) => (img as HTMLImageElement).src),
-  );
-  expect(brokenImgs, `${viewLabel} has broken visible images`).toEqual([]);
-}
-
-test.describe('E2E 08: M3 Light/Dark visual theme screenshots', () => {
+test.describe('E2E 08: M3 Light/Dark visual theme screenshots & layout invariants', () => {
   test.beforeAll(() => {
     rmSync(SCREENSHOT_DIR, { recursive: true, force: true });
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
@@ -40,6 +25,7 @@ test.describe('E2E 08: M3 Light/Dark visual theme screenshots', () => {
         colorScheme: scheme,
       });
       const page = await ctx.newPage();
+      const collector = attachConsoleErrorCollector(page);
       await installMockBridge(page, {
         ...buildM3FullWorkbenchSeed(),
         themeOverride: 'system',
@@ -68,7 +54,7 @@ test.describe('E2E 08: M3 Light/Dark visual theme screenshots', () => {
         window.scrollTo(0, 0);
       });
       await page.waitForTimeout(200);
-      await assertCleanLayoutAndImages(page, `review_${scheme}`);
+      await assertPageLayoutInvariants(page, `review_${scheme}`, { collector });
       await page.screenshot({
         path: `${SCREENSHOT_DIR}/01_review_page_${scheme}.png`,
       });
@@ -78,12 +64,12 @@ test.describe('E2E 08: M3 Light/Dark visual theme screenshots', () => {
       await page.getByTestId('schedule-page').waitFor({ state: 'visible' });
       await page.getByTestId('schedule-calendar-grid').waitFor({ state: 'visible' });
       await page.waitForTimeout(200);
-      await assertCleanLayoutAndImages(page, `schedule_${scheme}`);
+      await assertPageLayoutInvariants(page, `schedule_${scheme}`, { collector });
       await page.screenshot({
         path: `${SCREENSHOT_DIR}/02_schedule_page_${scheme}.png`,
       });
 
-      // 3. Benchmark Page (quick link + video player + timestamp pills + notes)
+      // 3. Benchmark Page (quick link + video player + single-row controls + timestamp pills + notes)
       await page.getByTestId('nav-item-benchmarks').click();
       await page.getByTestId('benchmark-page').waitFor({ state: 'visible' });
       await page.getByTestId('benchmark-video-player').waitFor({ state: 'visible' });
@@ -100,7 +86,8 @@ test.describe('E2E 08: M3 Light/Dark visual theme screenshots', () => {
         window.scrollTo(0, 0);
       });
       await page.waitForTimeout(200);
-      await assertCleanLayoutAndImages(page, `benchmark_${scheme}`);
+      await assertPageLayoutInvariants(page, `benchmark_${scheme}`, { collector });
+      await assertBenchmarkControlsSingleRow(page, `benchmark_${scheme}`);
       await page.screenshot({
         path: `${SCREENSHOT_DIR}/03_benchmark_page_${scheme}.png`,
       });
@@ -108,10 +95,11 @@ test.describe('E2E 08: M3 Light/Dark visual theme screenshots', () => {
       // 4. Accounts + Sidecar Panel (6-platform matrix, works covers, expanded SidecarGuideCard)
       await page.getByTestId('nav-item-accounts').click();
       await page.getByTestId('account-detail-header').waitFor({ state: 'visible' });
+      await assertAccountsSplitTopAligned(page, `accounts_sidecar_${scheme}`);
       await page.getByTestId('accounts-toggle-sidecar-btn').click();
       await page.getByTestId('sidecar-guide-card').waitFor({ state: 'visible' });
       await page.waitForTimeout(200);
-      await assertCleanLayoutAndImages(page, `accounts_sidecar_${scheme}`);
+      await assertPageLayoutInvariants(page, `accounts_sidecar_${scheme}`, { collector });
       await page.screenshot({
         path: `${SCREENSHOT_DIR}/04_accounts_sidecar_${scheme}.png`,
       });

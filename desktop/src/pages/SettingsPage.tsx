@@ -40,7 +40,8 @@ export function SettingsPage() {
   return (
     <section
       aria-labelledby="settings-page-title"
-      style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
+      className="sketch-settings-container"
+      style={{ display: 'flex', flexDirection: 'column', gap: '16px', maxWidth: '820px' }}
     >
       <header className="sketch-page-header">
         <div>
@@ -50,7 +51,12 @@ export function SettingsPage() {
         </div>
       </header>
 
-      <div className="sketch-chip-row" role="tablist" aria-label="设置分组">
+      <div
+        className="sketch-segmented-group"
+        role="tablist"
+        aria-label="设置分组"
+        style={{ alignSelf: 'flex-start' }}
+      >
         {SECTION_TABS.map((sec, idx) => {
           const selected = settingsSection === sec.id;
           return (
@@ -62,7 +68,7 @@ export function SettingsPage() {
               id={`${tabIdPrefix}-tab-${sec.id}`}
               type="button"
               role="tab"
-              className="sketch-chip"
+              className="sketch-segmented-btn"
               aria-selected={selected}
               tabIndex={selected ? 0 : -1}
               onClick={() => navigateTo({ tab: 'settings', settingsSection: sec.id })}

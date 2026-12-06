@@ -6,11 +6,39 @@ use super::numeric::format_iso_utc_seconds;
 use super::{StateError, WorkspacePaths};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+const AUTOSAVE_BACKUP_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+fn is_throttled_autosave_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "save_work_review" | "update_benchmark_video" | "update_publish_schedule"
+    )
+}
+
+fn should_create_backup_now(paths: &WorkspacePaths, reason: &str) -> bool {
+    static LAST_BACKUP_AT: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    let map_mutex = LAST_BACKUP_AT.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(mut guard) = map_mutex.lock() {
+        if is_throttled_autosave_reason(reason) {
+            if let Some(prev) = guard.get(&paths.root_dir) {
+                if now.saturating_duration_since(*prev) < AUTOSAVE_BACKUP_MIN_INTERVAL {
+                    return false;
+                }
+            }
+        }
+        guard.insert(paths.root_dir.clone(), now);
+    }
+    true
+}
 
 pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), StateError> {
     std::fs::create_dir_all(dir).map_err(|err| {
@@ -49,14 +77,14 @@ pub(crate) fn set_file_0600(path: &Path) -> Result<(), StateError> {
 }
 
 #[cfg(unix)]
-fn fsync_dir(dir: &Path) {
+pub(crate) fn fsync_dir(dir: &Path) {
     if let Ok(file) = std::fs::File::open(dir) {
         let _ = file.sync_all();
     }
 }
 
 #[cfg(not(unix))]
-fn fsync_dir(_dir: &Path) {}
+pub(crate) fn fsync_dir(_dir: &Path) {}
 
 pub(crate) fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -168,53 +196,12 @@ pub(crate) fn atomic_write_bytes(
     Ok(())
 }
 
-pub(crate) fn has_event(paths: &WorkspacePaths, id: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(&paths.events_file) else {
-        return false;
-    };
-    text.lines().any(|line| {
-        serde_json::from_str::<Value>(line)
-            .ok()
-            .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(|s| s == id))
-            .unwrap_or(false)
-    })
-}
-
-pub(crate) fn has_receipt(
-    paths: &WorkspacePaths,
-    id: Option<&str>,
-    idempotency_key: Option<&str>,
-) -> bool {
-    let Ok(text) = std::fs::read_to_string(&paths.receipts_file) else {
-        return false;
-    };
-    for line in text.lines() {
-        let Ok(obj) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if let Some(target_id) = id {
-            if obj.get("id").and_then(|v| v.as_str()) == Some(target_id) {
-                return true;
-            }
-        }
-        if let Some(target_key) = idempotency_key {
-            if !target_key.is_empty()
-                && obj.get("idempotencyKey").and_then(|v| v.as_str()) == Some(target_key)
-            {
-                return true;
-            }
-        }
+fn append_ndjson_bytes(path: &Path, tmp_prefix: &str, bytes: &[u8]) -> Result<(), StateError> {
+    if bytes.is_empty() {
+        return Ok(());
     }
-    false
-}
-
-fn append_ndjson_line(path: &Path, tmp_prefix: &str, record: &Value) -> Result<(), StateError> {
-    let mut line = serde_json::to_vec(record)
-        .map_err(|err| StateError::Io(format!("unable to serialize NDJSON record: {err}")))?;
-    line.push(b'\n');
-
     if !path.exists() {
-        atomic_write_bytes(path, tmp_prefix, &line)?;
+        atomic_write_bytes(path, tmp_prefix, bytes)?;
     } else {
         let mut file = OpenOptions::new().append(true).open(path).map_err(|err| {
             StateError::Io(format!(
@@ -222,7 +209,7 @@ fn append_ndjson_line(path: &Path, tmp_prefix: &str, record: &Value) -> Result<(
                 path.display()
             ))
         })?;
-        file.write_all(&line).map_err(|err| {
+        file.write_all(bytes).map_err(|err| {
             StateError::Io(format!(
                 "unable to append to '{}': {err}",
                 path.display()
@@ -234,6 +221,13 @@ fn append_ndjson_line(path: &Path, tmp_prefix: &str, record: &Value) -> Result<(
         set_file_0600(path)?;
     }
     Ok(())
+}
+
+fn append_ndjson_line(path: &Path, tmp_prefix: &str, record: &Value) -> Result<(), StateError> {
+    let mut line = serde_json::to_vec(record)
+        .map_err(|err| StateError::Io(format!("unable to serialize NDJSON record: {err}")))?;
+    line.push(b'\n');
+    append_ndjson_bytes(path, tmp_prefix, &line)
 }
 
 pub(crate) fn append_event(paths: &WorkspacePaths, event: &Value) -> Result<(), StateError> {
@@ -289,21 +283,96 @@ pub(crate) fn append_pending_records(
     paths: &WorkspacePaths,
     records: &[Value],
 ) -> Result<(), StateError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+
+    // Load existing event/receipt identifiers once in O(E) and batch all new NDJSON records into
+    // at most 1 write + 1 fsync per file (previously O(P * E) disk reads and O(P) fsyncs).
+    let mut existing_event_ids: Option<std::collections::HashSet<String>> = None;
+    let mut existing_receipts: Option<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> = None;
+    let mut event_batch: Vec<u8> = Vec::new();
+    let mut receipt_batch: Vec<u8> = Vec::new();
+
     for record in records {
         if let Some(event) = record.get("event").filter(|v| v.is_object()) {
             if let Some(event_id) = event.get("id").and_then(|v| v.as_str()) {
-                if !has_event(paths, event_id) {
-                    append_event(paths, event)?;
+                let ids = existing_event_ids.get_or_insert_with(|| {
+                    let mut set = std::collections::HashSet::new();
+                    if let Ok(text) = std::fs::read_to_string(&paths.events_file) {
+                        for line in text.lines() {
+                            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                                if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                                    set.insert(id.to_string());
+                                }
+                            }
+                        }
+                    }
+                    set
+                });
+                if ids.insert(event_id.to_string()) {
+                    serde_json::to_writer(&mut event_batch, event).map_err(|err| {
+                        StateError::Io(format!("unable to serialize NDJSON record: {err}"))
+                    })?;
+                    event_batch.push(b'\n');
                 }
             }
         }
         if let Some(receipt) = record.get("receipt").filter(|v| v.is_object()) {
             let r_id = receipt.get("id").and_then(|v| v.as_str());
-            let idem = receipt.get("idempotencyKey").and_then(|v| v.as_str());
-            if !has_receipt(paths, r_id, idem) {
-                append_receipt(paths, receipt)?;
+            let idem = receipt
+                .get("idempotencyKey")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let (r_ids, r_keys) = existing_receipts.get_or_insert_with(|| {
+                let mut ids = std::collections::HashSet::new();
+                let mut keys = std::collections::HashSet::new();
+                if let Ok(text) = std::fs::read_to_string(&paths.receipts_file) {
+                    for line in text.lines() {
+                        if let Ok(obj) = serde_json::from_str::<Value>(line) {
+                            if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                                ids.insert(id.to_string());
+                            }
+                            if let Some(k) = obj
+                                .get("idempotencyKey")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                keys.insert(k.to_string());
+                            }
+                        }
+                    }
+                }
+                (ids, keys)
+            });
+            let already_seen = r_id.is_some_and(|id| r_ids.contains(id))
+                || idem.is_some_and(|k| r_keys.contains(k));
+            if !already_seen {
+                serde_json::to_writer(&mut receipt_batch, receipt).map_err(|err| {
+                    StateError::Io(format!("unable to serialize NDJSON record: {err}"))
+                })?;
+                receipt_batch.push(b'\n');
+                if let Some(id) = r_id {
+                    r_ids.insert(id.to_string());
+                }
+                if let Some(k) = idem {
+                    r_keys.insert(k.to_string());
+                }
             }
         }
+    }
+
+    if !event_batch.is_empty() {
+        append_ndjson_bytes(&paths.events_file, ".events-", &event_batch)?;
+    }
+    if !receipt_batch.is_empty() {
+        if let Some(parent) = paths.receipts_file.parent() {
+            ensure_dir_0700(parent)?;
+        }
+        append_ndjson_bytes(&paths.receipts_file, ".receipts-", &receipt_batch)?;
     }
     Ok(())
 }
@@ -474,13 +543,19 @@ pub(crate) fn persist_state(
     next_state.snapshot.revision = revision;
     next_state.snapshot.hash = after_hash.clone();
 
-    let mut data = serde_json::to_vec_pretty(&Value::Object(next_state.raw.clone()))
+    let mut data = serde_json::to_vec_pretty(&next_state.raw)
         .map_err(|err| StateError::Io(format!("unable to serialize state JSON: {err}")))?;
     data.push(b'\n');
 
-    if args.recovery_base_hash.is_none() && paths.state_file.exists() {
+    let did_create_backup = if args.recovery_base_hash.is_none()
+        && paths.state_file.exists()
+        && should_create_backup_now(paths, args.reason)
+    {
         let _ = create_backup(paths)?;
-    }
+        true
+    } else {
+        false
+    };
 
     let event = json!({
         "id": format!("native-event:{}", Uuid::new_v4().hyphenated()),
@@ -553,12 +628,40 @@ pub(crate) fn persist_state(
         }
     }
 
-    let _ = prune_backups(paths);
+    if did_create_backup {
+        let _ = prune_backups(paths);
+    }
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn autosave_backup_throttling_limits_rapid_saves_for_same_workspace() {
+        let dir = tempdir().unwrap();
+        let paths = WorkspacePaths::new(dir.path());
+
+        assert!(is_throttled_autosave_reason("save_work_review"));
+        assert!(is_throttled_autosave_reason("update_benchmark_video"));
+        assert!(is_throttled_autosave_reason("update_publish_schedule"));
+        assert!(!is_throttled_autosave_reason("create_account"));
+
+        // First autosave for this root creates a backup, immediate repeat is throttled
+        assert!(should_create_backup_now(&paths, "save_work_review"));
+        assert!(!should_create_backup_now(&paths, "save_work_review"));
+        assert!(!should_create_backup_now(&paths, "update_publish_schedule"));
+
+        // Non-throttled structural mutation always takes a backup
+        assert!(should_create_backup_now(&paths, "create_account"));
+    }
+}
+
+// [FORK-FIX]: Windows file operations can be blocked briefly by scanners and readers.
+#[cfg(all(test, windows))]
+mod windows_file_tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};

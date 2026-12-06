@@ -8,6 +8,8 @@ export * from './DeltaBadge';
 export * from './LineArtEmptyState';
 export * from './PlatformLogo';
 export * from './CreatorAvatar';
+export * from './CachedMediaImage';
+export * from './QrCodeSvg';
 export * from './NavGlyphTile';
 export * from './KeySetupPrompt';
 export * from './SplitPaneResizer';

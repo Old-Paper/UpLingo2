@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildLoginPages, loadBuiltInPlatformRules } from './platform-rules.mjs';
 
 export const SIDECAR_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -22,16 +23,7 @@ export const CN_TO_SLUG = Object.fromEntries(Object.entries(SLUG_TO_CN).map(([sl
 
 export const ALL_PLATFORMS = ['bilibili', 'xhs', 'douyin', 'channels', 'youtube', 'x', 'instagram', 'tiktok'];
 
-export const LOGIN_PAGES = {
-  bilibili: 'https://member.bilibili.com/platform/upload/video/frame',
-  xhs: 'https://creator.xiaohongshu.com/publish/publish?source=official&target=video',
-  douyin: 'https://creator.douyin.com/creator-micro/content/upload',
-  channels: 'https://channels.weixin.qq.com/platform/post/create',
-  youtube: 'https://studio.youtube.com/',
-  x: 'https://x.com/home',
-  instagram: 'https://www.instagram.com/',
-  tiktok: 'https://www.tiktok.com/tiktokstudio',
-};
+export const LOGIN_PAGES = buildLoginPages(loadBuiltInPlatformRules());
 
 export function expandHome(p, opts = {}) {
   if (!p) return '';
@@ -62,6 +54,21 @@ export function supportDefault(supportRoot, opts = {}) {
       ? (env.APPDATA || pathMod.join(env.USERPROFILE || homedir, 'AppData', 'Roaming'))
       : '~/Library/Application Support');
   return expandHome(raw, { platform, homedir });
+}
+
+export function defaultSidecarDataDir({ env = process.env, platform = process.platform, rootOverride, config } = {}) {
+  const pathMod = platform === 'win32' ? path.win32 : path;
+  const dbEnv = String(env.SIDECAR_DB || '').trim();
+  if (dbEnv && dbEnv !== ':memory:') {
+    return pathMod.dirname(pathMod.resolve(dbEnv));
+  }
+  if (rootOverride) {
+    return pathMod.join(pathMod.resolve(rootOverride), 'sidecar', 'data');
+  }
+  if (config?.inchwiseRoot) {
+    return pathMod.join(pathMod.resolve(config.inchwiseRoot), 'sidecar', 'data');
+  }
+  return pathMod.join(supportDefault(undefined, { platform, env }), 'Inchwise', 'sidecar', 'data');
 }
 
 const MACOS_DEFAULT_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';

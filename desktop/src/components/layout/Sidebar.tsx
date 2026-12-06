@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { useMemo, type CSSProperties } from 'react';
 import { formatPrimaryShortcut } from '../../domain/shortcuts';
 import { useNavigation } from '../../state/navigation';
 import {
@@ -6,6 +6,7 @@ import {
   useUiPreferences,
   type NavTab,
 } from '../../state/preferences';
+import { useWorkspace } from '../../state/workspace';
 import { NavGlyphTile, SplitPaneResizer } from '../sketchbook';
 
 interface NavEntry {
@@ -35,8 +36,21 @@ export interface SidebarProps {
 }
 
 export function Sidebar({ macOverlay = false }: SidebarProps) {
-  const { activeTab, navigateTo, openCommandPalette } = useNavigation();
+  const { activeTab, globalBrand, setGlobalBrand, navigateTo, openCommandPalette } =
+    useNavigation();
+  const { snapshot } = useWorkspace();
   const { preferences, updatePreferences } = useUiPreferences();
+
+  const availableBrands = useMemo(() => {
+    const set = new Set<string>();
+    for (const acc of snapshot?.accounts ?? []) {
+      const b = acc.brand.trim();
+      if (b) set.add(b);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [snapshot?.accounts]);
+  const effectiveGlobalBrand =
+    globalBrand && availableBrands.includes(globalBrand) ? globalBrand : null;
 
   const collapsed = preferences.sidebarCollapsed;
   const activePrimaryIndex = PRIMARY_NAV_ITEMS.findIndex((i) => i.tab === activeTab);
@@ -194,6 +208,25 @@ export function Sidebar({ macOverlay = false }: SidebarProps) {
             ) : null}
           </button>
         </div>
+
+        {!collapsed && availableBrands.length >= 2 ? (
+          <div className="sketch-sidebar-brand-wrap" data-testid="sidebar-brand-switcher-wrap">
+            <select
+              className="sketch-select sketch-sidebar-brand-select"
+              aria-label="全局品牌切换"
+              value={effectiveGlobalBrand ?? ''}
+              onChange={(e) => setGlobalBrand(e.target.value || null)}
+              data-testid="sidebar-brand-switcher"
+            >
+              <option value="">全部品牌</option>
+              {availableBrands.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
 
         <nav aria-label="主导航">
           <ul

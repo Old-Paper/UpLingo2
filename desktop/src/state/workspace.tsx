@@ -11,11 +11,14 @@ import {
 import {
   getSafeDataDir,
   getWorkspaceSnapshot,
+  isDemoBridgeActive,
   isTauriRuntime,
+  setDemoBridge,
   subscribeStateUpdated,
   type SafeDataDirDto,
   type WorkspaceSnapshotDto,
 } from '../api';
+import { createDemoShowcaseBridge } from '../domain/demoShowcaseSeed';
 
 export interface WorkspaceContextValue {
   snapshot: WorkspaceSnapshotDto | null;
@@ -23,7 +26,10 @@ export interface WorkspaceContextValue {
   loading: boolean;
   error: string | null;
   isTauri: boolean;
+  isDemoMode: boolean;
   refreshSnapshot: () => Promise<void>;
+  enterDemoMode: () => Promise<void>;
+  exitDemoMode: () => Promise<void>;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -33,8 +39,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [safeDataDir, setSafeDataDir] = useState<SafeDataDirDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [isDemoMode, setIsDemoMode] = useState<boolean>(() => isDemoBridgeActive());
+  const [bridgeEpoch, setBridgeEpoch] = useState(0);
   const generationRef = useRef(0);
+  const demoSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const demoOwnedRef = useRef(false);
   const inTauri = isTauriRuntime();
 
   const refreshSnapshot = useCallback(async () => {
@@ -68,10 +78,40 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const enterDemoMode = useCallback(async () => {
+    const seq = ++demoSeqRef.current;
+    const demoBridge = await createDemoShowcaseBridge();
+    if (!mountedRef.current || seq !== demoSeqRef.current) return;
+    setDemoBridge(demoBridge);
+    demoOwnedRef.current = true;
+    setIsDemoMode(true);
+    setBridgeEpoch((prev) => prev + 1);
+    await refreshSnapshot();
+  }, [refreshSnapshot]);
+
+  const exitDemoMode = useCallback(async () => {
+    demoSeqRef.current += 1;
+    setDemoBridge(null);
+    demoOwnedRef.current = false;
+    setIsDemoMode(false);
+    setBridgeEpoch((prev) => prev + 1);
+    await refreshSnapshot();
+  }, [refreshSnapshot]);
+
   useEffect(() => {
     mountedRef.current = true;
     void refreshSnapshot();
+    return () => {
+      mountedRef.current = false;
+      generationRef.current += 1;
+      if (demoOwnedRef.current) {
+        demoOwnedRef.current = false;
+        setDemoBridge(null);
+      }
+    };
+  }, [refreshSnapshot]);
 
+  useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     void subscribeStateUpdated(() => {
@@ -88,11 +128,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
     return () => {
       cancelled = true;
-      mountedRef.current = false;
-      generationRef.current += 1;
       unlisten?.();
     };
-  }, [refreshSnapshot]);
+  }, [refreshSnapshot, bridgeEpoch]);
 
   const value = useMemo<WorkspaceContextValue>(
     () => ({
@@ -101,9 +139,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       loading,
       error,
       isTauri: inTauri,
+      isDemoMode,
       refreshSnapshot,
+      enterDemoMode,
+      exitDemoMode,
     }),
-    [snapshot, safeDataDir, loading, error, inTauri, refreshSnapshot],
+    [
+      snapshot,
+      safeDataDir,
+      loading,
+      error,
+      inTauri,
+      isDemoMode,
+      refreshSnapshot,
+      enterDemoMode,
+      exitDemoMode,
+    ],
   );
 
   return (
@@ -117,4 +168,8 @@ export function useWorkspace(): WorkspaceContextValue {
     throw new Error('useWorkspace must be used inside WorkspaceProvider');
   }
   return ctx;
+}
+
+export function useOptionalWorkspace(): WorkspaceContextValue | null {
+  return useContext(WorkspaceContext);
 }

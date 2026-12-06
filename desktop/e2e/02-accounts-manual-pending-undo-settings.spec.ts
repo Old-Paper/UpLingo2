@@ -91,7 +91,8 @@ test.describe('E2E 02: Accounts, connect modal, manual snapshots, pending confli
     await page.getByTestId('manual-submit-btn').click();
     await expect(page.getByTestId(`snapshot-row-${today}`)).toContainText('12,000');
 
-    // 4. Delete newly created account and undo with Meta+z / Control+z
+    // 4. Delete newly created account via overflow menu and undo with Meta+z / Control+z
+    await page.getByTestId('account-more-menu-btn').click();
     await page.getByTestId('account-delete-btn').click();
     await page.getByTestId('account-confirm-delete-btn').click();
     const undoToast = page.getByTestId('account-undo-toast');

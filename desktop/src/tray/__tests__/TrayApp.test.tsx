@@ -7,6 +7,11 @@ import {
   TAURI_EVENTS,
   resetDefaultMockBridge,
 } from '../../api';
+import {
+  InMemorySidecarMock,
+  resetSidecarMock,
+  setSidecarMockOverride,
+} from '../../api/sidecar';
 import { getLocalTodayDay, addDaysToCivilDay } from '../../domain/followerTrends';
 import { PREFERENCE_KEYS } from '../../state/preferences';
 import { WorkspaceProvider } from '../../state/workspace';
@@ -71,6 +76,7 @@ describe('TrayCard (FI-13) TrayApp, TraySparkline & Cross-Window Integration', (
     applyBackendSystemTheme(null);
     delete window.__INCHWISE_MOCK_BRIDGE__;
     resetDefaultMockBridge();
+    resetSidecarMock();
     vi.mocked(tauriCore.isTauri).mockReturnValue(false);
     vi.mocked(tauriEvent.listen).mockResolvedValue(() => {});
   });
@@ -393,5 +399,154 @@ describe('TrayCard (FI-13) TrayApp, TraySparkline & Cross-Window Integration', (
     });
     const shellAfterEvent = container.querySelector('.tray-shell--open');
     expect(shellAfterEvent).toBe(shellAfterFocus);
+  });
+
+  it('shows brand-filtered today schedule bar from reconciledSchedules and navigates main window to Schedule tab via tray://navigate', async () => {
+    const bridge = new InMemoryDesktopBridge();
+    await seedMultiBrandBridge(bridge);
+    const today = getLocalTodayDay();
+
+    await bridge.invoke('create_publish_schedule', {
+      input: {
+        title: '今日重点实测排期',
+        brand: '品牌甲',
+        platforms: ['B站', '小红书'],
+        scheduledDay: today,
+        status: '已排期',
+      },
+    });
+    window.__INCHWISE_MOCK_BRIDGE__ = bridge;
+
+    render(
+      <WorkspaceProvider>
+        <TrayApp />
+      </WorkspaceProvider>,
+    );
+
+    const scheduleBar = await screen.findByTestId('tray-today-schedule-bar');
+    expect(scheduleBar).toHaveTextContent('今日排期 · 1');
+    expect(scheduleBar).toHaveTextContent('今日重点实测排期');
+
+    // Switching to 品牌乙 hides 品牌甲's schedule bar
+    fireEvent.click(screen.getByTestId('tray-brand-filter-品牌乙'));
+    expect(screen.queryByTestId('tray-today-schedule-bar')).not.toBeInTheDocument();
+
+    // Switching to 品牌甲 shows it and clicking invokes open_tab_from_tray('schedule')
+    fireEvent.click(screen.getByTestId('tray-brand-filter-品牌甲'));
+    fireEvent.click(screen.getByTestId('tray-today-schedule-bar'));
+
+    await waitFor(() => {
+      expect(bridge.trayInvocations.openTabFromTrayHistory).toEqual([
+        { tab: 'schedule', brand: '品牌甲', day: today },
+      ]);
+    });
+  });
+
+  it('switches main window to Schedule tab when receiving tray://navigate event and clears stale brand filter when brand is null', async () => {
+    const bridge = new InMemoryDesktopBridge();
+    await seedMultiBrandBridge(bridge);
+    const today = getLocalTodayDay();
+    window.__INCHWISE_MOCK_BRIDGE__ = bridge;
+    localStorage.setItem(PREFERENCE_KEYS.onboardingCompleted, 'true');
+    localStorage.setItem('inchwise.ui.scheduleBrand', '品牌乙');
+
+    render(<App />);
+    await screen.findByTestId('runtime-status');
+
+    act(() => {
+      bridge.emit(TAURI_EVENTS.TRAY_NAVIGATE, {
+        tab: 'schedule',
+        brand: null,
+        day: today,
+      });
+    });
+
+    expect(await screen.findByTestId('schedule-page')).toBeInTheDocument();
+    await waitFor(() => {
+      expect((screen.getByTestId('schedule-brand-filter') as HTMLSelectElement).value).toBe('');
+    });
+    expect(localStorage.getItem('inchwise.ui.scheduleBrand')).toBeNull();
+  });
+
+  it('falls back to sidecar browser refresh when gateway is unconfigured but enabled accounts exist', async () => {
+    const bridge = new InMemoryDesktopBridge();
+    await bridge.invoke('create_account', {
+      input: { brand: '免密品牌', platform: '视频号', displayName: '免密视频号' },
+    });
+    window.__INCHWISE_MOCK_BRIDGE__ = bridge;
+
+    const mockSidecar = new InMemorySidecarMock();
+    const collectSpy = vi.spyOn(mockSidecar, 'collect');
+    setSidecarMockOverride(mockSidecar);
+
+    render(
+      <WorkspaceProvider>
+        <TrayApp />
+      </WorkspaceProvider>,
+    );
+
+    const refreshBtn = await screen.findByTestId('tray-refresh-btn');
+    expect(refreshBtn).not.toBeDisabled();
+    expect(refreshBtn).toHaveTextContent('免密刷新');
+
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(collectSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByTestId('tray-update-time')).toHaveTextContent('采集完成');
+  });
+
+  it('displays Golden 2h Radar strip in tray card when <48h new work beats baseline peers', async () => {
+    const bridge = new InMemoryDesktopBridge();
+    const acc = (await bridge.invoke('create_account', {
+      input: { brand: '赛马号', platform: 'B站', displayName: '托盘赛马' },
+    })) as { id: string };
+    const today = getLocalTodayDay();
+    await bridge.invoke('record_account_snapshot', {
+      input: { accountId: acc.id, date: today, followers: 9500 },
+    });
+    bridge.seedFollowerWorks(acc.id, [
+      {
+        id: 'tray-fresh-1',
+        title: '托盘新片实测',
+        url: null,
+        publishedAt: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+        fetchedAt: new Date().toISOString(),
+        views: 8000,
+        likes: 650,
+        comments: 40,
+        shares: 25,
+        collects: 140,
+        previousValues: null,
+        pageIndex: 0,
+        coverUrl: null,
+      },
+      ...[500, 700, 900, 1100].map((v, idx) => ({
+        id: `tray-hist-${idx}`,
+        title: `历史${idx}`,
+        url: null,
+        publishedAt: `${addDaysToCivilDay(today, -3 - idx)}T10:00:00Z`,
+        fetchedAt: `${addDaysToCivilDay(today, -3 - idx)}T10:00:00Z`,
+        views: v,
+        likes: 20,
+        comments: 2,
+        shares: 1,
+        collects: 5,
+        previousValues: null,
+        pageIndex: 0,
+        coverUrl: null,
+      })),
+    ]);
+    window.__INCHWISE_MOCK_BRIDGE__ = bridge;
+
+    render(
+      <WorkspaceProvider>
+        <TrayApp />
+      </WorkspaceProvider>,
+    );
+
+    const radar = await screen.findByTestId('tray-golden-radar');
+    expect(radar).toHaveTextContent('P100');
+    expect(radar).toHaveAttribute('title', expect.stringContaining('双高爆发期'));
   });
 });

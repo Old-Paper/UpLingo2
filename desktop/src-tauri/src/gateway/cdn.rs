@@ -221,47 +221,54 @@ pub fn is_likely_wechat_video_stream_url(url: &Url) -> bool {
     false
 }
 
-/// Appends WeChat token query parameter (`token=...`) idempotently without colliding with other query params.
+/// Appends WeChat token query parameter (`token=...`) idempotently without colliding with other
+/// query params or corrupting `#fragment` suffixes.
 pub fn append_wechat_token(base: &str, token: Option<&str>) -> String {
     let Some(raw_token) = token.map(str::trim).filter(|s| !s.is_empty()) else {
         return base.to_string();
     };
+    let (without_frag, frag) = match base.find('#') {
+        Some(idx) => (&base[..idx], Some(&base[idx..])),
+        None => (base, None),
+    };
+    let cleaned_token = raw_token.trim_start_matches(['&', '?']);
+    if cleaned_token.is_empty() {
+        return base.to_string();
+    }
     if let Ok(parsed) = Url::parse(base) {
-        if parsed
-            .query_pairs()
-            .any(|(k, _)| k.eq_ignore_ascii_case("token"))
+        if parsed.query_pairs().any(|(k, _)| {
+            k.eq_ignore_ascii_case("token")
+                || cleaned_token
+                    .split_once('=')
+                    .is_some_and(|(tk, _)| !tk.is_empty() && k.eq_ignore_ascii_case(tk))
+        }) {
+            return base.to_string();
+        }
+    } else {
+        let lower = without_frag.to_ascii_lowercase();
+        let key = cleaned_token
+            .split_once('=')
+            .map(|(tk, _)| tk.to_ascii_lowercase())
+            .filter(|tk| !tk.is_empty())
+            .unwrap_or_else(|| "token".to_string());
+        if lower.contains(&format!("?{key}="))
+            || lower.contains(&format!("&{key}="))
+            || without_frag.contains(cleaned_token)
         {
             return base.to_string();
         }
-    } else if base.to_ascii_lowercase().contains("?token=")
-        || base.to_ascii_lowercase().contains("&token=")
-    {
+    }
+    if cleaned_token.contains('=') && without_frag.contains(cleaned_token) {
         return base.to_string();
     }
 
-    let has_query = base.contains('?');
-    if let Some(stripped) = raw_token.strip_prefix('&') {
-        return if has_query {
-            format!("{base}&{stripped}")
-        } else {
-            format!("{base}?{stripped}")
-        };
+    let sep = if without_frag.contains('?') { "&" } else { "?" };
+    let suffix = frag.unwrap_or("");
+    if cleaned_token.contains('=') {
+        format!("{without_frag}{sep}{cleaned_token}{suffix}")
+    } else {
+        format!("{without_frag}{sep}token={cleaned_token}{suffix}")
     }
-    if let Some(stripped) = raw_token.strip_prefix('?') {
-        return if has_query {
-            format!("{base}&{stripped}")
-        } else {
-            format!("{base}?{stripped}")
-        };
-    }
-    if raw_token.contains('=') {
-        return format!("{base}{}{}", if has_query { "&" } else { "?" }, raw_token);
-    }
-    format!(
-        "{base}{}token={}",
-        if has_query { "&" } else { "?" },
-        raw_token
-    )
 }
 
 pub fn extract_video_stream_urls(platform: Platform, root_data: &Value) -> Vec<Url> {

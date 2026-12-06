@@ -1,14 +1,21 @@
 import { expect, test } from '@playwright/test';
 import { installMockBridge } from './helpers/mockHarness';
 
-test.describe('E2E 01: First-launch 2-step BYOK onboarding & in-place setup', () => {
-  test('skips initially, reopens via goto-configure-key, tests Monid & AI, completes and stays dismissed across reload', async ({
+test.describe('E2E 01: Non-blocking cold launch & on-demand 2-step BYOK onboarding', () => {
+  test('starts without blocking modal, opens via goto-configure-key, tests skip, Monid & AI, completes and stays dismissed across reload', async ({
     page,
   }) => {
     await installMockBridge(page, { onboardingCompleted: false });
     await page.goto('/');
 
     const dialog = page.getByTestId('byok-wizard-dialog');
+    // Non-blocking cold start: main workspace is immediately accessible without a blocking modal
+    await expect(dialog).not.toHaveAttribute('open', '');
+
+    // Today empty state shows calm in-place "去配置密钥…"
+    const gotoBtn = page.getByTestId('goto-configure-key');
+    await expect(gotoBtn).toBeVisible();
+    await gotoBtn.click();
     await expect(dialog).toHaveAttribute('open', '');
 
     // Option "暂不配密钥" -> "直接进入工作区"
@@ -16,9 +23,7 @@ test.describe('E2E 01: First-launch 2-step BYOK onboarding & in-place setup', ()
     await page.getByTestId('wizard-skip-gateway-finish').click();
     await expect(dialog).not.toHaveAttribute('open', '');
 
-    // Today empty state shows in-place "去配置密钥…"
-    const gotoBtn = page.getByTestId('goto-configure-key');
-    await expect(gotoBtn).toBeVisible();
+    // Reopen via goto-configure-key and configure Monid + AI
     await gotoBtn.click();
     await expect(dialog).toHaveAttribute('open', '');
 

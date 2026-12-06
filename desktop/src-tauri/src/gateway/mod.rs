@@ -480,6 +480,27 @@ impl fmt::Debug for GatewayRouter {
     }
 }
 
+macro_rules! route_rpc {
+    ($self:expr, |$gw:ident| $call:expr) => {{
+        let (primary, backup) = $self.route_plan()?;
+        match {
+            let $gw = primary.as_ref();
+            $call.await
+        } {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if !err.is_ambiguous_charge() && err.is_safe_to_fallback() {
+                    if let Some(backup_gw) = backup {
+                        let $gw = backup_gw.as_ref();
+                        return $call.await;
+                    }
+                }
+                Err(err)
+            }
+        }
+    }};
+}
+
 impl GatewayRouter {
     pub fn new(
         preference: DataSourcePreference,
@@ -533,6 +554,32 @@ impl GatewayRouter {
 
     pub fn youtube_rss_base_url(&self) -> Option<&str> {
         self.youtube_rss_base_url.as_deref()
+    }
+
+    pub fn is_golden_probe_allowed(&self) -> bool {
+        let has_gateway = self.monid_override.is_some()
+            || self.tikhub_override.is_some()
+            || self.route_plan().is_ok();
+        if !has_gateway {
+            return false;
+        }
+        if let Some(ref ledger) = self.budget_ledger {
+            let allow_monid_bypass = self.preference() != DataSourcePreference::TikHub
+                && (self.monid_override.is_some()
+                    || matches!(self.resolve_monid_gateway(), Ok(Some(_))));
+            if !allow_monid_bypass {
+                match ledger.monthly_usage(chrono::Local::now()) {
+                    Ok((used, limit))
+                        if limit > 0 && used.saturating_mul(10) >= limit.saturating_mul(9) =>
+                    {
+                        return false;
+                    }
+                    Err(_) => return false,
+                    _ => {}
+                }
+            }
+        }
+        true
     }
 
     pub fn preference(&self) -> DataSourcePreference {
@@ -628,18 +675,7 @@ impl GatewayRouter {
         keyword: &str,
         cursor: Option<&WorksCursor>,
     ) -> Result<Vec<GatewayCandidate>, GatewayError> {
-        let (primary, backup) = self.route_plan()?;
-        match primary.search_users(platform, keyword, cursor).await {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if !err.is_ambiguous_charge() && err.is_safe_to_fallback() {
-                    if let Some(backup_gw) = backup {
-                        return backup_gw.search_users(platform, keyword, cursor).await;
-                    }
-                }
-                Err(err)
-            }
-        }
+        route_rpc!(self, |gw| gw.search_users(platform, keyword, cursor))
     }
 
     pub async fn resolve_account(
@@ -647,18 +683,7 @@ impl GatewayRouter {
         platform: Platform,
         input: &str,
     ) -> Result<Vec<GatewayCandidate>, GatewayError> {
-        let (primary, backup) = self.route_plan()?;
-        match primary.resolve_account(platform, input).await {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if !err.is_ambiguous_charge() && err.is_safe_to_fallback() {
-                    if let Some(backup_gw) = backup {
-                        return backup_gw.resolve_account(platform, input).await;
-                    }
-                }
-                Err(err)
-            }
-        }
+        route_rpc!(self, |gw| gw.resolve_account(platform, input))
     }
 
     pub async fn fetch_account_profile(
@@ -667,23 +692,11 @@ impl GatewayRouter {
         account_id: &str,
         include_avatar_backfill: bool,
     ) -> Result<GatewayProfile, GatewayError> {
-        let (primary, backup) = self.route_plan()?;
-        match primary
-            .fetch_account_profile(platform, account_id, include_avatar_backfill)
-            .await
-        {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if !err.is_ambiguous_charge() && err.is_safe_to_fallback() {
-                    if let Some(backup_gw) = backup {
-                        return backup_gw
-                            .fetch_account_profile(platform, account_id, include_avatar_backfill)
-                            .await;
-                    }
-                }
-                Err(err)
-            }
-        }
+        route_rpc!(self, |gw| gw.fetch_account_profile(
+            platform,
+            account_id,
+            include_avatar_backfill
+        ))
     }
 
     pub async fn fetch_account_works(
@@ -693,23 +706,9 @@ impl GatewayRouter {
         operation: WorksOperation,
         cursor: Option<&WorksCursor>,
     ) -> Result<WorksPage, GatewayError> {
-        let (primary, backup) = self.route_plan()?;
-        match primary
-            .fetch_account_works(platform, account_id, operation, cursor)
-            .await
-        {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if !err.is_ambiguous_charge() && err.is_safe_to_fallback() {
-                    if let Some(backup_gw) = backup {
-                        return backup_gw
-                            .fetch_account_works(platform, account_id, operation, cursor)
-                            .await;
-                    }
-                }
-                Err(err)
-            }
-        }
+        route_rpc!(self, |gw| gw.fetch_account_works(
+            platform, account_id, operation, cursor
+        ))
     }
 
     pub async fn fetch_work_detail(
@@ -717,39 +716,17 @@ impl GatewayRouter {
         platform: Platform,
         share_url_or_id: &str,
     ) -> Result<GatewayWorkDetail, GatewayError> {
-        let (primary, backup) = self.route_plan()?;
-        match primary.fetch_work_detail(platform, share_url_or_id).await {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if !err.is_ambiguous_charge() && err.is_safe_to_fallback() {
-                    if let Some(backup_gw) = backup {
-                        return backup_gw.fetch_work_detail(platform, share_url_or_id).await;
-                    }
-                }
-                Err(err)
-            }
-        }
+        route_rpc!(self, |gw| gw.fetch_work_detail(platform, share_url_or_id))
     }
 
     pub async fn check_connectivity_and_balance(&self) -> Result<ConnectivityStatus, GatewayError> {
-        let (primary, backup) = self.route_plan()?;
-        match primary.check_connectivity_and_balance().await {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if !err.is_ambiguous_charge() && err.is_safe_to_fallback() {
-                    if let Some(backup_gw) = backup {
-                        return backup_gw.check_connectivity_and_balance().await;
-                    }
-                }
-                Err(err)
-            }
-        }
+        route_rpc!(self, |gw| gw.check_connectivity_and_balance())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GatewayError, GatewaySource};
+    use super::*;
 
     #[test]
     fn unknown_terminal_failure_cost_is_not_safe_to_fallback() {
@@ -786,5 +763,77 @@ mod tests {
         assert!(make_error(Some(-0.1)).is_safe_to_fallback());
         assert!(!make_error(Some(f64::NAN)).is_safe_to_fallback());
         assert!(!make_error(Some(0.1)).is_safe_to_fallback());
+    }
+
+    #[test]
+    fn is_golden_probe_allowed_enforces_gateway_and_budget_guardrail() {
+        use crate::credentials::CredentialStore;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let cred_store = Arc::new(CredentialStore::with_env(
+            dir.path().to_path_buf(),
+            true,
+            false,
+            std::collections::BTreeMap::from([(
+                "TIKHUB_API_KEY".to_string(),
+                "tikhub_test_key_0001".to_string(),
+            )]),
+        ));
+        let budget_dir = dir.path().join("budget");
+        std::fs::create_dir_all(&budget_dir).unwrap();
+        let month_key = chrono::Local::now().format("%Y-%m").to_string();
+        let month_file = budget_dir.join(format!("{month_key}.json"));
+
+        std::fs::write(&month_file, b"1000").unwrap();
+        let router_ok = GatewayRouter::from_credential_store(
+            Arc::clone(&cred_store),
+            Some(budget_dir.clone()),
+        );
+        assert!(router_ok.is_golden_probe_allowed());
+
+        // >= 90% (4500/5000) without Monid configured blocks automatic golden probing
+        std::fs::write(&month_file, b"4500").unwrap();
+        assert!(!router_ok.is_golden_probe_allowed());
+
+        // With Monid ALSO configured, explicit TikHub preference still enforces < 90% TikHub guardrail,
+        // whereas Auto falls back to Monid.
+        let cred_tikhub_store = CredentialStore::with_env(
+            dir.path().to_path_buf(),
+            true,
+            false,
+            std::collections::BTreeMap::from([
+                ("MONID_API_KEY".to_string(), "monid_test_key_0001".to_string()),
+                ("TIKHUB_API_KEY".to_string(), "tikhub_test_key_0001".to_string()),
+            ]),
+        );
+        cred_tikhub_store
+            .save_integration_credentials(crate::credentials::SaveCredentialsInput {
+                data_source: Some(DataSourcePreference::TikHub),
+                prefer_local_file: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let router_tikhub_locked = GatewayRouter::from_credential_store(
+            Arc::new(cred_tikhub_store),
+            Some(budget_dir.clone()),
+        );
+        assert!(!router_tikhub_locked.is_golden_probe_allowed());
+
+        let dir_auto = tempfile::tempdir().unwrap();
+        let cred_auto = Arc::new(CredentialStore::with_env(
+            dir_auto.path().to_path_buf(),
+            true,
+            false,
+            std::collections::BTreeMap::from([
+                ("MONID_API_KEY".to_string(), "monid_test_key_0001".to_string()),
+                ("TIKHUB_API_KEY".to_string(), "tikhub_test_key_0001".to_string()),
+            ]),
+        ));
+        let router_auto = GatewayRouter::from_credential_store(cred_auto, Some(budget_dir));
+        assert!(router_auto.is_golden_probe_allowed());
+
+        // Empty router with no gateways also disallows probing
+        let router_empty = GatewayRouter::new(DataSourcePreference::Auto, None, None);
+        assert!(!router_empty.is_golden_probe_allowed());
     }
 }

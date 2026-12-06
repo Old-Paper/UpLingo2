@@ -26,13 +26,36 @@ use crate::{
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tauri::Emitter;
 
 static ACCOUNT_REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
-pub(crate) fn account_refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+static WORKSPACE_REFRESH_BARRIER: OnceLock<Arc<tokio::sync::RwLock<()>>> = OnceLock::new();
+static WORKSPACE_RESTORE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Shared/exclusive barrier around refresh snapshots and commits versus whole-workspace
+/// replacements such as `restore_backup` (exclusive write lock).
+/// Lock order is strictly: `account_refresh_lock` -> `workspace_refresh_barrier` -> `store_mutex`.
+pub fn workspace_refresh_barrier() -> Arc<tokio::sync::RwLock<()>> {
+    Arc::clone(WORKSPACE_REFRESH_BARRIER.get_or_init(|| Arc::new(tokio::sync::RwLock::new(()))))
+}
+
+/// Monotonic counter incremented under the exclusive `workspace_refresh_barrier` write lock
+/// whenever `restore_backup` replaces the active workspace. Long-running async commands
+/// (benchmark download, ASR transcription, AI structure analysis) snapshot this epoch before
+/// awaiting external I/O and reject stale post-restore commits without blocking `restore_backup`.
+pub fn workspace_restore_epoch() -> u64 {
+    WORKSPACE_RESTORE_EPOCH.load(Ordering::SeqCst)
+}
+
+pub fn bump_workspace_restore_epoch() -> u64 {
+    WORKSPACE_RESTORE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn account_refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     let locks = ACCOUNT_REFRESH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = locks
         .lock()
@@ -289,22 +312,18 @@ async fn cache_avatar_if_current(
     account_id: &str,
     ctx: &AccountRefreshContext,
     avatar_url: &str,
+    restore_epoch: u64,
 ) -> Result<(), String> {
-    {
-        let guard = store_mutex
-            .lock()
-            .map_err(|_| "workspace store lock poisoned".to_string())?;
-        let store = guard.as_ref().ok_or_else(|| {
-            startup_error
-                .unwrap_or("workspace store is not initialized")
-                .to_string()
-        })?;
-        ensure_account_refresh_identity(store, account_id, ctx)?;
-    }
     let key = RemoteImageCache::file_key(account_id);
-    let _ = image_cache
-        .ensure_cached(ImageFolder::Avatars, &key, avatar_url)
-        .await;
+    let downloaded = image_cache
+        .download_if_needed(ImageFolder::Avatars, &key, avatar_url)
+        .await
+        .ok()
+        .flatten();
+    let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+    if workspace_restore_epoch() != restore_epoch {
+        return Err("工作区已恢复备份，已中止写入旧刷新结果。".into());
+    }
     let identity = {
         let guard = store_mutex
             .lock()
@@ -316,11 +335,30 @@ async fn cache_avatar_if_current(
         })?;
         ensure_account_refresh_identity(store, account_id, ctx)
     };
-    if let Err(err) = identity {
-        let _ = image_cache.remove(ImageFolder::Avatars, &key).await;
-        return Err(err);
+    identity?;
+    if let Some(image) = downloaded {
+        image_cache
+            .install(ImageFolder::Avatars, &key, &image)
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+async fn install_cached_image_if_current(
+    image_cache: &RemoteImageCache,
+    folder: ImageFolder,
+    key: &str,
+    image: &crate::media::CachedRemoteImage,
+    restore_epoch: u64,
+) -> Result<bool, String> {
+    let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+    if workspace_restore_epoch() != restore_epoch {
+        return Ok(false);
+    }
+    image_cache
+        .install(folder, key, image)
+        .map_err(|err| err.to_string())?;
+    Ok(true)
 }
 
 fn extract_account_refresh_context(
@@ -397,6 +435,7 @@ async fn fetch_works_and_cache_covers<F>(
     image_cache: &RemoteImageCache,
     ctx: AccountRefreshContext,
     now: chrono::DateTime<Utc>,
+    restore_epoch: u64,
     on_progress: &F,
 ) -> Result<(Platform, String, FetchedWorksBundle), String>
 where
@@ -453,27 +492,7 @@ where
     on_progress("covers", "正在缓存作品封面…", 3, 4);
     for w in works.iter().take(30) {
         if let Some(ref cover) = w.cover_url {
-            let cover_key = RemoteImageCache::work_cover_file_key(platform.as_str(), &w.id);
-            if let Err(err) = image_cache
-                .ensure_cached(ImageFolder::WorkCovers, &cover_key, cover)
-                .await
-            {
-                let safe_error = err
-                    .to_string()
-                    .split('?')
-                    .next()
-                    .unwrap_or("未知错误")
-                    .chars()
-                    .filter(|ch| !ch.is_control())
-                    .take(200)
-                    .collect::<String>();
-                eprintln!(
-                    "封面缓存失败 platform={} work_id={} error={}",
-                    platform.as_str(),
-                    w.id,
-                    safe_error
-                );
-            }
+            cache_work_cover_best_effort(image_cache, platform, &w.id, cover, restore_epoch).await;
         }
     }
 
@@ -493,6 +512,194 @@ where
     ))
 }
 
+pub(crate) async fn cache_work_cover_best_effort(
+    image_cache: &RemoteImageCache,
+    platform: Platform,
+    work_id: &str,
+    cover_url: &str,
+    restore_epoch: u64,
+) {
+    let cover_key = RemoteImageCache::work_cover_file_key(platform.as_str(), work_id);
+    let downloaded = match image_cache
+        .download_if_needed(ImageFolder::WorkCovers, &cover_key, cover_url)
+        .await
+    {
+        Ok(downloaded) => downloaded,
+        Err(err) => {
+            let safe_error: String = err
+                .to_string()
+                .split('?')
+                .next()
+                .unwrap_or("未知错误")
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(200)
+                .collect();
+            eprintln!(
+                "封面缓存失败 platform={} work_id={} error={}",
+                platform.as_str(),
+                work_id,
+                safe_error
+            );
+            return;
+        }
+    };
+    let Some(image) = downloaded else {
+        return;
+    };
+    if let Err(err) = install_cached_image_if_current(
+        image_cache,
+        ImageFolder::WorkCovers,
+        &cover_key,
+        &image,
+        restore_epoch,
+    )
+    .await
+    {
+        let safe_error: String = err
+            .split('?')
+            .next()
+            .unwrap_or("未知错误")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(200)
+            .collect();
+        eprintln!(
+            "封面缓存失败 platform={} work_id={} error={}",
+            platform.as_str(),
+            work_id,
+            safe_error
+        );
+    }
+}
+
+pub(crate) fn eligible_bound_account_ids(store: &WorkspaceStore) -> Vec<String> {
+    let bindings = store.state().platform_bindings();
+    store
+        .state()
+        .accounts()
+        .into_iter()
+        .filter(|a| {
+            a.enabled
+                && Platform::from_name(&a.platform).is_some_and(|p| p.is_api_supported())
+                && bindings.get(&a.id).is_some_and(|b| {
+                    normalize_platform_name(&b.platform) == normalize_platform_name(&a.platform)
+                })
+        })
+        .map(|a| a.id)
+        .collect()
+}
+
+pub async fn refresh_benchmark_accounts_with_store<F>(
+    managed: &ManagedWorkspaceStore,
+    router: &GatewayRouter,
+    image_cache: &RemoteImageCache,
+    benchmark_ids: Option<&[String]>,
+    strict_commit: bool,
+    on_progress: F,
+) -> Result<RefreshBenchmarksResultDto, String>
+where
+    F: Fn(&str, usize, usize),
+{
+    let (restore_epoch, targets): (u64, Vec<(String, Platform, String)>) = {
+        let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+        let epoch = workspace_restore_epoch();
+        let list = managed.with_store(|store| {
+            Ok(store
+                .state()
+                .benchmark_accounts()
+                .into_iter()
+                .filter(|b| benchmark_ids.is_none_or(|ids| ids.iter().any(|id| id == &b.id)))
+                .filter_map(|b| Platform::from_name(&b.platform).map(|p| (b.id, p, b.binding)))
+                .collect())
+        })?;
+        (epoch, list)
+    };
+
+    let mut updated_count = 0usize;
+    let mut errors = BTreeMap::new();
+    let total = targets.len().max(1);
+
+    for (idx, (id, platform, binding)) in targets.into_iter().enumerate() {
+        let _account_guard = account_refresh_lock(&id).lock_owned().await;
+        if workspace_restore_epoch() != restore_epoch {
+            if strict_commit {
+                return Err("工作区已恢复备份，已中止对标刷新。".into());
+            }
+            break;
+        }
+        on_progress(&id, idx + 1, total);
+
+        let prof_res = router.fetch_account_profile(platform, &binding, false).await;
+        let works_res = router
+            .fetch_account_works(platform, &binding, WorksOperation::Videos, None)
+            .await;
+
+        if let Ok(page) = &works_res {
+            for work in page.works.iter().take(12) {
+                if let Some(cover) = work.cover_url.as_deref() {
+                    cache_work_cover_best_effort(
+                        image_cache,
+                        platform,
+                        &work.id,
+                        cover,
+                        restore_epoch,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if let (Err(pe), Err(_)) = (&prof_res, &works_res) {
+            errors.insert(id, pe.to_string());
+            continue;
+        }
+
+        let followers = prof_res.as_ref().ok().and_then(|p| p.followers);
+        let name = prof_res.as_ref().ok().and_then(|p| p.name.clone());
+        let works = works_res.as_ref().ok().map(|p| {
+            p.works
+                .iter()
+                .cloned()
+                .map(|w| w.into_follower_work())
+                .collect()
+        });
+
+        let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+        if workspace_restore_epoch() != restore_epoch {
+            if strict_commit {
+                return Err("工作区已恢复备份，已中止对标刷新。".into());
+            }
+            break;
+        }
+        let commit_res = managed.with_store_mut(|store| {
+            let still_matches = store.state().benchmark_accounts().into_iter().any(|b| {
+                b.id == id
+                    && normalize_platform_name(&b.platform) == platform.as_str()
+                    && b.binding == binding
+            });
+            if !still_matches {
+                return Err("对标账号已被修改或删除，已跳过写入。".into());
+            }
+            store
+                .record_benchmark_refresh(&id, followers, name.as_deref(), works, Utc::now())
+                .map_err(|e| e.to_string())
+        });
+        match commit_res {
+            Ok(_) => updated_count += 1,
+            Err(err) if strict_commit => return Err(err),
+            Err(err) => {
+                errors.insert(id, err);
+            }
+        }
+    }
+
+    Ok(RefreshBenchmarksResultDto {
+        updated_count,
+        errors,
+    })
+}
+
 pub async fn refresh_account_works_with_store(
     store_mutex: &Mutex<Option<WorkspaceStore>>,
     startup_error: Option<&str>,
@@ -501,13 +708,29 @@ pub async fn refresh_account_works_with_store(
     account_id: &str,
 ) -> Result<WorksSyncResult, String> {
     let _account_guard = account_refresh_lock(account_id).lock_owned().await;
-    let ctx = extract_account_refresh_context(store_mutex, startup_error, account_id)?;
+    let (restore_epoch, ctx) = {
+        let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+        let epoch = workspace_restore_epoch();
+        let ctx = extract_account_refresh_context(store_mutex, startup_error, account_id)?;
+        (epoch, ctx)
+    };
     let now = Utc::now();
     let (platform, binding_id, bundle) =
-        fetch_works_and_cache_covers(router, image_cache, ctx.clone(), now, &|_, _, _, _| {})
+        fetch_works_and_cache_covers(
+            router,
+            image_cache,
+            ctx.clone(),
+            now,
+            restore_epoch,
+            &|_, _, _, _| {},
+        )
             .await?;
     let stopped_note = bundle.stopped_note;
 
+    let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+    if workspace_restore_epoch() != restore_epoch {
+        return Err("工作区已恢复备份，已中止写入旧作品刷新结果。".into());
+    }
     let mut guard = store_mutex
         .lock()
         .map_err(|_| "workspace store lock poisoned".to_string())?;
@@ -563,21 +786,27 @@ where
     F: Fn(&str, &str, usize, usize),
 {
     let _account_guard = account_refresh_lock(account_id).lock_owned().await;
-    let ctx = extract_account_refresh_context(store_mutex, startup_error, account_id)?;
     let now = Utc::now();
+    let (restore_epoch, ctx, skipped_works_today) = {
+        let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+        let restore_epoch = workspace_restore_epoch();
+        let ctx = extract_account_refresh_context(store_mutex, startup_error, account_id)?;
+        let today = local_civil_day(now);
+        let skipped_works_today = matches!(mode, RefreshMode::Smart)
+            && store_mutex
+                .lock()
+                .map_err(|_| "workspace store lock poisoned".to_string())?
+                .as_ref()
+                .is_some_and(|store| {
+                    store
+                        .state()
+                        .works_fetched_days()
+                        .get(account_id)
+                        .is_some_and(|day| day == &today)
+                });
+        (restore_epoch, ctx, skipped_works_today)
+    };
     let today = local_civil_day(now);
-    let skipped_works_today = matches!(mode, RefreshMode::Smart)
-        && store_mutex
-            .lock()
-            .map_err(|_| "workspace store lock poisoned".to_string())?
-            .as_ref()
-            .is_some_and(|store| {
-                store
-                    .state()
-                    .works_fetched_days()
-                    .get(account_id)
-                    .is_some_and(|day| day == &today)
-            });
     let fetch_works = !matches!(mode, RefreshMode::FollowersOnly) && !skipped_works_today;
 
     let mut warning: Option<String> = None;
@@ -597,6 +826,7 @@ where
                     account_id,
                     &ctx,
                     avatar,
+                    restore_epoch,
                 )
                 .await?;
             }
@@ -619,7 +849,14 @@ where
     };
 
     let fetched_bundle = if fetch_works {
-        match fetch_works_and_cache_covers(router, image_cache, ctx.clone(), now, &on_progress)
+        match fetch_works_and_cache_covers(
+            router,
+            image_cache,
+            ctx.clone(),
+            now,
+            restore_epoch,
+            &on_progress,
+        )
             .await
         {
             Ok(bundle) => Some(bundle),
@@ -645,6 +882,7 @@ where
                     account_id,
                     &ctx,
                     av,
+                    restore_epoch,
                 )
                 .await?;
             }
@@ -665,6 +903,10 @@ where
         .unwrap_or_else(|| "api:Monid".to_string());
 
     let works_kept = {
+        let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+        if workspace_restore_epoch() != restore_epoch {
+            return Err("工作区已恢复备份，已中止写入旧刷新结果。".into());
+        }
         let mut guard = store_mutex
             .lock()
             .map_err(|_| "workspace store lock poisoned".to_string())?;
@@ -690,6 +932,7 @@ where
                         status_override: Some(AccountSnapshotStatus::Active),
                         submitted_by: None,
                         submitted_at: None,
+                    replace_snapshot_id: None,
                     },
                     now,
                 )
@@ -823,29 +1066,21 @@ pub async fn refresh_all_accounts<R: tauri::Runtime>(
     image_cache: tauri::State<'_, ManagedImageCache>,
     mode: Option<RefreshMode>,
 ) -> Result<RefreshAllAccountsResultDto, String> {
-    let account_ids: Vec<String> = managed.with_store(|store| {
-        let bindings = store.state().platform_bindings();
-        let ids = store
-            .state()
-            .accounts()
-            .into_iter()
-            .filter(|a| {
-                a.enabled
-                    && Platform::from_name(&a.platform).is_some_and(|p| p.is_api_supported())
-                    && bindings.get(&a.id).is_some_and(|b| {
-                        normalize_platform_name(&b.platform) == normalize_platform_name(&a.platform)
-                    })
-            })
-            .map(|a| a.id)
-            .collect();
-        Ok(ids)
-    })?;
+    let (restore_epoch, account_ids) = {
+        let _workspace_guard = workspace_refresh_barrier().read_owned().await;
+        let epoch = workspace_restore_epoch();
+        let ids = managed.with_store(|store| Ok(eligible_bound_account_ids(store)))?;
+        (epoch, ids)
+    };
 
     let total_accounts = account_ids.len().max(1);
     let mut results = Vec::new();
     let mut errors = BTreeMap::new();
 
     for (idx, aid) in account_ids.into_iter().enumerate() {
+        if workspace_restore_epoch() != restore_epoch {
+            break;
+        }
         let app_prog = app.clone();
         let aid_prog = aid.clone();
         match refresh_account_data_with_store(
@@ -877,8 +1112,10 @@ pub async fn refresh_all_accounts<R: tauri::Runtime>(
         }
     }
 
-    let rev = managed.with_store(|s| Ok(s.snapshot().revision))?;
-    emit_state_updated(&app, "refresh_all_accounts", rev);
+    if workspace_restore_epoch() == restore_epoch {
+        let rev = managed.with_store(|s| Ok(s.snapshot().revision))?;
+        emit_state_updated(&app, "refresh_all_accounts", rev);
+    }
 
     Ok(RefreshAllAccountsResultDto {
         updated_count: results.len(),
@@ -895,106 +1132,33 @@ pub async fn refresh_benchmarks<R: tauri::Runtime>(
     image_cache: tauri::State<'_, ManagedImageCache>,
     benchmark_ids: Option<Vec<String>>,
 ) -> Result<RefreshBenchmarksResultDto, String> {
-    let targets: Vec<(String, Platform, String)> = managed.with_store(|store| {
-        let list = store
-            .state()
-            .benchmark_accounts()
-            .into_iter()
-            .filter(|b| {
-                benchmark_ids
-                    .as_ref()
-                    .is_none_or(|ids| ids.iter().any(|id| id == &b.id))
-            })
-            .filter_map(|b| Platform::from_name(&b.platform).map(|p| (b.id, p, b.binding)))
-            .collect();
-        Ok(list)
-    })?;
-
-    let mut updated_count = 0usize;
-    let mut errors = BTreeMap::new();
-    let total = targets.len().max(1);
-
-    for (idx, (id, platform, binding)) in targets.into_iter().enumerate() {
-        let _ = app.emit(
-            EVENT_REFRESH_PROGRESS,
-            GatewayRefreshProgressEvent {
-                account_id: id.clone(),
-                stage: "benchmark".into(),
-                message: "正在刷新对标账号…".into(),
-                done: idx + 1,
-                total,
-            },
-        );
-        let prof_res = gateway_router
-            .router
-            .fetch_account_profile(platform, &binding, false)
-            .await;
-        let works_res = gateway_router
-            .router
-            .fetch_account_works(platform, &binding, WorksOperation::Videos, None)
-            .await;
-
-        if let Ok(page) = &works_res {
-            for work in page.works.iter().take(12) {
-                if let Some(cover) = work.cover_url.as_deref() {
-                    let key = RemoteImageCache::work_cover_file_key(platform.as_str(), &work.id);
-                    if let Err(err) = image_cache
-                        .cache
-                        .ensure_cached(ImageFolder::WorkCovers, &key, cover)
-                        .await
-                    {
-                        let safe_error = err
-                            .to_string()
-                            .split('?')
-                            .next()
-                            .unwrap_or("未知错误")
-                            .chars()
-                            .filter(|ch| !ch.is_control())
-                            .take(200)
-                            .collect::<String>();
-                        eprintln!(
-                            "封面缓存失败 platform={} work_id={} error={}",
-                            platform.as_str(),
-                            work.id,
-                            safe_error
-                        );
-                    }
-                }
-            }
-        }
-
-        let followers = prof_res.as_ref().ok().and_then(|p| p.followers);
-        let name = prof_res.as_ref().ok().and_then(|p| p.name.clone());
-        let works = works_res.as_ref().ok().map(|p| {
-            p.works
-                .iter()
-                .cloned()
-                .map(|w| w.into_follower_work())
-                .collect()
-        });
-
-        if let (Err(pe), Err(_)) = (&prof_res, &works_res) {
-            errors.insert(id, pe.to_string());
-            continue;
-        }
-
-        managed.with_store_mut(|store| {
-            store
-                .record_benchmark_refresh(&id, followers, name.as_deref(), works, Utc::now())
-                .map_err(|e| e.to_string())
-        })?;
-        updated_count += 1;
-    }
+    let result = refresh_benchmark_accounts_with_store(
+        &managed,
+        &gateway_router.router,
+        &image_cache.cache,
+        benchmark_ids.as_deref(),
+        true,
+        |id, done, total| {
+            let _ = app.emit(
+                EVENT_REFRESH_PROGRESS,
+                GatewayRefreshProgressEvent {
+                    account_id: id.to_string(),
+                    stage: "benchmark".into(),
+                    message: "正在刷新对标账号…".into(),
+                    done,
+                    total,
+                },
+            );
+        },
+    )
+    .await?;
 
     let rev = managed.with_store(|s| Ok(s.snapshot().revision))?;
-    if updated_count > 0 {
+    if result.updated_count > 0 {
         emit_state_updated(&app, "refresh_benchmarks", rev);
     }
 
-    Ok(RefreshBenchmarksResultDto {
-        updated_count,
-        errors,
-    })
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1038,4 +1202,100 @@ pub async fn get_gateway_connectivity(
 ) -> Result<GatewayConnectivityDto, String> {
     let store = cred_store.arc();
     get_gateway_connectivity_inner(&store, &config).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        account_refresh_lock, install_cached_image_if_current, workspace_restore_epoch,
+        ACCOUNT_REFRESH_LOCKS,
+    };
+    use crate::media::{CachedRemoteImage, ImageFolder, RemoteImageCache};
+    use std::sync::Arc;
+
+    #[test]
+    fn prop_account_refresh_lock_reuses_live_arc_and_reclaims_dead_weak_entries() {
+        let prefix = format!("prop_lock_test_{}_", std::process::id());
+        // 1. Live lock for same account ID must always return the identical Arc allocation
+        let live_ids: Vec<String> = (0..40).map(|i| format!("{prefix}live_{i}")).collect();
+        let held: Vec<Arc<tokio::sync::Mutex<()>>> = live_ids
+            .iter()
+            .map(|id| account_refresh_lock(id))
+            .collect();
+        for (i, id) in live_ids.iter().enumerate() {
+            let again = account_refresh_lock(id);
+            assert!(Arc::ptr_eq(&held[i], &again), "same live id must share mutex");
+            if i > 0 {
+                assert!(
+                    !Arc::ptr_eq(&held[i], &held[i - 1]),
+                    "distinct account ids must not share mutex"
+                );
+            }
+        }
+        // 2. Ephemeral locks dropped before next acquisition must be swept from the Weak table
+        for i in 0..200 {
+            let transient = account_refresh_lock(&format!("{prefix}ephemeral_{i}"));
+            drop(transient);
+        }
+        // Trigger retain sweep
+        let sentinel = account_refresh_lock(&format!("{prefix}sentinel"));
+        let table = ACCOUNT_REFRESH_LOCKS.get().unwrap().lock().unwrap();
+        let leaked_ephemeral = table
+            .keys()
+            .filter(|k| k.starts_with(&format!("{prefix}ephemeral_")))
+            .count();
+        assert_eq!(leaked_ephemeral, 0, "dropped account locks must be reclaimed");
+        drop(table);
+        drop(sentinel);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_never_writes_or_overwrites_image_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = RemoteImageCache::new(dir.path());
+        let old = CachedRemoteImage {
+            contents: b"\x89PNG\r\n\x1a\nold".to_vec(),
+            file_extension: "png".into(),
+            content_type: "image/png".into(),
+            source_fingerprint: Some("old".into()),
+        };
+        let new = CachedRemoteImage {
+            contents: b"\x89PNG\r\n\x1a\nnew".to_vec(),
+            file_extension: "png".into(),
+            content_type: "image/png".into(),
+            source_fingerprint: Some("new".into()),
+        };
+        let epoch = workspace_restore_epoch();
+        cache
+            .install(ImageFolder::WorkCovers, "old_cover", &old)
+            .unwrap();
+        super::bump_workspace_restore_epoch();
+
+        assert!(!install_cached_image_if_current(
+            &cache,
+            ImageFolder::WorkCovers,
+            "new_cover",
+            &new,
+            epoch,
+        )
+        .await
+        .unwrap());
+        assert!(!cache
+            .directory_for(ImageFolder::WorkCovers)
+            .join("new_cover.png")
+            .exists());
+
+        assert!(!install_cached_image_if_current(
+            &cache,
+            ImageFolder::WorkCovers,
+            "old_cover",
+            &new,
+            epoch,
+        )
+        .await
+        .unwrap());
+        let old_path = cache.file(ImageFolder::WorkCovers, "old_cover").unwrap();
+        assert_eq!(std::fs::read(old_path).unwrap(), old.contents);
+    }
 }

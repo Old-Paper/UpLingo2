@@ -6,6 +6,7 @@ import {
   restoreBackup,
   type BackupInfo,
 } from '../../api';
+import { useModalDialog } from '../../hooks/useDesktopWindowPolish';
 import { useWorkspace } from '../../state/workspace';
 import { SketchButton, SketchCard } from '../sketchbook';
 
@@ -32,25 +33,7 @@ export function AdvancedSettingsTab() {
     }
   }, [snapshot?.startupStatus.ready, snapshot?.revision]);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (pendingRestore) {
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal();
-        } else {
-          dialog.setAttribute('open', '');
-        }
-      }
-    } else if (dialog.open) {
-      if (typeof dialog.close === 'function') {
-        dialog.close();
-      } else {
-        dialog.removeAttribute('open');
-      }
-    }
-  }, [pendingRestore]);
+  useModalDialog(dialogRef, Boolean(pendingRestore));
 
   const handleCreateBackup = async () => {
     setBackupErr(null);

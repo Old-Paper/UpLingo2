@@ -6,6 +6,7 @@ import {
   migrateKeychainCredentials,
   openExternalUrl,
   saveCredentials,
+  sendFeishuNotification,
   testAiConnection,
   testGatewayConnection,
   type ConnectivityStatus,
@@ -14,12 +15,17 @@ import {
   type LocalEnvironmentReportDto,
   type TikHubBudgetUsageDto,
 } from '../../api';
+import {
+  buildReviewWorkItems,
+  computeWeeklyReport,
+  getDefaultReportWeekStart,
+} from '../../domain/workReview';
+import { formatTikhubQuotaProjection } from '../../domain/tikhubQuota';
 import { useNavigation } from '../../state/navigation';
 import { useWorkspace } from '../../state/workspace';
 import { DEFAULT_AI_MODEL, DEFAULT_DEEPSEEK_BASE_URL } from '../onboarding/AiStep';
 import { redactSecretFromMessage, stripBearerPrefix } from '../onboarding/GatewayStep';
 import {
-  KeySetupPrompt,
   SketchButton,
   SketchCard,
   TabularNumber,
@@ -34,6 +40,26 @@ const SOURCE_LABELS: Record<CredentialSource, string> = {
   isolated: '独立工作区',
 };
 
+const DATA_SOURCE_LABELS: Record<DataSourcePreference, string> = {
+  auto: '自动选择',
+  monid: 'Monid',
+  tikHub: 'TikHub',
+};
+
+function formatDataSourceLabel(raw?: string | null): string {
+  if (!raw) return '自动选择';
+  return DATA_SOURCE_LABELS[raw as DataSourcePreference] ?? raw;
+}
+
+function formatPlatformOsLabel(raw?: string | null): string {
+  if (!raw) return '检测中…';
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'macos' || lower === 'darwin') return 'macOS';
+  if (lower === 'windows' || lower === 'win32') return 'Windows';
+  if (lower === 'linux') return 'Linux';
+  return raw;
+}
+
 export function ConnectionsSettingsTab() {
   const { snapshot, refreshSnapshot } = useWorkspace();
   const { openSetupWizard } = useNavigation();
@@ -45,6 +71,7 @@ export function ConnectionsSettingsTab() {
   const aiBaseInputId = useId();
   const aiModelInputId = useId();
   const aiKeyInputId = useId();
+  const feishuWebhookInputId = useId();
 
   const [monidBalance, setMonidBalance] = useState<ConnectivityStatus | null>(null);
   const [monidBalanceErr, setMonidBalanceErr] = useState<string | null>(null);
@@ -56,6 +83,7 @@ export function ConnectionsSettingsTab() {
   const [monidDraft, setMonidDraft] = useState('');
   const [tikhubDraft, setTikhubDraft] = useState('');
   const [aiKeyDraft, setAiKeyDraft] = useState('');
+  const [feishuWebhookDraft, setFeishuWebhookDraft] = useState('');
   const [aiBaseUrl, setAiBaseUrl] = useState(
     creds?.ai.baseUrl || DEFAULT_DEEPSEEK_BASE_URL,
   );
@@ -150,35 +178,37 @@ export function ConnectionsSettingsTab() {
     }
   }, [creds?.monid.configured]);
 
-  const handleDataSourceChange = async (dataSource: DataSourcePreference) => {
+  const runCredAction = async (
+    task: () => Promise<void>,
+    secretToRedact = '',
+  ) => {
     if (busyCredRef.current || busyCred) return;
     busyCredRef.current = true;
     setBusyCred(true);
     setCredError(null);
     setCredFeedback(null);
     try {
-      await saveCredentials({ dataSource });
-      await refreshSnapshot();
-      setCredFeedback(`已切换主数据源为：${dataSource}`);
+      await task();
     } catch (err) {
-      setCredError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setCredError(secretToRedact ? redactSecretFromMessage(msg, secretToRedact) : msg);
     } finally {
       busyCredRef.current = false;
       setBusyCred(false);
     }
   };
 
-  const handleSaveProviderKey = async (provider: 'monid' | 'tikHub') => {
-    if (busyCredRef.current || busyCred) return;
-    const raw = provider === 'monid' ? monidDraft : tikhubDraft;
-    const clean = stripBearerPrefix(raw);
-    if (!clean) return;
+  const handleDataSourceChange = (dataSource: DataSourcePreference) =>
+    runCredAction(async () => {
+      await saveCredentials({ dataSource });
+      await refreshSnapshot();
+      setCredFeedback(`已切换主数据源为：${formatDataSourceLabel(dataSource)}`);
+    });
 
-    busyCredRef.current = true;
-    setBusyCred(true);
-    setCredError(null);
-    setCredFeedback(null);
-    try {
+  const handleSaveProviderKey = (provider: 'monid' | 'tikHub') => {
+    const clean = stripBearerPrefix(provider === 'monid' ? monidDraft : tikhubDraft);
+    if (!clean) return;
+    return runCredAction(async () => {
       await saveCredentials({
         ...(provider === 'monid'
           ? { monidApiKey: { action: 'set', value: clean } }
@@ -189,49 +219,23 @@ export function ConnectionsSettingsTab() {
       else setTikhubDraft('');
       await refreshSnapshot();
       setCredFeedback(`${provider === 'monid' ? 'Monid' : 'TikHub'} 密钥已保存（仅展示掩码）。`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setCredError(redactSecretFromMessage(msg, clean));
-    } finally {
-      busyCredRef.current = false;
-      setBusyCred(false);
-    }
+    }, clean);
   };
 
-  const handleTestProviderKey = async (provider: 'monid' | 'tikHub') => {
-    if (busyCredRef.current || busyCred) return;
-    const raw = provider === 'monid' ? monidDraft : tikhubDraft;
-    const clean = stripBearerPrefix(raw);
-    busyCredRef.current = true;
-    setBusyCred(true);
-    setCredError(null);
-    setCredFeedback(null);
-    try {
+  const handleTestProviderKey = (provider: 'monid' | 'tikHub') => {
+    const clean = stripBearerPrefix(provider === 'monid' ? monidDraft : tikhubDraft);
+    return runCredAction(async () => {
       const res = await testGatewayConnection({
         source: provider,
         temporaryApiKey: clean || null,
       });
-      if (res.ok) {
-        setCredFeedback(res.summary || '网关连通测试通过');
-      } else {
-        setCredError(redactSecretFromMessage(res.summary || '测试未通过', clean));
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setCredError(redactSecretFromMessage(msg, clean));
-    } finally {
-      busyCredRef.current = false;
-      setBusyCred(false);
-    }
+      if (res.ok) setCredFeedback(res.summary || '网关连通测试通过');
+      else setCredError(redactSecretFromMessage(res.summary || '测试未通过', clean));
+    }, clean);
   };
 
-  const handleRemoveProviderKey = async (provider: 'monid' | 'tikHub' | 'ai') => {
-    if (busyCredRef.current || busyCred) return;
-    busyCredRef.current = true;
-    setBusyCred(true);
-    setCredError(null);
-    setCredFeedback(null);
-    try {
+  const handleRemoveProviderKey = (provider: 'monid' | 'tikHub' | 'ai') =>
+    runCredAction(async () => {
       await saveCredentials({
         ...(provider === 'monid'
           ? { monidApiKey: { action: 'remove' } }
@@ -242,49 +246,24 @@ export function ConnectionsSettingsTab() {
       setConfirmRemoveProvider(null);
       await refreshSnapshot();
       setCredFeedback('已清除保存的密钥。');
-    } catch (err) {
-      setCredError(err instanceof Error ? err.message : String(err));
-    } finally {
-      busyCredRef.current = false;
-      setBusyCred(false);
-    }
-  };
+    });
 
-  const handleTestAi = async () => {
-    if (busyCredRef.current || busyCred) return;
+  const handleTestAi = () => {
     const clean = stripBearerPrefix(aiKeyDraft);
-    busyCredRef.current = true;
-    setBusyCred(true);
-    setCredError(null);
-    setCredFeedback(null);
-    try {
+    return runCredAction(async () => {
       const res = await testAiConnection({
         baseUrl: aiBaseUrl.trim() || null,
         model: aiModel.trim() || null,
         apiKey: clean || null,
       });
-      if (res.ok) {
-        setCredFeedback(res.message);
-      } else {
-        setCredError(redactSecretFromMessage(res.message, clean));
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setCredError(redactSecretFromMessage(msg, clean));
-    } finally {
-      busyCredRef.current = false;
-      setBusyCred(false);
-    }
+      if (res.ok) setCredFeedback(res.message);
+      else setCredError(redactSecretFromMessage(res.message, clean));
+    }, clean);
   };
 
-  const handleSaveAi = async () => {
-    if (busyCredRef.current || busyCred) return;
+  const handleSaveAi = () => {
     const clean = stripBearerPrefix(aiKeyDraft);
-    busyCredRef.current = true;
-    setBusyCred(true);
-    setCredError(null);
-    setCredFeedback(null);
-    try {
+    return runCredAction(async () => {
       await saveCredentials({
         ...(clean ? { aiApiKey: { action: 'set', value: clean } } : {}),
         aiBaseUrl: aiBaseUrl.trim()
@@ -298,22 +277,11 @@ export function ConnectionsSettingsTab() {
       setAiKeyDraft('');
       await refreshSnapshot();
       setCredFeedback('AI 配置已保存。');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setCredError(redactSecretFromMessage(msg, clean));
-    } finally {
-      busyCredRef.current = false;
-      setBusyCred(false);
-    }
+    }, clean);
   };
 
-  const handleMigrateKeychain = async () => {
-    if (busyCredRef.current || busyCred) return;
-    busyCredRef.current = true;
-    setBusyCred(true);
-    setCredError(null);
-    setCredFeedback(null);
-    try {
+  const handleMigrateKeychain = () =>
+    runCredAction(async () => {
       const res = await migrateKeychainCredentials();
       await refreshSnapshot();
       setCredFeedback(
@@ -321,13 +289,7 @@ export function ConnectionsSettingsTab() {
           ? `已将 ${res.migratedProviders.join('、')} 从系统钥匙串迁移至本机安全存储。`
           : '未发现需要迁移的钥匙串凭据。',
       );
-    } catch (err) {
-      setCredError(err instanceof Error ? err.message : String(err));
-    } finally {
-      busyCredRef.current = false;
-      setBusyCred(false);
-    }
-  };
+    });
 
   const handleCopyCommand = async (toolId: string, cmd: string) => {
     if (copyTimerRef.current !== null) {
@@ -405,7 +367,7 @@ export function ConnectionsSettingsTab() {
           <div>
             <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>BYOK 密钥与数据源</h2>
             <p style={{ margin: '4px 0 0', fontSize: '12px', color: 'var(--sketch-ink-muted)' }}>
-              当前主数据源：{creds?.dataSource ?? 'auto'} · 仅展示掩码预览
+              当前主数据源：{formatDataSourceLabel(creds?.dataSource)} · 仅展示掩码预览
               {creds?.dataSourceFromEnv ? '（当前由环境变量 INCHWISE_DATA_SOURCE 控制）' : ''}
             </p>
           </div>
@@ -422,7 +384,7 @@ export function ConnectionsSettingsTab() {
               </SketchButton>
             ) : null}
             <SketchButton
-              variant="primaryInk"
+              variant="quiet"
               size="sm"
               onClick={() => openSetupWizard(1)}
               data-testid="reopen-wizard-btn"
@@ -582,7 +544,7 @@ export function ConnectionsSettingsTab() {
               测试连接
             </SketchButton>
             <SketchButton
-              variant="primaryInk"
+              variant="quiet"
               size="sm"
               onClick={() => void handleSaveProviderKey('monid')}
               disabled={busyCred || !monidDraft.trim() || !creds?.canPersist}
@@ -650,7 +612,12 @@ export function ConnectionsSettingsTab() {
             <div className={tikhubFillClass} style={{ width: `${tikhubPct}%` }} />
           </div>
           <div style={{ fontSize: '11px', color: 'var(--sketch-ink-muted)' }}>
-            每月上限 5,000 次（约 $50）；超额将自动暂停请求以免超支。
+            每月上限 {(tikhubUsage?.limit ?? 5000).toLocaleString('en-US')} 次（约 $50）；超额将自动暂停请求以免超支。
+            {formatTikhubQuotaProjection({
+              used: tikhubUsage?.used ?? 0,
+              limit: tikhubUsage?.limit ?? 5000,
+              enabledCount: (snapshot?.accounts ?? []).filter((a) => a.enabled).length,
+            })}
           </div>
 
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -678,7 +645,7 @@ export function ConnectionsSettingsTab() {
               测试连接
             </SketchButton>
             <SketchButton
-              variant="primaryInk"
+              variant="quiet"
               size="sm"
               onClick={() => void handleSaveProviderKey('tikHub')}
               disabled={busyCred || !tikhubDraft.trim() || !creds?.canPersist}
@@ -778,7 +745,7 @@ export function ConnectionsSettingsTab() {
               测试 AI 连接
             </SketchButton>
             <SketchButton
-              variant="primaryInk"
+              variant="quiet"
               size="sm"
               onClick={() => void handleSaveAi()}
               disabled={busyCred || !creds?.canPersist}
@@ -788,14 +755,140 @@ export function ConnectionsSettingsTab() {
             </SketchButton>
           </div>
         </div>
-      </SketchCard>
 
-      {!creds?.monid.configured && !creds?.tikhub.configured ? (
-        <KeySetupPrompt kind="gateway" variant="banner" />
-      ) : null}
-      {!creds?.ai.configured ? (
-        <KeySetupPrompt kind="ai" variant="banner" testId="goto-configure-ai-key" />
-      ) : null}
+        {/* Feishu Bot Webhook Notification (collapsible optional card) */}
+        <details className="sketch-disclosure" data-testid="feishu-settings-section">
+          <summary className="sketch-disclosure-summary">
+            <span style={{ fontWeight: 600 }}>团队飞书机器人通知（可选）</span>
+            <span style={{ fontSize: '12px', color: 'var(--sketch-ink-muted)', marginLeft: 'auto' }}>
+              {creds?.feishu?.configured
+                ? `${SOURCE_LABELS[creds.feishu.source] ?? '已配置'}${
+                    creds.feishu.maskedPreview ? ` · ${creds.feishu.maskedPreview}` : ''
+                  }`
+                : '未配置'}
+            </span>
+          </summary>
+          <div className="sketch-disclosure-body" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <label htmlFor={feishuWebhookInputId} className="visually-hidden">
+                飞书群机器人 Webhook 地址
+              </label>
+              <input
+                id={feishuWebhookInputId}
+                type="password"
+                className="sketch-input sketch-mono"
+                style={{ flex: '1 1 240px' }}
+                value={feishuWebhookDraft}
+                onChange={(e) => setFeishuWebhookDraft(e.target.value)}
+                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                disabled={!creds?.canPersist || creds?.feishu?.source === 'environment'}
+                autoComplete="off"
+                data-testid="settings-feishu-webhook-input"
+              />
+              <SketchButton
+                variant="quiet"
+                size="sm"
+                onClick={() => {
+                  const clean = feishuWebhookDraft.trim();
+                  if (!clean) return;
+                  void runCredAction(async () => {
+                    await saveCredentials({
+                      feishuWebhook: { action: 'set', value: clean },
+                      preferLocalFile: true,
+                    });
+                    setFeishuWebhookDraft('');
+                    await refreshSnapshot();
+                    setCredFeedback('已保存飞书机器人 Webhook（仅本机加密/脱敏存储）。');
+                  }, clean);
+                }}
+                disabled={busyCred || !feishuWebhookDraft.trim() || !creds?.canPersist}
+                data-testid="settings-save-feishu-btn"
+              >
+                保存通知地址
+              </SketchButton>
+              <SketchButton
+                variant="quiet"
+                size="sm"
+                onClick={() => {
+                  void runCredAction(async () => {
+                    const res = await sendFeishuNotification({
+                      kind: 'test',
+                      title: '积微 Inchwise 测试战报',
+                      body: '✅ 飞书交互战报卡片连接成功！后续支持一键推送周报或里程碑突破通知。',
+                    });
+                    setCredFeedback(res.message);
+                  });
+                }}
+                disabled={busyCred || !creds?.feishu?.configured}
+                data-testid="settings-test-feishu-btn"
+              >
+                发送测试战报卡片
+              </SketchButton>
+              <SketchButton
+                variant="quiet"
+                size="sm"
+                onClick={() => {
+                  void runCredAction(async () => {
+                    const weekStart = getDefaultReportWeekStart();
+                    const weekly = snapshot
+                      ? computeWeeklyReport(snapshot, buildReviewWorkItems(snapshot), weekStart)
+                      : null;
+                    const body = weekly
+                      ? [
+                          `统计周期：${weekly.weekStart} ~ ${weekly.weekEnd} · 发布 ${weekly.publishedCount} 条`,
+                          `本周净增：${
+                            weekly.followerDelta !== null
+                              ? `${weekly.followerDelta >= 0 ? '+' : ''}${weekly.followerDelta.toLocaleString('zh-CN')}`
+                              : '—'
+                          }`,
+                          weekly.topWorks.length > 0
+                            ? `重点表现：${weekly.topWorks
+                                .slice(0, 2)
+                                .map((w) => `[${w.platform}] ${w.title}`)
+                                .join('；')}`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join('\n')
+                      : '暂无近 7 天汇总数据，已发送当前频道快照概览。';
+                    const res = await sendFeishuNotification({
+                      kind: 'weekly',
+                      title: '积微近 7 天创作者战报',
+                      body,
+                    });
+                    setCredFeedback(res.message);
+                  });
+                }}
+                disabled={busyCred || !creds?.feishu?.configured}
+                data-testid="settings-push-feishu-weekly-btn"
+              >
+                推送近期周报
+              </SketchButton>
+              {creds?.feishu?.configured && creds.feishu.source !== 'environment' ? (
+                <SketchButton
+                  variant="inline"
+                  size="sm"
+                  onClick={() => {
+                    void runCredAction(async () => {
+                      await saveCredentials({ feishuWebhook: { action: 'remove' } });
+                      setFeishuWebhookDraft('');
+                      await refreshSnapshot();
+                      setCredFeedback('已清除飞书机器人 Webhook。');
+                    });
+                  }}
+                  disabled={busyCred}
+                  data-testid="settings-remove-feishu-btn"
+                >
+                  清除
+                </SketchButton>
+              ) : null}
+            </div>
+            <p style={{ margin: 0, fontSize: '11.5px', color: 'var(--sketch-ink-muted)' }}>
+              Webhook 仅保存在本机凭证存储，界面只展示脱敏摘要，不会把完整地址回写页面。
+            </p>
+          </div>
+        </details>
+      </SketchCard>
 
       {/* Local Environment Check (yt-dlp / ffmpeg / node / chrome-edge) */}
       <SketchCard
@@ -809,7 +902,7 @@ export function ConnectionsSettingsTab() {
               本地依赖环境（{envReport?.readyCount ?? 0} / {envReport?.totalCount ?? 4} 就绪）
             </h2>
             <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--sketch-ink-muted)' }}>
-              平台：{envReport?.platform ?? '检测中…'} · 支持 yt-dlp、FFmpeg、Node.js (&ge; 22.5) 与 Chrome/Edge
+              系统：{formatPlatformOsLabel(envReport?.platform)} · 支持 yt-dlp、FFmpeg、Node.js (&ge; 22.5) 与 Chrome/Edge
             </p>
           </div>
           <SketchButton

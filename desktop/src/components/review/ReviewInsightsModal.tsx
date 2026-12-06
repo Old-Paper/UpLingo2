@@ -4,7 +4,15 @@ import {
   type BrandCommentInsightsDto,
   type WorkspaceSnapshotDto,
 } from '../../api';
-import { SketchButton, SketchCard } from '../sketchbook';
+import { useModalDialog } from '../../hooks/useDesktopWindowPolish';
+import {
+  copyCanvasPngToClipboard,
+  drawRoundedRect,
+  exportCanvasPng,
+  sampleThemeTokens,
+  wrapCjkText,
+} from '../../utils/canvasCardRenderer';
+import { formatCompactNumber, SketchButton, SketchCard } from '../sketchbook';
 import { addDaysToCivilDay, getLocalTodayDay } from '../../domain/followerTrends';
 import {
   computeReviewPatterns,
@@ -48,6 +56,8 @@ export function ReviewInsightsModal({
     getDefaultReportWeekStart(todayDay),
   );
   const [copied, setCopied] = useState(false);
+  const [pngStatus, setPngStatus] = useState<string | null>(null);
+  const [exportingPng, setExportingPng] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -55,28 +65,12 @@ export function ReviewInsightsModal({
       setBrandFilter(initialBrand);
       setWeekStart(getDefaultReportWeekStart(todayDay));
       setCopied(false);
+      setPngStatus(null);
+      setExportingPng(false);
     }
   }, [open, initialTab, initialBrand, todayDay]);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open) {
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal();
-        } else {
-          dialog.setAttribute('open', '');
-        }
-      }
-    } else if (dialog.open) {
-      if (typeof dialog.close === 'function') {
-        dialog.close();
-      } else {
-        dialog.removeAttribute('open');
-      }
-    }
-  }, [open]);
+  useModalDialog(dialogRef, open);
 
   useEffect(() => {
     if (!open || tab !== 'patterns') return;
@@ -132,6 +126,189 @@ export function ReviewInsightsModal({
     window.setTimeout(() => URL.revokeObjectURL(url), 500);
   };
 
+  const renderWeeklyBentoCanvas = (): HTMLCanvasElement | null => {
+    const tokens = sampleThemeTokens();
+    const w = 680;
+    const dpr = 2;
+    const topWorks = weeklyReport.topWorks.slice(0, 5);
+    const steps = weeklyReport.nextSteps.slice(0, 4);
+    const h = Math.max(
+      400,
+      210 + topWorks.length * 32 + (steps.length > 0 ? 44 + steps.length * 24 : 0) + 64,
+    );
+    const canvas = document.createElement('canvas');
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.scale(dpr, dpr);
+
+    ctx.fillStyle = tokens.paper;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.fillStyle = tokens.cardPaper;
+    drawRoundedRect(ctx, 24, 24, w - 48, h - 48, 18);
+    ctx.fill();
+    ctx.strokeStyle = tokens.inkBorder;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Header
+    const weeklyCreatorLabel = brandFilter
+      ? brandFilter
+      : availableBrands.length === 1
+        ? availableBrands[0]
+        : availableBrands.length > 1
+          ? `${availableBrands[0]} 等 ${availableBrands.length} 个频道`
+          : '我的频道';
+    ctx.fillStyle = tokens.inkMuted;
+    ctx.font = `600 12.5px ${tokens.fontSans}`;
+    ctx.fillText(
+      `${weeklyCreatorLabel} · 创作周报`,
+      52,
+      62,
+    );
+    ctx.textAlign = 'right';
+    ctx.font = `500 12px ${tokens.fontSans}`;
+    ctx.fillText(`${weeklyReport.weekStart} ~ ${weeklyReport.weekEnd}`, w - 52, 62);
+    ctx.textAlign = 'left';
+
+    // 3 Bento KPI tiles
+    const kpiW = (w - 104 - 20) / 3;
+    const kpis = [
+      {
+        label: '本周净增粉丝',
+        value:
+          weeklyReport.followerDelta !== null
+            ? `${weeklyReport.followerDelta >= 0 ? '+' : ''}${weeklyReport.followerDelta.toLocaleString('zh-CN')}`
+            : '—',
+        color:
+          weeklyReport.followerDelta !== null && weeklyReport.followerDelta > 0
+            ? tokens.deltaUp
+            : weeklyReport.followerDelta !== null && weeklyReport.followerDelta < 0
+              ? tokens.deltaDown
+              : tokens.ink,
+      },
+      {
+        label: '本周发布作品',
+        value: `${weeklyReport.publishedCount} 条`,
+        color: tokens.ink,
+      },
+      {
+        label: '已完成复盘',
+        value: `${weeklyReport.reviewedCount} 条`,
+        color: tokens.positiveGreen,
+      },
+    ];
+    kpis.forEach((k, idx) => {
+      const kx = 52 + idx * (kpiW + 10);
+      ctx.fillStyle = tokens.subtlePaper;
+      drawRoundedRect(ctx, kx, 82, kpiW, 64, 10);
+      ctx.fill();
+      ctx.fillStyle = tokens.inkMuted;
+      ctx.font = `500 11.5px ${tokens.fontSans}`;
+      ctx.fillText(k.label, kx + 14, 104);
+      ctx.fillStyle = k.color;
+      ctx.font = `600 22px ${tokens.fontSans}`;
+      ctx.fillText(k.value, kx + 14, 134);
+    });
+
+    let y = 174;
+    if (topWorks.length > 0) {
+      ctx.fillStyle = tokens.inkMuted;
+      ctx.font = `600 12px ${tokens.fontSans}`;
+      ctx.fillText('本周重点作品', 52, y);
+      y += 14;
+      for (const item of topWorks) {
+        ctx.fillStyle = tokens.subtlePaper;
+        drawRoundedRect(ctx, 52, y, w - 104, 26, 7);
+        ctx.fill();
+        ctx.fillStyle = tokens.ink;
+        ctx.font = `500 12px ${tokens.fontSans}`;
+        const label = `[${item.platform}] ${item.title}`;
+        const wrapped = wrapCjkText(ctx, label, w - 250, 1);
+        ctx.fillText(wrapped[0] ?? label, 62, y + 17);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = tokens.inkMuted;
+        const metric =
+          item.value !== null
+            ? `${formatCompactNumber(item.value)} ${item.basis}${item.paceLabel ? ` · ${item.paceLabel}` : ''}`
+            : '暂无数据';
+        ctx.fillText(metric, w - 62, y + 17);
+        ctx.textAlign = 'left';
+        y += 32;
+      }
+    }
+
+    if (steps.length > 0) {
+      y += 10;
+      ctx.fillStyle = tokens.inkMuted;
+      ctx.font = `600 12px ${tokens.fontSans}`;
+      ctx.fillText('下周改进清单', 52, y);
+      y += 18;
+      ctx.fillStyle = tokens.ink;
+      ctx.font = `400 12px ${tokens.fontSans}`;
+      for (const step of steps) {
+        const lines = wrapCjkText(ctx, `· ${step}`, w - 108, 1);
+        ctx.fillText(lines[0] ?? step, 56, y);
+        y += 22;
+      }
+    }
+
+    ctx.strokeStyle = tokens.inkFaint;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(52, h - 62);
+    ctx.lineTo(w - 52, h - 62);
+    ctx.stroke();
+
+    ctx.fillStyle = tokens.inkMuted;
+    ctx.font = `500 11.5px ${tokens.fontSans}`;
+    ctx.fillText('积微 Inchwise · 本地创作者周复盘', 52, h - 42);
+    return canvas;
+  };
+
+  const handleCopyWeeklyPng = async () => {
+    if (exportingPng) return;
+    setExportingPng(true);
+    try {
+      const canvas = renderWeeklyBentoCanvas();
+      if (!canvas) {
+        setPngStatus('当前环境不支持生成长图');
+        return;
+      }
+      const ok = await copyCanvasPngToClipboard(canvas);
+      setPngStatus(ok ? '已复制周报长图 ✓' : '请点击导出周报 PNG');
+    } catch {
+      setPngStatus('复制图片失败');
+    } finally {
+      setExportingPng(false);
+    }
+  };
+
+  const handleExportWeeklyPng = async () => {
+    if (exportingPng) return;
+    setExportingPng(true);
+    try {
+      const canvas = renderWeeklyBentoCanvas();
+      if (!canvas) {
+        setPngStatus('当前环境不支持生成长图');
+        return;
+      }
+      const outcome = await exportCanvasPng(
+        canvas,
+        `inchwise-weekly-${weeklyReport.weekStart}.png`,
+      );
+      setPngStatus(
+        outcome.savedPath ? '周报长图已保存至「下载」✓' : '已导出周报 PNG ✓',
+      );
+    } catch (err) {
+      setPngStatus(err instanceof Error ? err.message : '导出 PNG 失败');
+    } finally {
+      setExportingPng(false);
+    }
+  };
+
   return (
     <dialog
       ref={dialogRef}
@@ -161,7 +338,6 @@ export function ReviewInsightsModal({
               type="button"
               role="tab"
               aria-selected={tab === 'patterns'}
-              aria-pressed={tab === 'patterns'}
               className="sketch-segmented-btn"
               onClick={() => setTab('patterns')}
               data-testid="insights-tab-patterns"
@@ -172,7 +348,6 @@ export function ReviewInsightsModal({
               type="button"
               role="tab"
               aria-selected={tab === 'weekly'}
-              aria-pressed={tab === 'weekly'}
               className="sketch-segmented-btn"
               onClick={() => setTab('weekly')}
               data-testid="insights-tab-weekly"
@@ -304,15 +479,42 @@ export function ReviewInsightsModal({
                   {copied ? '已复制 ✓' : '复制 Markdown'}
                 </SketchButton>
                 <SketchButton
-                  variant="primaryInk"
+                  variant="quiet"
                   size="sm"
                   onClick={handleDownloadMarkdown}
                   data-testid="weekly-export-md-btn"
                 >
                   导出 .md
                 </SketchButton>
+                <SketchButton
+                  variant="quiet"
+                  size="sm"
+                  disabled={exportingPng}
+                  onClick={() => void handleCopyWeeklyPng()}
+                  data-testid="weekly-copy-png-btn"
+                >
+                  复制长图
+                </SketchButton>
+                <SketchButton
+                  variant="primaryInk"
+                  size="sm"
+                  disabled={exportingPng}
+                  onClick={() => void handleExportWeeklyPng()}
+                  data-testid="weekly-export-png-btn"
+                >
+                  {exportingPng ? '生成中…' : '导出周报 PNG'}
+                </SketchButton>
               </div>
             </div>
+            {pngStatus ? (
+              <div
+                className="sketch-feedback sketch-feedback--ok"
+                role="status"
+                data-testid="weekly-png-status"
+              >
+                {pngStatus}
+              </div>
+            ) : null}
 
             <div className="wb-metric-grid">
               <div className="wb-metric-tile">

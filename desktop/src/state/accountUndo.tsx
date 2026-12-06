@@ -8,8 +8,8 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { undoDeleteAccount } from '../api';
-import { isEditableElement, useNavigation } from './navigation';
+import { subscribeStateUpdated, undoDeleteAccount } from '../api';
+import { isEditableElement, useNavigation, type NavigationTarget } from './navigation';
 import { useWorkspace } from './workspace';
 
 export interface PendingAccountUndo {
@@ -19,6 +19,22 @@ export interface PendingAccountUndo {
   brand: string;
 }
 
+export type UndoActionKind =
+  | 'account'
+  | 'schedule'
+  | 'benchmarkAccount'
+  | 'benchmarkVideo';
+
+export interface GenericUndoEntry {
+  id: string;
+  kind: UndoActionKind;
+  toastText: string;
+  successMessage: string;
+  onUndo: () => Promise<NavigationTarget | void>;
+  onDiscard?: () => void;
+  accountMeta?: PendingAccountUndo;
+}
+
 export interface UndoFeedbackMessage {
   type: 'ok' | 'error';
   message: string;
@@ -26,9 +42,11 @@ export interface UndoFeedbackMessage {
 
 export interface AccountUndoContextValue {
   pendingUndo: PendingAccountUndo | null;
+  activeUndo: GenericUndoEntry | null;
   undoFeedback: UndoFeedbackMessage | null;
   undoing: boolean;
   registerDeletedAccount: (entry: PendingAccountUndo) => void;
+  registerUndoAction: (entry: GenericUndoEntry) => void;
   performUndo: () => Promise<void>;
   dismissUndo: () => void;
 }
@@ -36,18 +54,25 @@ export interface AccountUndoContextValue {
 const AccountUndoContext = createContext<AccountUndoContextValue | null>(null);
 
 export function AccountUndoProvider({ children }: { children: ReactNode }) {
-  const { refreshSnapshot } = useWorkspace();
+  const { snapshot, isDemoMode, refreshSnapshot } = useWorkspace();
   const { navigateTo } = useNavigation();
-  const [pendingUndo, setPendingUndo] = useState<PendingAccountUndo | null>(null);
+  const [undoStack, setUndoStack] = useState<GenericUndoEntry[]>([]);
   const [undoFeedback, setUndoFeedback] = useState<UndoFeedbackMessage | null>(null);
   const [undoing, setUndoing] = useState(false);
 
-  const pendingUndoRef = useRef<PendingAccountUndo | null>(null);
+  const undoStackRef = useRef<GenericUndoEntry[]>([]);
   const undoingRef = useRef(false);
   const feedbackTimerRef = useRef<number | null>(null);
+  const prevWorkspaceRef = useRef<{ isDemoMode: boolean; stateId: string | null }>({
+    isDemoMode,
+    stateId: snapshot?.stateId ?? null,
+  });
 
-  pendingUndoRef.current = pendingUndo;
+  undoStackRef.current = undoStack;
   undoingRef.current = undoing;
+
+  const activeUndo = undoStack.length > 0 ? undoStack[undoStack.length - 1] : null;
+  const pendingUndo = activeUndo?.accountMeta ?? null;
 
   const clearFeedbackTimer = () => {
     if (feedbackTimerRef.current !== null) {
@@ -62,6 +87,53 @@ export function AccountUndoProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    const prev = prevWorkspaceRef.current;
+    const nextStateId = snapshot?.stateId ?? prev.stateId;
+    if (prev.isDemoMode !== isDemoMode) {
+      prevWorkspaceRef.current = { isDemoMode, stateId: snapshot?.stateId ?? null };
+      clearFeedbackTimer();
+      setUndoStack([]);
+      setUndoFeedback(null);
+      return;
+    }
+    if (prev.stateId && snapshot?.stateId && prev.stateId !== snapshot.stateId) {
+      for (const item of undoStackRef.current) {
+        item.onDiscard?.();
+      }
+      prevWorkspaceRef.current = { isDemoMode, stateId: snapshot.stateId };
+      clearFeedbackTimer();
+      setUndoStack([]);
+      setUndoFeedback(null);
+      return;
+    }
+    prevWorkspaceRef.current = { isDemoMode, stateId: nextStateId };
+  }, [isDemoMode, snapshot?.stateId]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void subscribeStateUpdated((ev) => {
+      if (disposed || ev.reason !== 'restore_backup') return;
+      for (const item of undoStackRef.current) {
+        item.onDiscard?.();
+      }
+      clearFeedbackTimer();
+      setUndoStack([]);
+      setUndoFeedback(null);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const scheduleFeedbackClear = useCallback(() => {
     clearFeedbackTimer();
     feedbackTimerRef.current = window.setTimeout(() => {
@@ -70,20 +142,54 @@ export function AccountUndoProvider({ children }: { children: ReactNode }) {
     }, 4500);
   }, []);
 
-  const registerDeletedAccount = useCallback((entry: PendingAccountUndo) => {
+  const registerUndoAction = useCallback((entry: GenericUndoEntry) => {
     clearFeedbackTimer();
     setUndoFeedback(null);
-    setPendingUndo(entry);
+    setUndoStack((prev) => {
+      if (prev.length >= 10) {
+        const evicted = prev.slice(0, prev.length - 9);
+        for (const item of evicted) {
+          item.onDiscard?.();
+        }
+        return [...prev.slice(prev.length - 9), entry];
+      }
+      return [...prev, entry];
+    });
   }, []);
+
+  const registerDeletedAccount = useCallback(
+    (entry: PendingAccountUndo) => {
+      registerUndoAction({
+        id: `account:${entry.undoId}`,
+        kind: 'account',
+        toastText: `已删除账号「${entry.displayName}」及其关联快照`,
+        successMessage: `已恢复账号「${entry.displayName}」及其历史快照。`,
+        accountMeta: entry,
+        onUndo: async () => {
+          const res = await undoDeleteAccount(entry.undoId);
+          return {
+            tab: 'accounts',
+            selectedBrand: entry.brand,
+            selectedAccountId: res.restoredAccountId,
+          };
+        },
+      });
+    },
+    [registerUndoAction],
+  );
 
   const dismissUndo = useCallback(() => {
     clearFeedbackTimer();
-    setPendingUndo(null);
+    for (const item of undoStackRef.current) {
+      item.onDiscard?.();
+    }
+    setUndoStack([]);
     setUndoFeedback(null);
   }, []);
 
   const performUndo = useCallback(async () => {
-    const current = pendingUndoRef.current;
+    const stack = undoStackRef.current;
+    const current = stack.length > 0 ? stack[stack.length - 1] : null;
     if (!current || undoingRef.current) {
       return;
     }
@@ -92,24 +198,25 @@ export function AccountUndoProvider({ children }: { children: ReactNode }) {
     setUndoFeedback(null);
     clearFeedbackTimer();
     try {
-      const res = await undoDeleteAccount(current.undoId);
-      setPendingUndo(null);
+      const target = await current.onUndo();
+      setUndoStack((prev) => prev.filter((item) => item.id !== current.id));
       await refreshSnapshot();
-      navigateTo({
-        tab: 'accounts',
-        selectedBrand: current.brand,
-        selectedAccountId: res.restoredAccountId,
-      });
+      if (target) {
+        navigateTo(target);
+      }
       setUndoFeedback({
         type: 'ok',
-        message: `已恢复账号「${current.displayName}」及其历史快照。`,
+        message: current.successMessage,
       });
       scheduleFeedbackClear();
     } catch (err) {
-      setPendingUndo(null);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/已过期|不匹配|没有可撤销|已切换|恢复备份|已被占用|不存在/.test(msg)) {
+        setUndoStack((prev) => prev.filter((item) => item.id !== current.id));
+      }
       setUndoFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       });
       scheduleFeedbackClear();
     } finally {
@@ -128,7 +235,7 @@ export function AccountUndoProvider({ children }: { children: ReactNode }) {
       ) {
         return;
       }
-      if (!pendingUndoRef.current || undoingRef.current) {
+      if (undoStackRef.current.length === 0 || undoingRef.current) {
         return;
       }
       if (isEditableElement(event.target)) {
@@ -149,13 +256,24 @@ export function AccountUndoProvider({ children }: { children: ReactNode }) {
   const value = useMemo<AccountUndoContextValue>(
     () => ({
       pendingUndo,
+      activeUndo,
       undoFeedback,
       undoing,
       registerDeletedAccount,
+      registerUndoAction,
       performUndo,
       dismissUndo,
     }),
-    [pendingUndo, undoFeedback, undoing, registerDeletedAccount, performUndo, dismissUndo],
+    [
+      pendingUndo,
+      activeUndo,
+      undoFeedback,
+      undoing,
+      registerDeletedAccount,
+      registerUndoAction,
+      performUndo,
+      dismissUndo,
+    ],
   );
 
   return (

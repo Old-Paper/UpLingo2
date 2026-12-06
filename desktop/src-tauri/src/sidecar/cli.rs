@@ -930,6 +930,7 @@ fn run_snapshot_add(args: &[String], is_dry_run: bool, store: &mut WorkspaceStor
         status_override: None,
         submitted_by: None,
         submitted_at: None,
+    replace_snapshot_id: None,
     };
 
     match store.record_account_snapshot(params, now) {

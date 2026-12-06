@@ -308,7 +308,7 @@ describe('SettingsPage (FI-12c) comprehensive behavior', () => {
     // Data source switch
     fireEvent.click(screen.getByTestId('datasource-option-monid'));
     await waitFor(() => {
-      expect(screen.getByTestId('settings-datasource-card')).toHaveTextContent('当前主数据源：monid');
+      expect(screen.getByTestId('settings-datasource-card')).toHaveTextContent('当前主数据源：Monid');
     });
 
     // AI connection error redacts typed secret!
@@ -483,6 +483,37 @@ describe('SettingsPage (FI-12c) comprehensive behavior', () => {
       };
       expect(snap.accounts).toHaveLength(1);
       expect(snap.accounts[0].displayName).toBe('原始账号');
+    });
+  });
+
+  it('saves Feishu Webhook with masked status, sends interactive test card, and clears cleanly', async () => {
+    const bridge = new InMemoryDesktopBridge();
+    window.__INCHWISE_MOCK_BRIDGE__ = bridge;
+
+    render(<App />);
+    fireEvent.click(await screen.findByTestId('settings-tab-connections'));
+
+    const details = await screen.findByTestId('feishu-settings-section');
+    details.setAttribute('open', 'true');
+
+    const hookSecret = 'https://open.feishu.cn/open-apis/bot/v2/hook/secret-99887766';
+    fireEvent.change(screen.getByTestId('settings-feishu-webhook-input'), {
+      target: { value: hookSecret },
+    });
+    fireEvent.click(screen.getByTestId('settings-save-feishu-btn'));
+
+    const feedback = await screen.findByTestId('settings-cred-feedback');
+    expect(feedback).toHaveTextContent('已保存飞书机器人 Webhook');
+    expect(details).not.toHaveTextContent('secret-99887766');
+
+    fireEvent.click(screen.getByTestId('settings-test-feishu-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('settings-cred-feedback')).toHaveTextContent('已发送飞书交互战报卡片');
+    });
+
+    fireEvent.click(screen.getByTestId('settings-remove-feishu-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('settings-cred-feedback')).toHaveTextContent('已清除飞书机器人 Webhook');
     });
   });
 });

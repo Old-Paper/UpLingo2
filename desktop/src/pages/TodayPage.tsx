@@ -8,25 +8,34 @@ import {
   type RefreshMode,
 } from '../api';
 import { sidecarCollect } from '../api/sidecar';
+import { createPreloadableLazy } from '../hooks/usePreloadableLazy';
 import {
   addDaysToCivilDay,
   buildPublishedWorks,
+  computeBrandTodayFollowersSummary,
   computeFollowerMilestone,
   computeFollowerTrend,
   computeSystemHealth,
   formatHeaderDate,
   formatHeroFollowers,
   formatMonthDay,
+  formatUpdateTimeLabel,
   getLocalTodayDay,
 } from '../domain/followerTrends';
+import { computeGoldenRadarItems } from '../domain/workReview';
+import { FollowerGrowthChart } from '../components/today/FollowerGrowthChart';
+import { FollowerMilestoneBar } from '../components/today/FollowerMilestoneBar';
+import { PlatformCardGrid } from '../components/today/PlatformCardGrid';
+import { RecentWorksGrid } from '../components/today/RecentWorksGrid';
+import { SystemHealthBar } from '../components/today/SystemHealthBar';
+
+const todayShareCardLazy = createPreloadableLazy(() =>
+  import('../components/today/TodayShareCardModal').then((m) => m.TodayShareCardModal),
+);
+const LazyTodayShareCardModal = todayShareCardLazy.Component;
 import {
-  FollowerGrowthChart,
-  FollowerMilestoneBar,
-  PlatformCardGrid,
-  RecentWorksGrid,
-  SystemHealthBar,
-} from '../components/today';
-import {
+  API_SUPPORTED_PLATFORMS,
+  NO_PUBLIC_VIEWS_PLATFORMS,
   ConfettiBurst,
   CreatorAvatar,
   DeltaBadge,
@@ -45,16 +54,35 @@ import { useUiPreferences } from '../state/preferences';
 import { useWorkspace } from '../state/workspace';
 import { REFRESH_REQUEST_EVENT } from '../hooks/useDesktopWindowPolish';
 
-const API_SUPPORTED_PLATFORMS = new Set([
-  'B站',
-  '小红书',
-  '抖音',
-  '视频号',
-  'YouTube',
-  'TikTok',
-]);
-
 let cachedEnvReport: LocalEnvironmentReportDto | null = null;
+
+export const OPEN_SHARE_CARD_EVENT = 'inchwise:open-share-card';
+const DISMISSED_GOLDEN_RADAR_KEY = 'inchwise.ui.dismissedGoldenRadarKeys';
+const MAX_DISMISSED_GOLDEN_RADAR_KEYS = 50;
+
+function readDismissedGoldenRadarKeys(): string[] {
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_GOLDEN_RADAR_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string' && item.length > 0).slice(-MAX_DISMISSED_GOLDEN_RADAR_KEYS)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeDismissedGoldenRadarKeys(keys: string[]): void {
+  try {
+    window.localStorage.setItem(
+      DISMISSED_GOLDEN_RADAR_KEY,
+      JSON.stringify(keys.slice(-MAX_DISMISSED_GOLDEN_RADAR_KEYS)),
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function resetTodayEnvCacheForTest(): void {
   cachedEnvReport = null;
@@ -70,8 +98,14 @@ interface BrandRosterItem {
 }
 
 export function TodayPage() {
-  const { snapshot, isTauri, refreshSnapshot } = useWorkspace();
-  const { navigateTo } = useNavigation();
+  const { snapshot, isTauri, isDemoMode, refreshSnapshot, enterDemoMode } = useWorkspace();
+  const {
+    globalBrand,
+    setGlobalBrand,
+    navigateTo,
+    pendingOpenShareCard,
+    clearPendingOpenShareCard,
+  } = useNavigation();
   const { preferences, updatePreferences, toggleHiddenPlatform } = useUiPreferences();
 
   const [todayDay, setTodayDay] = useState<string>(() => getLocalTodayDay());
@@ -79,6 +113,9 @@ export function TodayPage() {
   const [envReport, setEnvReport] = useState<LocalEnvironmentReportDto | null>(cachedEnvReport);
   const [hoveredPlatform, setHoveredPlatform] = useState<string | null>(null);
   const [pinnedPlatform, setPinnedPlatform] = useState<string | null>(null);
+  const [dismissedRadarKeys, setDismissedRadarKeys] = useState<string[]>(() =>
+    readDismissedGoldenRadarKeys(),
+  );
 
   const [refreshing, setRefreshing] = useState(false);
   const [browserCollecting, setBrowserCollecting] = useState(false);
@@ -89,8 +126,10 @@ export function TodayPage() {
   const [refreshSummary, setRefreshSummary] = useState<string | null>(null);
   const [refreshErrors, setRefreshErrors] = useState<string[]>([]);
   const [refreshWarnings, setRefreshWarnings] = useState<string[]>([]);
+  const [failedPlatforms, setFailedPlatforms] = useState<Set<string>>(() => new Set());
   const [showBrowserLoginShortcut, setShowBrowserLoginShortcut] = useState(false);
   const [confettiKey, setConfettiKey] = useState(0);
+  const [shareCardOpen, setShareCardOpen] = useState(false);
   const mountedRef = useRef(true);
   const refreshMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -181,136 +220,181 @@ export function TodayPage() {
 
   const works = useMemo(() => buildPublishedWorks(snapshot), [snapshot]);
 
-  const trend = useMemo(
-    () =>
-      computeFollowerTrend(snapshot, {
-        days: preferences.todayPeriodDays,
-        brand: preferences.todayChartBrand,
-        platform: preferences.todayChartPlatform,
-        hiddenPlatforms: preferences.hiddenPlatforms,
-        today: todayDay,
-      }),
-    [
-      snapshot,
-      preferences.todayPeriodDays,
-      preferences.todayChartBrand,
-      preferences.todayChartPlatform,
-      preferences.hiddenPlatforms,
-      todayDay,
-    ],
-  );
+  useEffect(() => {
+    const onOpenShareCard = () => {
+      setShareCardOpen(true);
+    };
+    window.addEventListener(OPEN_SHARE_CARD_EVENT, onOpenShareCard);
+    return () => {
+      window.removeEventListener(OPEN_SHARE_CARD_EVENT, onOpenShareCard);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingOpenShareCard) return;
+    setShareCardOpen(true);
+    clearPendingOpenShareCard();
+  }, [pendingOpenShareCard, clearPendingOpenShareCard]);
+
+  const goldenRadarTop = useMemo(() => {
+    const dismissedSet = new Set(dismissedRadarKeys);
+    const items = computeGoldenRadarItems(snapshot, globalBrand).filter(
+      (item) => !dismissedSet.has(`${item.accountId}:${item.workId}`),
+    );
+    return items[0] ?? null;
+  }, [snapshot, globalBrand, dismissedRadarKeys]);
+
+  const dismissGoldenRadarItem = (accountId: string, workId: string) => {
+    const key = `${accountId}:${workId}`;
+    setDismissedRadarKeys((prev) => {
+      if (prev.includes(key)) return prev;
+      const next = [...prev, key].slice(-MAX_DISMISSED_GOLDEN_RADAR_KEYS);
+      writeDismissedGoldenRadarKeys(next);
+      return next;
+    });
+  };
+
+  const topWorkForShare = useMemo(() => {
+    const brandFilter = globalBrand?.trim() || null;
+    const platFilter = preferences.todayChartPlatform
+      ? normalizePlatformName(preferences.todayChartPlatform)
+      : null;
+    const hiddenSet = new Set(
+      (preferences.hiddenPlatforms ?? []).map((p) => normalizePlatformName(p)),
+    );
+    const scoped = works.filter((w) => {
+      const normPlat = normalizePlatformName(w.platform);
+      if (brandFilter && w.brand.trim() !== brandFilter) return false;
+      if (platFilter && normPlat !== platFilter) return false;
+      if (!platFilter && hiddenSet.has(normPlat)) return false;
+      return true;
+    });
+    if (scoped.length === 0) return null;
+
+    const cutoff30 = addDaysToCivilDay(todayDay, -29);
+    const inLast30 = scoped.filter(
+      (w) => w.publishedDay !== null && w.publishedDay >= cutoff30 && w.publishedDay <= todayDay,
+    );
+    const isWithin30Days = inLast30.length > 0;
+    const pool = isWithin30Days ? inLast30 : scoped;
+    const scoreWork = (w: (typeof pool)[number]): number => {
+      const plat = normalizePlatformName(w.platform);
+      if (!NO_PUBLIC_VIEWS_PLATFORMS.has(plat) && w.views !== null && w.views > 0) {
+        return w.views;
+      }
+      if (w.likes !== null && w.likes > 0) {
+        return w.likes;
+      }
+      return !NO_PUBLIC_VIEWS_PLATFORMS.has(plat) ? (w.views ?? -1) : -1;
+    };
+
+    let best = pool[0];
+    let bestScore = scoreWork(best);
+    for (let i = 1; i < pool.length; i++) {
+      const candidate = pool[i];
+      const s = scoreWork(candidate);
+      if (s > bestScore) {
+        best = candidate;
+        bestScore = s;
+      }
+    }
+    return { work: best, isWithin30Days };
+  }, [
+    works,
+    globalBrand,
+    preferences.todayChartPlatform,
+    preferences.hiddenPlatforms,
+    todayDay,
+  ]);
 
   const trend90 = useMemo(
     () =>
       computeFollowerTrend(snapshot, {
         days: 90,
-        brand: preferences.todayChartBrand,
+        brand: globalBrand,
         platform: preferences.todayChartPlatform,
         hiddenPlatforms: preferences.hiddenPlatforms,
         today: todayDay,
       }),
     [
       snapshot,
-      preferences.todayChartBrand,
+      globalBrand,
       preferences.todayChartPlatform,
       preferences.hiddenPlatforms,
       todayDay,
     ],
   );
 
-  // Build A1 Brand Identity Cards across all enabled accounts (unaffected by active brand filter)
+  const trend = useMemo(
+    () =>
+      preferences.todayPeriodDays === 90
+        ? trend90
+        : computeFollowerTrend(snapshot, {
+            days: preferences.todayPeriodDays,
+            brand: globalBrand,
+            platform: preferences.todayChartPlatform,
+            hiddenPlatforms: preferences.hiddenPlatforms,
+            today: todayDay,
+          }),
+    [
+      snapshot,
+      trend90,
+      preferences.todayPeriodDays,
+      globalBrand,
+      preferences.todayChartPlatform,
+      preferences.hiddenPlatforms,
+      todayDay,
+    ],
+  );
+
+  // Build A1 Brand Identity Cards across all enabled accounts using shared computeBrandTodayFollowersSummary
   const brandRoster = useMemo<BrandRosterItem[]>(() => {
-    const yesterdayDay = addDaysToCivilDay(todayDay, -1);
-    const latestMap = new Map<string, { date: string; capturedAt: string; followers: number }>();
-    const yesterdayMap = new Map<string, { capturedAt: string; followers: number }>();
-
-    for (const snap of snapshot?.accountSnapshots ?? []) {
-      if (snap.status !== 'active') continue;
-      const prev = latestMap.get(snap.accountId);
-      if (
-        !prev ||
-        snap.date > prev.date ||
-        (snap.date === prev.date && snap.capturedAt > prev.capturedAt)
-      ) {
-        latestMap.set(snap.accountId, {
-          date: snap.date,
-          capturedAt: snap.capturedAt,
-          followers: snap.followers,
-        });
-      }
-      if (snap.date === yesterdayDay) {
-        const prevY = yesterdayMap.get(snap.accountId);
-        if (!prevY || snap.capturedAt > prevY.capturedAt) {
-          yesterdayMap.set(snap.accountId, {
-            capturedAt: snap.capturedAt,
-            followers: snap.followers,
-          });
-        }
-      }
-    }
-
     const brandOrder: string[] = [];
-    const seen = new Set<string>();
+    const accountsByBrand = new Map<string, typeof accounts>();
     for (const acc of accounts) {
       if (!acc.enabled) continue;
       const b = acc.brand.trim();
-      if (b && !seen.has(b)) {
-        seen.add(b);
+      if (!b) continue;
+      let list = accountsByBrand.get(b);
+      if (!list) {
+        list = [];
+        accountsByBrand.set(b, list);
         brandOrder.push(b);
       }
+      list.push(acc);
     }
 
     return brandOrder.map((brand) => {
-      const brandAccs = accounts.filter((a) => a.enabled && a.brand.trim() === brand);
+      const brandAccs = accountsByBrand.get(brand) ?? [];
       const platforms: string[] = [];
       const platSeen = new Set<string>();
-      let totalFollowers = 0;
-      let hasFollowers = false;
-      let todayDeltaSum = 0;
-      let hasTodayDelta = false;
-
       for (const acc of brandAccs) {
         const plat = normalizePlatformName(acc.platform);
         if (!platSeen.has(plat)) {
           platSeen.add(plat);
           platforms.push(plat);
         }
-        const latest = latestMap.get(acc.id);
-        if (latest) {
-          hasFollowers = true;
-          totalFollowers += latest.followers;
-          if (latest.date === todayDay) {
-            const ySnap = yesterdayMap.get(acc.id);
-            if (ySnap) {
-              todayDeltaSum += latest.followers - ySnap.followers;
-              hasTodayDelta = true;
-            }
-          }
-        }
       }
-
+      const summary = computeBrandTodayFollowersSummary(
+        accounts,
+        snapshot?.accountSnapshots,
+        brand,
+        todayDay,
+      );
       return {
         brand,
         avatarUrl: resolveBrandAvatarUrl(accounts, brand),
         platforms,
-        totalFollowers,
-        hasFollowers,
-        todayDelta: hasTodayDelta ? todayDeltaSum : null,
+        totalFollowers: summary.totalFollowers,
+        hasFollowers: summary.hasFollowers,
+        todayDelta: summary.todayDelta,
       };
     });
   }, [accounts, snapshot?.accountSnapshots, todayDay]);
 
-  // Auto-reset persisted filters if brands < 2 or selected platform is no longer visible
+  // Auto-reset persisted platform filter if selected platform is no longer visible
   useEffect(() => {
     if (!snapshot) return;
-    if (preferences.todayChartBrand && trend.availableBrands.length < 2) {
-      updatePreferences({ todayChartBrand: null });
-    } else if (
-      preferences.todayChartBrand &&
-      !trend.availableBrands.includes(preferences.todayChartBrand)
-    ) {
-      updatePreferences({ todayChartBrand: null });
-    }
     if (
       preferences.todayChartPlatform &&
       !trend.visiblePlatforms.includes(normalizePlatformName(preferences.todayChartPlatform))
@@ -319,9 +403,7 @@ export function TodayPage() {
     }
   }, [
     snapshot,
-    preferences.todayChartBrand,
     preferences.todayChartPlatform,
-    trend.availableBrands,
     trend.visiblePlatforms,
     updatePreferences,
   ]);
@@ -410,6 +492,7 @@ export function TodayPage() {
     setRefreshSummary(null);
     setRefreshErrors([]);
     setRefreshWarnings([]);
+    setFailedPlatforms(new Set());
     setShowBrowserLoginShortcut(false);
     setRefreshProgress(null);
 
@@ -425,6 +508,12 @@ export function TodayPage() {
       const errEntries = Object.entries(res.errors ?? {}).map(
         ([accId, msg]) => `${formatAccountErrorLabel(accId)}：${msg}`,
       );
+      const nextFailedPlats = new Set<string>();
+      for (const accId of Object.keys(res.errors ?? {})) {
+        const acc = accountById.get(accId);
+        if (acc) nextFailedPlats.add(normalizePlatformName(acc.platform));
+      }
+      setFailedPlatforms(nextFailedPlats);
       const warnEntries = (res.results ?? [])
         .filter((r) => Boolean(r.warning))
         .map((r) => `${formatAccountErrorLabel(r.accountId)}：${r.warning}`);
@@ -474,10 +563,11 @@ export function TodayPage() {
     setRefreshSummary(null);
     setRefreshErrors([]);
     setRefreshWarnings([]);
+    setFailedPlatforms(new Set());
     setShowBrowserLoginShortcut(false);
 
     try {
-      const targetBrand = preferences.todayChartBrand ?? null;
+      const targetBrand = globalBrand ?? null;
       const res = await sidecarCollect(targetBrand ? { brand: targetBrand } : {});
       if (!mountedRef.current) return;
       if (res.problems.length > 0) {
@@ -544,8 +634,8 @@ export function TodayPage() {
       navigateTo({ tab: 'accounts', selectedBrand: brand });
       return;
     }
-    const next = preferences.todayChartBrand === brand ? null : brand;
-    updatePreferences({ todayChartBrand: next });
+    const next = globalBrand === brand ? null : brand;
+    setGlobalBrand(next);
   };
 
   return (
@@ -565,47 +655,57 @@ export function TodayPage() {
               data-testid="today-date-label"
             >
               {headerDateText}
+              {trend.platformSeries.length > 0
+                ? (() => {
+                    const latestTs = trend.platformSeries.reduce<string | null>(
+                      (best, s) =>
+                        s.latestCapturedAt && (!best || s.latestCapturedAt > best)
+                          ? s.latestCapturedAt
+                          : best,
+                      null,
+                    );
+                    const lbl = formatUpdateTimeLabel(latestTs, todayDay);
+                    return lbl ? ` · ${lbl}` : '';
+                  })()
+                : ''}
             </span>
             <SystemHealthBar signals={healthSignals} onNavigate={navigateTo} />
+            <span
+              className={isTauri ? 'visually-hidden' : 'sketch-runtime-pill'}
+              title={
+                isTauri
+                  ? undefined
+                  : '当前处于独立 Web 预览环境（内存模拟工作区），未连接 Tauri 原生宿主。'
+              }
+              data-testid="runtime-status"
+            >
+              {isTauri ? (
+                `Tauri 原生宿主已连接 · state.json v2 (rev ${snapshot?.revision ?? 0})`
+              ) : (
+                <>
+                  <span aria-hidden="true">Web 预览环境</span>
+                  <span className="visually-hidden">
+                    当前处于独立 Web 预览环境（内存模拟工作区），未连接 Tauri 原生宿主。
+                  </span>
+                </>
+              )}
+            </span>
           </div>
-          <p
-            className={isTauri ? 'visually-hidden' : 'sketch-page-subtitle'}
-            data-testid="runtime-status"
-          >
-            {isTauri
-              ? `Tauri 原生宿主已连接 · state.json v2 (rev ${snapshot?.revision ?? 0})`
-              : '当前处于独立 Web 预览环境（内存模拟工作区），未连接 Tauri 原生宿主。'}
-          </p>
         </div>
 
         <div className="sketch-today-header-actions" ref={refreshMenuRef}>
           {accounts.length > 0 ? (
-            <SketchButton
-              variant="quiet"
-              size="sm"
-              className="sketch-header-ghost-btn"
-              onClick={() => void handleBrowserCollect()}
-              disabled={browserCollecting || refreshing}
-              title="使用本机已登录的平台账号采集最新粉丝数（免 API 额度，支持视频号等全部平台）"
-              data-testid="today-browser-collect-btn"
-            >
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-                className={browserCollecting ? 'sketch-spin-icon' : undefined}
+            <>
+              <SketchButton
+                variant="quiet"
+                size="sm"
+                onClick={() => setShareCardOpen(true)}
+                title="生成今日创作者增长战报卡片（支持复制文字与导出高清 PNG）"
+                data-testid="today-share-card-btn"
               >
-                <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.4" />
-                <ellipse cx="8" cy="8" rx="2.7" ry="6" stroke="currentColor" strokeWidth="1.2" />
-                <path d="M2.4 8h11.2" stroke="currentColor" strokeWidth="1.2" />
-              </svg>
-              <span>{browserCollecting ? '采集中…' : '用登录账号拉取'}</span>
-            </SketchButton>
-          ) : null}
-
-          <div className="sketch-split-refresh-wrap">
+                生成战报
+              </SketchButton>
+              <div className="sketch-split-refresh-wrap">
             <div className="sketch-split-refresh">
               <button
                 type="button"
@@ -619,7 +719,7 @@ export function TodayPage() {
                 }
                 title={
                   !gatewayConfigured
-                    ? '请先配置 Monid 或 TikHub 密钥'
+                    ? '请先配置 Monid 或 TikHub 密钥（可点右侧下拉改用登录浏览器同步）'
                     : eligibleBoundAccounts.length === 0
                       ? '暂无已绑定且启用网关同步的账号'
                       : allWorksFetchedToday
@@ -634,7 +734,7 @@ export function TodayPage() {
                   viewBox="0 0 16 16"
                   fill="none"
                   aria-hidden="true"
-                  className={refreshing ? 'sketch-spin-icon' : undefined}
+                  className={refreshing || browserCollecting ? 'sketch-spin-icon' : undefined}
                 >
                   <path
                     d="M13.2 8A5.2 5.2 0 1 1 11.7 4.3M13.2 2.8v2.7h-2.7"
@@ -644,27 +744,38 @@ export function TodayPage() {
                     strokeLinejoin="round"
                   />
                 </svg>
-                <span>{refreshing ? '刷新中…' : '一键刷新'}</span>
-                {!refreshing && allWorksFetchedToday ? (
+                <span>
+                  {browserCollecting ? '采集中…' : refreshing ? '同步中…' : '智能同步'}
+                </span>
+                {!refreshing && !browserCollecting && allWorksFetchedToday ? (
                   <span className="sketch-split-refresh-hint">仅刷粉丝</span>
                 ) : null}
               </button>
               <button
                 type="button"
                 className="sketch-split-refresh-caret"
-                aria-label="选择刷新方式"
+                aria-label="选择同步方式"
                 aria-haspopup="menu"
                 aria-expanded={refreshMenuOpen}
-                disabled={
-                  refreshing ||
-                  browserCollecting ||
-                  !gatewayConfigured ||
-                  eligibleBoundAccounts.length === 0
-                }
+                disabled={refreshing || browserCollecting || accounts.length === 0}
                 onClick={() => setRefreshMenuOpen((prev) => !prev)}
                 data-testid="today-refresh-menu-btn"
               >
-                ▾
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M2.75 4.5L6 7.75L9.25 4.5"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
               </button>
             </div>
 
@@ -681,6 +792,7 @@ export function TodayPage() {
                   type="button"
                   role="menuitem"
                   className="sketch-refresh-menu-item"
+                  disabled={!gatewayConfigured || eligibleBoundAccounts.length === 0}
                   onClick={() => void handleRefreshAll('smart')}
                   data-testid="refresh-mode-smart"
                 >
@@ -698,6 +810,7 @@ export function TodayPage() {
                   type="button"
                   role="menuitem"
                   className="sketch-refresh-menu-item"
+                  disabled={!gatewayConfigured || eligibleBoundAccounts.length === 0}
                   onClick={() => void handleRefreshAll('followersOnly')}
                   data-testid="refresh-mode-followers"
                 >
@@ -715,6 +828,7 @@ export function TodayPage() {
                   type="button"
                   role="menuitem"
                   className="sketch-refresh-menu-item"
+                  disabled={!gatewayConfigured || eligibleBoundAccounts.length === 0}
                   onClick={() => void handleRefreshAll('forceWithWorks')}
                   data-testid="refresh-mode-works"
                 >
@@ -727,6 +841,21 @@ export function TodayPage() {
                   </span>
                 </button>
                 <div className="sketch-refresh-menu-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="sketch-refresh-menu-item"
+                  onClick={() => void handleBrowserCollect()}
+                  data-testid="today-browser-collect-btn"
+                >
+                  <span className="sketch-refresh-menu-title">
+                    <span>用登录浏览器同步</span>
+                    <span className="sketch-refresh-menu-tag">免 API 额度</span>
+                  </span>
+                  <span className="sketch-refresh-menu-desc">
+                    通过本机已登录平台窗口采集粉丝数，支持视频号等全平台
+                  </span>
+                </button>
                 <button
                   type="button"
                   role="menuitem"
@@ -747,6 +876,8 @@ export function TodayPage() {
               </div>
             ) : null}
           </div>
+            </>
+          ) : null}
         </div>
       </header>
 
@@ -836,10 +967,101 @@ export function TodayPage() {
               onClick: () => navigateTo({ tab: 'accounts' }),
               prominent: true,
             }}
+            secondaryAction={
+              !isDemoMode
+                ? {
+                    label: '先看示例工作区',
+                    onClick: () => void enterDemoMode(),
+                    prominent: false,
+                    testId: 'enter-demo-workspace-btn',
+                  }
+                : undefined
+            }
           />
         </SketchCard>
       ) : (
         <>
+          {goldenRadarTop ? (
+            <div
+              className="sketch-feedback"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'nowrap',
+              }}
+              data-testid="today-golden-radar"
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  className="sketch-chip tabular-nums"
+                  style={{
+                    flexShrink: 0,
+                    color: goldenRadarTop.isHotWinner
+                      ? 'var(--sketch-delta-up)'
+                      : 'var(--sketch-ink)',
+                    fontWeight: 600,
+                  }}
+                >
+                  {goldenRadarTop.pillText}
+                </span>
+                <span
+                  title={`《${goldenRadarTop.title}》${goldenRadarTop.quadrantHint ? ` · ${goldenRadarTop.quadrantHint}` : ''}`}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    fontSize: 'var(--text-secondary)',
+                    color: 'var(--sketch-ink)',
+                  }}
+                >
+                  《{goldenRadarTop.title}》
+                  {goldenRadarTop.quadrantHint ? ` · ${goldenRadarTop.quadrantHint}` : ''}
+                </span>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <SketchButton
+                  variant="inline"
+                  size="sm"
+                  onClick={() =>
+                    navigateTo({
+                      tab: 'review',
+                      selectedAccountId: goldenRadarTop.accountId,
+                      selectedWorkId: goldenRadarTop.workId,
+                    })
+                  }
+                  data-testid="today-golden-radar-review-btn"
+                >
+                  去复盘 →
+                </SketchButton>
+                <SketchButton
+                  variant="inline"
+                  size="sm"
+                  aria-label="关闭这条新片提示"
+                  title="关闭这条新片提示"
+                  style={{ color: 'var(--sketch-ink-muted)', paddingInline: 6 }}
+                  onClick={() =>
+                    dismissGoldenRadarItem(goldenRadarTop.accountId, goldenRadarTop.workId)
+                  }
+                  data-testid="today-golden-radar-dismiss-btn"
+                >
+                  ×
+                </SketchButton>
+              </div>
+            </div>
+          ) : null}
+
           <div
             className="sketch-today-dashboard-stack"
             data-testid="today-follower-dashboard"
@@ -850,8 +1072,8 @@ export function TodayPage() {
                 <div className="sketch-today-hero-metrics">
                   <div className="sketch-today-hero-caption">
                     <span>
-                      {preferences.todayChartBrand
-                        ? `${preferences.todayChartBrand} · 合计粉丝`
+                      {globalBrand
+                        ? `${globalBrand} · 合计粉丝`
                         : '全平台总粉丝'}
                     </span>
                     {trend.laggingAccounts.length > 0 ? (
@@ -909,7 +1131,7 @@ export function TodayPage() {
                     data-testid="today-brand-roster"
                   >
                     {brandRoster.map((item) => {
-                      const isSelected = preferences.todayChartBrand === item.brand;
+                      const isSelected = globalBrand === item.brand;
                       return (
                         <button
                           key={item.brand}
@@ -981,12 +1203,14 @@ export function TodayPage() {
               works={works}
               bindings={bindings}
               pinnedPlatform={pinnedPlatform}
+              failedPlatforms={failedPlatforms}
               onPinPlatform={setPinnedPlatform}
               onHoverPlatform={setHoveredPlatform}
               onHidePlatform={(platform) => toggleHiddenPlatform(platform)}
               onShowAllHidden={() => updatePreferences({ hiddenPlatforms: [] })}
               onNavigate={navigateTo}
               onAfterRefresh={refreshSnapshot}
+              onBrowserFallback={() => void handleBrowserCollect()}
             />
 
             {/* Layer 3 (Center Golden Position): Follower Growth Curve */}
@@ -1008,12 +1232,8 @@ export function TodayPage() {
                     <select
                       className={brandRoster.length >= 2 ? 'visually-hidden' : 'sketch-select'}
                       aria-label="筛选品牌"
-                      value={preferences.todayChartBrand ?? ''}
-                      onChange={(e) =>
-                        updatePreferences({
-                          todayChartBrand: e.target.value || null,
-                        })
-                      }
+                      value={globalBrand ?? ''}
+                      onChange={(e) => setGlobalBrand(e.target.value || null)}
                       data-testid="today-brand-filter"
                     >
                       <option value="">全部账号</option>
@@ -1059,6 +1279,15 @@ export function TodayPage() {
                       data-testid="chart-mode-gain"
                     >
                       增量
+                    </button>
+                    <button
+                      type="button"
+                      className="sketch-segmented-btn"
+                      aria-pressed={preferences.todayChartMode === 'percent'}
+                      onClick={() => updatePreferences({ todayChartMode: 'percent' })}
+                      data-testid="chart-mode-percent"
+                    >
+                      相对增速 %
                     </button>
                     <button
                       type="button"
@@ -1118,6 +1347,34 @@ export function TodayPage() {
             refreshing={refreshing}
             onRefresh={() => void handleRefreshAll('forceWithWorks')}
             onNavigate={navigateTo}
+          />
+
+          <LazyTodayShareCardModal
+            open={shareCardOpen}
+            onClose={() => setShareCardOpen(false)}
+            creatorLabel={
+              globalBrand
+                ? globalBrand
+                : brandRoster.length === 1
+                  ? brandRoster[0].brand
+                  : brandRoster.length > 1
+                    ? `${brandRoster[0].brand} 等 ${brandRoster.length} 个频道`
+                    : '我的频道'
+            }
+            creatorAvatarUrl={
+              globalBrand
+                ? resolveBrandAvatarUrl(accounts, globalBrand)
+                : brandRoster[0]?.avatarUrl ?? null
+            }
+            scopeTitle={
+              globalBrand ? '合计粉丝' : '全平台总粉丝'
+            }
+            dateLabel={headerDateText}
+            periodDays={preferences.todayPeriodDays}
+            trend={trend}
+            milestone={milestone}
+            topWork={topWorkForShare?.work ?? null}
+            topWorkIsWithin30Days={topWorkForShare?.isWithin30Days ?? true}
           />
         </>
       )}

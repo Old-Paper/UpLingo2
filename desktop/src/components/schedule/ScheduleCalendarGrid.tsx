@@ -7,16 +7,69 @@ import {
 } from 'react';
 import { formatCompactNumber, PlatformLogo } from '../sketchbook';
 import { addDaysToCivilDay } from '../../domain/followerTrends';
-import type {
-  CalendarDayEntry,
-  CalendarPageData,
-  MonthGridCell,
+import {
+  stripRedundantPlatformPrefix,
+  type CalendarDayEntry,
+  type CalendarPageData,
+  type MonthGridCell,
 } from '../../domain/publishCalendar';
 
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'] as const;
 const GRID_GAP_PX = 5;
 const CELL_HEADER_OVERHEAD_PX = 31;
 const CHIP_ROW_STEP_PX = 22;
+
+interface MasterTopicChip {
+  key: string;
+  kind: 'published' | 'scheduled';
+  title: string;
+  platforms: string[];
+  primaryEntry: CalendarDayEntry;
+  entries: CalendarDayEntry[];
+  totalViews: number | null;
+}
+
+function groupDayMasterTopics(entries: CalendarDayEntry[]): MasterTopicChip[] {
+  const groups: MasterTopicChip[] = [];
+  const indexByKey = new Map<string, number>();
+
+  for (const entry of entries) {
+    const displayTitle = stripRedundantPlatformPrefix(entry.title);
+    const normTitle = displayTitle.trim().toLowerCase();
+    const key =
+      entry.kind === 'scheduled'
+        ? `sched::${entry.scheduleId}`
+        : entry.reconciledScheduleId
+          ? `pub-sched::${entry.reconciledScheduleId}`
+          : `${entry.kind}::${normTitle}`;
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, groups.length);
+      groups.push({
+        key: entry.id,
+        kind: entry.kind,
+        title:
+          entry.kind === 'scheduled'
+            ? stripRedundantPlatformPrefix(entry.schedule.title)
+            : displayTitle,
+        platforms: [entry.platform],
+        primaryEntry: entry,
+        entries: [entry],
+        totalViews: entry.kind === 'published' ? entry.views : null,
+      });
+    } else {
+      const grp = groups[existingIdx];
+      grp.entries.push(entry);
+      if (!grp.platforms.includes(entry.platform)) {
+        grp.platforms.push(entry.platform);
+      }
+      if (entry.kind === 'published' && entry.views !== null) {
+        grp.totalViews = (grp.totalViews ?? 0) + entry.views;
+      }
+    }
+  }
+  return groups;
+}
 
 export interface ScheduleCalendarGridProps {
   calendarData: CalendarPageData;
@@ -25,6 +78,11 @@ export interface ScheduleCalendarGridProps {
   onQuickAddDay: (day: string) => void;
   onActivateEntry: (entry: CalendarDayEntry) => void;
   onMoveScheduleDay?: (scheduleId: string, targetDay: string) => void | Promise<void>;
+  onDropBenchmarkIdea?: (
+    videoId: string,
+    targetDay: string,
+    silentCreate: boolean,
+  ) => void | Promise<void>;
 }
 
 export function ScheduleCalendarGrid({
@@ -34,6 +92,7 @@ export function ScheduleCalendarGrid({
   onQuickAddDay,
   onActivateEntry,
   onMoveScheduleDay,
+  onDropBenchmarkIdea,
 }: ScheduleCalendarGridProps) {
   const gridRef = useRef<HTMLDivElement | null>(null);
   const weekRows = Math.max(4, Math.ceil(calendarData.cells.length / 7));
@@ -95,25 +154,28 @@ export function ScheduleCalendarGrid({
   const renderCell = (cell: MonthGridCell) => {
     const isSelected = cell.day === selectedDay;
     const isDropTarget = dropTargetDay === cell.day;
-    const hasOverflow = cell.entries.length > fitRows;
-    const visibleChipCount = hasOverflow ? Math.max(0, fitRows - 1) : cell.entries.length;
-    const shown = cell.entries.slice(0, visibleChipCount);
-    const hidden = cell.entries.slice(visibleChipCount);
-    const overflow = hidden.length;
+    const topicChips = groupDayMasterTopics(cell.entries);
+    const hasOverflow = topicChips.length > fitRows;
+    const visibleChipCount = hasOverflow ? Math.max(0, fitRows - 1) : topicChips.length;
+    const shown = topicChips.slice(0, visibleChipCount);
+    const hidden = topicChips.slice(visibleChipCount);
+    const overflow = hidden.reduce((sum, g) => sum + g.entries.length, 0);
 
     let overflowPlatforms: string[] = [];
     if (overflow > 0) {
-      const shownSet = new Set(shown.map((e) => e.platform));
+      const shownSet = new Set(shown.flatMap((g) => g.platforms));
       const unseen: string[] = [];
       const seenAlready: string[] = [];
       const dedupe = new Set<string>();
-      for (const item of hidden) {
-        if (dedupe.has(item.platform)) continue;
-        dedupe.add(item.platform);
-        if (!shownSet.has(item.platform)) {
-          unseen.push(item.platform);
-        } else {
-          seenAlready.push(item.platform);
+      for (const grp of hidden) {
+        for (const plat of grp.platforms) {
+          if (dedupe.has(plat)) continue;
+          dedupe.add(plat);
+          if (!shownSet.has(plat)) {
+            unseen.push(plat);
+          } else {
+            seenAlready.push(plat);
+          }
         }
       }
       overflowPlatforms = [...unseen, ...seenAlready].slice(0, 6);
@@ -132,7 +194,7 @@ export function ScheduleCalendarGrid({
         data-testid={`calendar-cell-${cell.day}`}
         onClick={() => onSelectDay(cell.day)}
         onDragOver={(e) => {
-          if (!onMoveScheduleDay) return;
+          if (!onMoveScheduleDay && !onDropBenchmarkIdea) return;
           e.preventDefault();
           if (dropTargetDay !== cell.day) {
             setDropTargetDay(cell.day);
@@ -144,13 +206,19 @@ export function ScheduleCalendarGrid({
           }
         }}
         onDrop={(e) => {
-          if (!onMoveScheduleDay) return;
+          if (!onMoveScheduleDay && !onDropBenchmarkIdea) return;
           e.preventDefault();
           setDropTargetDay(null);
           const transferred = e.dataTransfer?.getData('text/plain') || draggingScheduleId;
           setDraggingScheduleId(null);
-          if (transferred) {
-            void onMoveScheduleDay(transferred, cell.day);
+          if (!transferred) return;
+          if (transferred.startsWith('bench:')) {
+            const videoId = transferred.slice('bench:'.length).trim();
+            if (videoId) {
+              void onDropBenchmarkIdea?.(videoId, cell.day, Boolean(e.altKey));
+            }
+          } else {
+            void onMoveScheduleDay?.(transferred, cell.day);
           }
         }}
       >
@@ -189,22 +257,26 @@ export function ScheduleCalendarGrid({
 
         <div
           className="wb-cell-entries"
-          data-single={cell.entries.length === 1 ? 'true' : 'false'}
+          data-single={topicChips.length === 1 ? 'true' : 'false'}
         >
-          {shown.map((entry) => {
+          {shown.map((chip) => {
+            const entry = chip.primaryEntry;
             const isScheduled = entry.kind === 'scheduled';
+            const isMasterTopic = chip.entries.length >= 2;
+            const platListLabel = chip.platforms.join(' / ');
             return (
               <div
-                key={entry.id}
+                key={chip.key}
                 className="wb-cell-chip"
-                data-kind={entry.kind}
+                data-kind={chip.kind}
+                data-master-topic={isMasterTopic ? 'true' : 'false'}
                 draggable={isScheduled && Boolean(onMoveScheduleDay)}
                 title={
-                  entry.kind === 'published' && entry.views !== null
-                    ? `${entry.platform} · ${entry.title} (${formatCompactNumber(entry.views)} 播放)`
+                  chip.kind === 'published' && chip.totalViews !== null
+                    ? `${platListLabel} · ${chip.title} (${formatCompactNumber(chip.totalViews)} 播放)`
                     : isScheduled
-                      ? `${entry.platform} · ${entry.title}（可拖拽改期，双击编辑）`
-                      : `${entry.platform} · ${entry.title}`
+                      ? `${platListLabel} · ${chip.title}（可拖拽改期，双击编辑）`
+                      : `${platListLabel} · ${chip.title}`
                 }
                 onDragStart={(e) => {
                   if (!isScheduled) return;
@@ -225,8 +297,12 @@ export function ScheduleCalendarGrid({
                   onActivateEntry(entry);
                 }}
               >
-                <PlatformLogo platform={entry.platform} size={11} />
-                <span className="wb-cell-chip-title">{entry.title}</span>
+                <span className="wb-cell-chip-logos">
+                  {chip.platforms.slice(0, 4).map((plat) => (
+                    <PlatformLogo key={plat} platform={plat} size={11} />
+                  ))}
+                </span>
+                <span className="wb-cell-chip-title">{chip.title}</span>
               </div>
             );
           })}
@@ -252,6 +328,23 @@ export function ScheduleCalendarGrid({
     );
   };
 
+  const dynamicRowTemplate = (() => {
+    const rows: string[] = [];
+    for (let w = 0; w < weekRows; w++) {
+      const slice = calendarData.cells.slice(w * 7, w * 7 + 7);
+      const hasActivity = slice.some((c) => c.entries.length > 0 || c.isToday);
+      const allFutureEmpty = slice.length > 0 && slice.every((c) => c.isFuture && c.entries.length === 0);
+      if (hasActivity) {
+        rows.push('minmax(96px, 1.35fr)');
+      } else if (allFutureEmpty) {
+        rows.push('minmax(66px, 0.85fr)');
+      } else {
+        rows.push('minmax(76px, 1fr)');
+      }
+    }
+    return rows.join(' ');
+  })();
+
   return (
     <div className="wb-calendar-shell">
       <div className="wb-calendar-weekdays" aria-hidden="true">
@@ -267,7 +360,12 @@ export function ScheduleCalendarGrid({
         tabIndex={0}
         aria-label="发布排期月历"
         className="wb-calendar-grid"
-        style={{ '--cal-weeks': weekRows } as CSSProperties}
+        style={
+          {
+            '--cal-weeks': weekRows,
+            gridTemplateRows: dynamicRowTemplate,
+          } as CSSProperties
+        }
         onKeyDown={handleGridKeyDown}
         data-testid="schedule-calendar-grid"
       >

@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -363,7 +362,7 @@ impl ManagedSidecarState {
             return Err(clean_err);
         }
 
-        let base_url = format!("http://127.0.0.1:{}", cfg.port);
+        let base_url = resolve_widget_base_url(cfg.port, Some(paths), None);
         let msg = format!("iPhone 只读小组件网关运行中：{base_url}");
         self.set_last_message(&msg);
 
@@ -384,6 +383,7 @@ impl ManagedSidecarState {
             return false;
         };
         h.tree.kill(&mut h.child, true).await;
+        h.drain_task.abort();
         drop(h);
         true
     }
@@ -813,7 +813,7 @@ pub fn ensure_sidecar_config(
     if modified {
         write_config_atomic_0600(&paths.config_path, &Value::Object(obj.clone()))?;
     } else {
-        enforce_0600(&paths.config_path);
+        let _ = crate::state::persistence::set_file_0600(&paths.config_path);
     }
 
     let profiles = obj
@@ -1012,46 +1012,11 @@ fn write_config_atomic_0600(path: &Path, val: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("无效配置路径：{}", path.display()))?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("创建 Sidecar 配置目录失败（{}）：{e}", parent.display()))?;
-    let serialized = serde_json::to_string_pretty(val)
+    let mut bytes = serde_json::to_vec_pretty(val)
         .map_err(|e| format!("序列化 Sidecar 配置失败：{e}"))?;
-    let tmp = parent.join(format!(".config-{}.tmp", Uuid::new_v4().simple()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(serialized.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入 Sidecar 配置临时文件失败：{err}"));
-    }
-    enforce_0600(&tmp);
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("保存 Sidecar 配置失败：{err}"));
-    }
-    enforce_0600(path);
-    Ok(())
-}
-
-fn enforce_0600(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    bytes.push(b'\n');
+    crate::state::persistence::atomic_write_bytes(path, ".config-", &bytes)
+        .map_err(|e| format!("保存 Sidecar 配置失败：{e}"))
 }
 
 pub fn is_secret_env_key(key: &str) -> bool {
@@ -1068,15 +1033,19 @@ pub fn is_secret_env_key(key: &str) -> bool {
         || upper.ends_with("_TOKEN")
 }
 
-pub fn build_child_env(
+pub fn build_child_env_from_iter<I>(
+    vars: I,
     node_bin: &Path,
     paths: &SidecarPaths,
     inchwise_bin: &Path,
-) -> Vec<(OsString, OsString)> {
+) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     let mut filtered: BTreeMap<OsString, OsString> = BTreeMap::new();
     let mut existing_path: Option<OsString> = None;
 
-    for (k, v) in std::env::vars_os() {
+    for (k, v) in vars {
         let key_str = k.to_string_lossy();
         if is_secret_env_key(&key_str) {
             continue;
@@ -1130,8 +1099,41 @@ pub fn build_child_env(
     filtered.into_iter().collect()
 }
 
+pub fn build_child_env(
+    node_bin: &Path,
+    paths: &SidecarPaths,
+    inchwise_bin: &Path,
+) -> Vec<(OsString, OsString)> {
+    build_child_env_from_iter(std::env::vars_os(), node_bin, paths, inchwise_bin)
+}
+
 fn is_noisy_node_warning(line: &str) -> bool {
     line.contains("ExperimentalWarning: SQLite") || line.contains("node --trace-warnings")
+}
+
+/// [FORK-FIX]: Only `login` needs a browser that outlives Node; every other hub command
+/// must stay inside a Job that is terminated as one tree.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum WindowsJobPolicy {
+    ChildOnly,
+    TerminateTreeOnTimeout,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsJobPolicy {
+    fn for_hub(command: Option<&str>) -> Self {
+        if command == Some("login") {
+            Self::ChildOnly
+        } else {
+            Self::TerminateTreeOnTimeout
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn hub_command_is_interactive_login(args: &[String]) -> bool {
+    WindowsJobPolicy::for_hub(args.first().map(String::as_str)) == WindowsJobPolicy::ChildOnly
 }
 
 pub async fn run_hub_command(
@@ -1161,7 +1163,7 @@ pub async fn run_hub_command(
 
     // [FORK-FIX]: Only interactive login lets the browser leave Node's Windows Job.
     #[cfg(windows)]
-    let is_login = args.first().is_some_and(|arg| arg == "login");
+    let is_login = hub_command_is_interactive_login(args);
     #[cfg(windows)]
     let spawn = if is_login {
         process_tree::spawn_interactive
@@ -1461,11 +1463,55 @@ pub fn local_lan_host() -> String {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is a stack-allocated fixed buffer with valid length passed to `gethostname`.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(raw) = std::str::from_utf8(&buf[..end]) {
+                let host = raw.trim();
+                if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                    return if host.ends_with(".local") {
+                        host.to_string()
+                    } else {
+                        format!("{host}.local")
+                    };
+                }
+            }
+        }
+    }
     "127.0.0.1".to_string()
 }
 
-pub fn build_install_url(port: u16, widget_token: &str) -> String {
-    let host = local_lan_host();
+pub fn read_tunnel_url_from_db_dir(db_path: &Path) -> Option<String> {
+    let tunnel_path = db_path.parent()?.join("tunnel.json");
+    let raw = std::fs::read_to_string(tunnel_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let url = val.get("url")?.as_str()?.trim();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Some(url.trim_end_matches('/').to_string())
+    } else {
+        None
+    }
+}
+
+pub fn resolve_widget_base_url(
+    port: u16,
+    paths: Option<&SidecarPaths>,
+    public_url: Option<&str>,
+) -> String {
+    if let Some(pub_url) = public_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return pub_url.trim_end_matches('/').to_string();
+    }
+    if let Some(tunnel_url) = paths.and_then(|p| read_tunnel_url_from_db_dir(&p.db_path)) {
+        return tunnel_url;
+    }
+    format!("http://{}:{port}", local_lan_host())
+}
+
+pub fn build_install_url_with_base(base_url: &str, widget_token: &str) -> String {
     let encoded: String = widget_token
         .bytes()
         .flat_map(|b| {
@@ -1476,12 +1522,26 @@ pub fn build_install_url(port: u16, widget_token: &str) -> String {
             }
         })
         .collect();
-    format!("http://{host}:{port}/widget?t={encoded}")
+    format!("{}/widget?t={encoded}", base_url.trim_end_matches('/'))
+}
+
+// [FORK-FIX]: Windows job handling lives in `crate::process_tree`, which owns each
+// child before its first instruction; keep only the URL helper and the exit hook here.
+pub fn build_install_url(port: u16, widget_token: &str) -> String {
+    let host = local_lan_host();
+    build_install_url_with_base(&format!("http://{host}:{port}"), widget_token)
+}
+
+/// Terminates any in-flight Windows tool process trees when the desktop app exits,
+/// leaving user-launched `login` browsers intact (they break away from their Job).
+pub fn terminate_active_hub_jobs_blocking() {
+    #[cfg(windows)]
+    crate::process_tree::terminate_all_jobs();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::strip_windows_verbatim;
+    use super::{strip_windows_verbatim, WindowsJobPolicy};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1498,5 +1558,46 @@ mod tests {
             strip_windows_verbatim(Path::new("/opt/inchwise/sidecar")),
             PathBuf::from("/opt/inchwise/sidecar")
         );
+    }
+
+    #[test]
+    fn windows_job_lifetime_matches_sidecar_command() {
+        let login = WindowsJobPolicy::for_hub(Some("login"));
+        assert_eq!(login, WindowsJobPolicy::ChildOnly);
+        for command in ["doctor", "collect", "comments"] {
+            let policy = WindowsJobPolicy::for_hub(Some(command));
+            assert_eq!(policy, WindowsJobPolicy::TerminateTreeOnTimeout);
+        }
+    }
+
+    #[test]
+    fn prop_windows_job_policy_never_detaches_any_other_hub_command() {
+        // Property (Bug 4 / v1.0.1): only `login` may detach, so every other hub.mjs
+        // invocation keeps its browser and helpers inside one terminable Job.
+        let mut seed: u64 = 0x51de_cafe_0004;
+        let next_u64 = |s: &mut u64| {
+            *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789-_";
+        assert_eq!(WindowsJobPolicy::for_hub(None), WindowsJobPolicy::TerminateTreeOnTimeout);
+        assert_eq!(WindowsJobPolicy::for_hub(Some("login")), WindowsJobPolicy::ChildOnly);
+
+        for _ in 0..500 {
+            let len = (next_u64(&mut seed) % 16) as usize;
+            let mut cmd = String::with_capacity(len);
+            for _ in 0..len {
+                cmd.push(alphabet[(next_u64(&mut seed) as usize) % alphabet.len()] as char);
+            }
+            let policy = WindowsJobPolicy::for_hub(Some(&cmd));
+            if cmd == "login" {
+                assert_eq!(policy, WindowsJobPolicy::ChildOnly);
+            } else {
+                assert_eq!(policy, WindowsJobPolicy::TerminateTreeOnTimeout);
+            }
+        }
     }
 }

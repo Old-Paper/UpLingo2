@@ -2,7 +2,7 @@ import {
   formatMonthDay,
   type FollowerMilestone,
 } from '../../domain/followerTrends';
-import { formatCompactNumber } from '../sketchbook';
+import { formatCompactNumber, formatIntegerZh } from '../sketchbook';
 
 export interface FollowerMilestoneBarProps {
   milestone: FollowerMilestone | null;
@@ -86,7 +86,7 @@ export function FollowerMilestoneBar({ milestone }: FollowerMilestoneBarProps) {
       </div>
       <span>
         距 <strong style={{ color: 'var(--sketch-ink)' }} className="tabular-nums">{formatCompactNumber(milestone.target)}</strong> 还差{' '}
-        <span className="tabular-nums">{new Intl.NumberFormat('zh-CN').format(milestone.remaining)}</span>
+        <span className="tabular-nums">{formatIntegerZh(milestone.remaining)}</span>
         {etaText ? ` · ${etaText}` : ''}
         {milestone.streak >= 3 ? ` · 已连续 ${milestone.streak} 天涨粉` : ''}
       </span>

@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "platforms": {
+    "bilibili": {
+      "loginUrl": "https://member.bilibili.com/platform/upload/video/frame",
+      "follower": {
+        "url": "https://member.bilibili.com/platform/home",
+        "statApi": "/x/web/index/stat",
+        "graphApi": "/x/web/data/v2/overview/stat/graph?period=2&s_locale=zh_CN&type=fan"
+      },
+      "comments": {
+        "viewApi": "https://api.bilibili.com/x/web-interface/view",
+        "replyApi": "https://api.bilibili.com/x/v2/reply"
+      }
+    },
+    "xhs": {
+      "loginUrl": "https://creator.xiaohongshu.com/publish/publish?source=official&target=video",
+      "follower": {
+        "url": "https://creator.xiaohongshu.com/statistics/fans-data",
+        "apiPath": "/api/galaxy/creator/data/fans/overall_new"
+      },
+      "comments": {
+        "postedApi": "/api/galaxy/v2/creator/note/user/posted"
+      }
+    },
+    "douyin": {
+      "loginUrl": "https://creator.douyin.com/creator-micro/content/upload",
+      "follower": {
+        "url": "https://creator.douyin.com/creator-micro/home",
+        "userApi": "/web/api/media/user/info/",
+        "fansApi": "/janus/douyin/creator/data/overview/dashboard/fans?recent_days=30"
+      },
+      "comments": {
+        "listApi": "/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/"
+      }
+    },
+    "channels": {
+      "loginUrl": "https://channels.weixin.qq.com/platform/post/create",
+      "follower": {
+        "url": "https://channels.weixin.qq.com/platform/statistic/follower",
+        "shadowHost": "wujie-app",
+        "totalRegex": "关注者总数 \\| ([\\d,.万]+)",
+        "historyRegex": "(\\d{4})\\/(\\d{1,2})\\/(\\d{1,2}) \\| (-?[\\d,]+) \\| ([\\d,]+) \\| ([\\d,]+) \\| ([\\d,]+)"
+      }
+    },
+    "youtube": {
+      "loginUrl": "https://studio.youtube.com/",
+      "follower": {
+        "url": "https://studio.youtube.com/",
+        "subscribersRegex": "(?:当前订阅人数|Current subscribers)\\s*\\n?\\s*([\\d,.]+\\s*[万KM]?)",
+        "joinUrlRegex": "\\/youtubei\\/v1\\/yta_web\\/join",
+        "channelLinkSelector": "a[href^=\"/channel/\"]"
+      },
+      "comments": {
+        "nextApi": "/youtubei/v1/next?prettyPrint=false"
+      }
+    },
+    "x": {
+      "loginUrl": "https://x.com/home",
+      "follower": {
+        "urlTemplate": "https://x.com/{handle}",
+        "linkSelector": "a[href$=\"/verified_followers\"],a[href$=\"/followers\"]"
+      }
+    },
+    "instagram": {
+      "loginUrl": "https://www.instagram.com/",
+      "follower": {
+        "url": "https://www.instagram.com/",
+        "avatarRegex": "的头像|profile picture",
+        "followersRegex": "([\\d,.]+\\s*[万KM]?)\\s*(?:粉丝|位粉丝|followers)"
+      }
+    },
+    "tiktok": {
+      "loginUrl": "https://www.tiktok.com/tiktokstudio",
+      "loginCheck": {
+        "loggedOutUrlRegex": "\\/(login|passport|signin)",
+        "loggedOutTextRegex": "Log in to TikTok|Use QR code|扫码登录|Sign up for TikTok",
+        "loggedInSelector": "[data-e2e=\"profile-icon\"], [data-e2e=\"upload-icon\"], a[href^=\"/@\"]",
+        "loggedInTextRegex": "TikTok Studio|Upload|Analytics|Followers|上传|数据概览|粉丝"
+      },
+      "follower": {
+        "url": "https://www.tiktok.com/tiktokstudio",
+        "countSelector": "[data-e2e=\"followers-count\"], [data-e2e=\"user-followers\"]",
+        "profileSelector": "a[href^=\"/@\"], [data-e2e=\"nav-profile\"] a[href^=\"/@\"]",
+        "primaryRegex": "(?:Total followers|Followers|总粉丝|粉丝数)\\s*[\\n:：]?\\s*([\\d,.]+\\s*[万KM]?)",
+        "secondaryRegex": "([\\d,.]+\\s*[万KM]?)\\s*(?:Followers|粉丝)",
+        "rehydrationId": "__UNIVERSAL_DATA_FOR_REHYDRATION__"
+      }
+    }
+  }
+}

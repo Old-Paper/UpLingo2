@@ -199,6 +199,11 @@ fn state_v2_full_fixture_lossless_load_typed_views_and_roundtrip() {
         notes: "".into(),
         benchmark_video_id: None,
         linked_work_id: None,
+        origin_type: None,
+        benchmark_clip_range: None,
+        hook_archetype: None,
+        platform_variants: None,
+        triage_state: None,
         created_at: "2026-11-26T00:00:00Z".into(),
         updated_at: "2026-11-26T00:00:00Z".into(),
     };

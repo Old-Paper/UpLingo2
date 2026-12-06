@@ -1,6 +1,31 @@
-import { useEffect } from 'react';
+import { useEffect, type RefObject } from 'react';
 import { isTauriRuntime } from '../api';
 import { isEditableElement } from '../state/navigation';
+
+export function useModalDialog(
+  dialogRef: RefObject<HTMLDialogElement | null>,
+  open: boolean,
+): void {
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open) {
+      if (!dialog.open) {
+        if (typeof dialog.showModal === 'function') {
+          dialog.showModal();
+        } else {
+          dialog.setAttribute('open', '');
+        }
+      }
+    } else if (dialog.open) {
+      if (typeof dialog.close === 'function') {
+        dialog.close();
+      } else {
+        dialog.removeAttribute('open');
+      }
+    }
+  }, [dialogRef, open]);
+}
 
 const WINDOW_SIZE_KEY = 'inchwise.ui.windowSize';
 const MIN_WIDTH = 960;

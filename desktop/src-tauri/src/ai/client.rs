@@ -5,7 +5,7 @@ use crate::credentials::{
 use crate::gateway::parser::redact_sensitive;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::redirect::Policy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt;
 use std::time::Duration;
@@ -121,14 +121,56 @@ impl DeepSeekClient {
     }
 
     pub async fn generate_script(&self, system: &str, user: &str) -> Result<String, AiError> {
-        let url = self.endpoint_url("/chat/completions")?;
-        let secrets = [self.api_key.expose_secret()];
-
         let mut messages = Vec::new();
         if !system.trim().is_empty() {
             messages.push(json!({ "role": "system", "content": system }));
         }
         messages.push(json!({ "role": "user", "content": user }));
+        self.post_chat_completions_messages(messages).await
+    }
+
+    pub async fn generate_script_with_images(
+        &self,
+        system: &str,
+        user: &str,
+        image_data_urls: &[String],
+    ) -> Result<String, AiError> {
+        if image_data_urls.is_empty() {
+            return self.generate_script(system, user).await;
+        }
+        let mut content_parts = vec![json!({ "type": "text", "text": user })];
+        for url in image_data_urls {
+            if !url.trim().is_empty() {
+                content_parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": url }
+                }));
+            }
+        }
+        if content_parts.len() == 1 {
+            return self.generate_script(system, user).await;
+        }
+
+        let mut messages = Vec::new();
+        if !system.trim().is_empty() {
+            messages.push(json!({ "role": "system", "content": system }));
+        }
+        messages.push(json!({ "role": "user", "content": Value::Array(content_parts) }));
+
+        match self.post_chat_completions_messages(messages).await {
+            Ok(text) => Ok(text),
+            Err(AiError::HttpStatus {
+                status: 400 | 404 | 415 | 422 | 500,
+                ..
+            }) => self.generate_script(system, user).await,
+            Err(AiError::MalformedResponse(_)) => self.generate_script(system, user).await,
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn post_chat_completions_messages(&self, messages: Vec<Value>) -> Result<String, AiError> {
+        let url = self.endpoint_url("/chat/completions")?;
+        let secrets = [self.api_key.expose_secret()];
 
         let first_payload = json!({
             "model": self.model,
@@ -203,6 +245,11 @@ impl DeepSeekClient {
     }
 
     pub async fn transcribe_wav(&self, wav_bytes: &[u8]) -> Result<String, AiError> {
+        let timed = self.transcribe_wav_timed(wav_bytes).await?;
+        Ok(timed.text)
+    }
+
+    pub async fn transcribe_wav_timed(&self, wav_bytes: &[u8]) -> Result<AsrTranscription, AiError> {
         validate_wav_container(wav_bytes)?;
         let url = self.endpoint_url("/v1/tools/asr")?;
         let secrets = [self.api_key.expose_secret()];
@@ -247,9 +294,7 @@ impl DeepSeekClient {
         if let Some(obj) = val.as_object() {
             check_error_envelope(obj)?;
         }
-        let decoded: AsrResponse = serde_json::from_value(val)
-            .map_err(|_| AiError::MalformedResponse("语音转写响应缺少 text 字段。".into()))?;
-        Ok(decoded.text.trim().to_string())
+        parse_asr_transcription_value(&val)
     }
 
     async fn post_json(
@@ -472,6 +517,93 @@ struct ChatChoice {
 #[derive(Debug, Deserialize)]
 struct ChatMessage {
     content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrSegment {
+    pub start: f64,
+    pub end: Option<f64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrTranscription {
+    pub text: String,
+    pub segments: Vec<AsrSegment>,
+}
+
+fn parse_asr_time_seconds(obj: &serde_json::Map<String, Value>, ms_keys: &[&str], sec_keys: &[&str]) -> Option<f64> {
+    for key in ms_keys {
+        if let Some(v) = obj.get(*key).and_then(|v| v.as_f64()) {
+            if v.is_finite() && v >= 0.0 {
+                return Some(v / 1000.0);
+            }
+        }
+    }
+    for key in sec_keys {
+        if let Some(val) = obj.get(*key) {
+            if let Some(v) = val.as_f64() {
+                if v.is_finite() && v >= 0.0 {
+                    // Integer-heavy Chinese ASR gateways (e.g. Ali/Volcano) often put ms in begin_time/start_time
+                    if (*key == "begin_time" || *key == "end_time") && val.is_i64() && v >= 1000.0 {
+                        return Some(v / 1000.0);
+                    }
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_asr_transcription_value(val: &Value) -> Result<AsrTranscription, AiError> {
+    let decoded: AsrResponse = serde_json::from_value(val.clone())
+        .map_err(|_| AiError::MalformedResponse("语音转写响应缺少 text 字段。".into()))?;
+    let mut segments = Vec::new();
+    if let Some(obj) = val.as_object() {
+        let arr = obj
+            .get("segments")
+            .or_else(|| obj.get("utterances"))
+            .or_else(|| obj.get("sentences"))
+            .and_then(|v| v.as_array());
+        if let Some(items) = arr {
+            for item in items {
+                let Some(seg_obj) = item.as_object() else {
+                    continue;
+                };
+                let seg_text = seg_obj
+                    .get("text")
+                    .or_else(|| seg_obj.get("utterance"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if seg_text.is_empty() {
+                    continue;
+                }
+                let Some(start) = parse_asr_time_seconds(
+                    seg_obj,
+                    &["start_ms", "begin_ms", "startTimeMs", "beginTimeMs"],
+                    &["start", "start_time", "begin_time", "offset"],
+                ) else {
+                    continue;
+                };
+                let end = parse_asr_time_seconds(
+                    seg_obj,
+                    &["end_ms", "endTimeMs"],
+                    &["end", "end_time"],
+                );
+                segments.push(AsrSegment {
+                    start,
+                    end: end.filter(|e| *e > start),
+                    text: seg_text.to_string(),
+                });
+            }
+        }
+    }
+    Ok(AsrTranscription {
+        text: decoded.text.trim().to_string(),
+        segments,
+    })
 }
 
 #[derive(Debug, Deserialize)]

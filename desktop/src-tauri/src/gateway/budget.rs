@@ -1,10 +1,7 @@
 use super::{GatewayError, GatewaySource};
 use crate::AppPaths;
 use chrono::{DateTime, Local};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use uuid::Uuid;
 
 pub const MONTHLY_REQUEST_LIMIT: u32 = 5_000;
 pub const MONTHLY_BUDGET_TEXT: &str = "50 美元";
@@ -264,92 +261,15 @@ fn ensure_budget_dir(dir: &Path) -> Result<(), GatewayError> {
 }
 
 fn atomic_write_0600(target: &Path, bytes: &[u8]) -> Result<(), GatewayError> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| GatewayError::Message("预算文件缺少父目录。".to_string()))?;
-    let tmp_name = format!(
-        ".budget.{}-{}.tmp",
-        std::process::id(),
-        Uuid::new_v4().simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(GatewayError::Message(format!("写入预算记录失败：{err}")));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    #[cfg(windows)]
-    let rename_res = {
-        let mut last_err = None;
-        let mut ok = false;
-        for attempt in 0..4 {
-            match std::fs::rename(&tmp_path, target) {
-                Ok(()) => {
-                    ok = true;
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
-                    last_err = Some(err);
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    break;
-                }
-            }
-        }
-        if ok {
-            Ok(())
-        } else {
-            Err(last_err.unwrap_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
-            }))
-        }
-    };
-
-    #[cfg(not(windows))]
-    let rename_res = std::fs::rename(&tmp_path, target);
-
-    if let Err(err) = rename_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(GatewayError::Message(format!("更新预算记录失败：{err}")));
-    }
-
-    #[cfg(unix)]
-    if let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
-
-    Ok(())
+    crate::state::persistence::atomic_write_bytes(target, ".budget.", bytes)
+        .map_err(|err| GatewayError::Message(format!("更新预算记录失败：{err}")))
 }
 
 struct BudgetFileLock {
     #[cfg(unix)]
     fd: libc::c_int,
     #[cfg(windows)]
-    file: File,
+    file: std::fs::File,
 }
 
 impl BudgetFileLock {
@@ -405,7 +325,7 @@ impl BudgetFileLock {
                 }
             }
 
-            let file = OpenOptions::new()
+            let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)

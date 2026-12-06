@@ -304,120 +304,38 @@ export function CsvImportPanel({
             gap: '8px',
           }}
         >
-          <div className="sketch-field">
-            <label className="sketch-field-label" htmlFor={mapDateId}>
-              日期列 *
-            </label>
-            <select
-              id={mapDateId}
-              className="sketch-select"
-              value={dateColumn}
-              onChange={(e) => {
-                setDateColumn(e.target.value);
-                setPreview(null);
-              }}
-              data-testid="csv-map-date"
-            >
-              <option value="">请选择…</option>
-              {detectedHeaders.map((h) => (
-                <option key={h} value={h}>
-                  {h}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="sketch-field">
-            <label className="sketch-field-label" htmlFor={mapFollowersId}>
-              粉丝数列 *
-            </label>
-            <select
-              id={mapFollowersId}
-              className="sketch-select"
-              value={followersColumn}
-              onChange={(e) => {
-                setFollowersColumn(e.target.value);
-                setPreview(null);
-              }}
-              data-testid="csv-map-followers"
-            >
-              <option value="">请选择…</option>
-              {detectedHeaders.map((h) => (
-                <option key={h} value={h}>
-                  {h}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="sketch-field">
-            <label className="sketch-field-label" htmlFor={mapViewsId}>
-              播放列
-            </label>
-            <select
-              id={mapViewsId}
-              className="sketch-select"
-              value={viewsColumn}
-              onChange={(e) => {
-                setViewsColumn(e.target.value);
-                setPreview(null);
-              }}
-              data-testid="csv-map-views"
-            >
-              <option value="">不映射</option>
-              {detectedHeaders.map((h) => (
-                <option key={h} value={h}>
-                  {h}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="sketch-field">
-            <label className="sketch-field-label" htmlFor={mapLikesId}>
-              获赞列
-            </label>
-            <select
-              id={mapLikesId}
-              className="sketch-select"
-              value={likesColumn}
-              onChange={(e) => {
-                setLikesColumn(e.target.value);
-                setPreview(null);
-              }}
-              data-testid="csv-map-likes"
-            >
-              <option value="">不映射</option>
-              {detectedHeaders.map((h) => (
-                <option key={h} value={h}>
-                  {h}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="sketch-field">
-            <label className="sketch-field-label" htmlFor={mapWorksId}>
-              作品数列
-            </label>
-            <select
-              id={mapWorksId}
-              className="sketch-select"
-              value={worksColumn}
-              onChange={(e) => {
-                setWorksColumn(e.target.value);
-                setPreview(null);
-              }}
-              data-testid="csv-map-works"
-            >
-              <option value="">不映射</option>
-              {detectedHeaders.map((h) => (
-                <option key={h} value={h}>
-                  {h}
-                </option>
-              ))}
-            </select>
-          </div>
+          {(
+            [
+              { id: mapDateId, label: '日期列 *', value: dateColumn, set: setDateColumn, testId: 'csv-map-date', empty: '请选择…' },
+              { id: mapFollowersId, label: '粉丝数列 *', value: followersColumn, set: setFollowersColumn, testId: 'csv-map-followers', empty: '请选择…' },
+              { id: mapViewsId, label: '播放列', value: viewsColumn, set: setViewsColumn, testId: 'csv-map-views', empty: '不映射' },
+              { id: mapLikesId, label: '获赞列', value: likesColumn, set: setLikesColumn, testId: 'csv-map-likes', empty: '不映射' },
+              { id: mapWorksId, label: '作品数列', value: worksColumn, set: setWorksColumn, testId: 'csv-map-works', empty: '不映射' },
+            ] as const
+          ).map((field) => (
+            <div key={field.testId} className="sketch-field">
+              <label className="sketch-field-label" htmlFor={field.id}>
+                {field.label}
+              </label>
+              <select
+                id={field.id}
+                className="sketch-select"
+                value={field.value}
+                onChange={(e) => {
+                  field.set(e.target.value);
+                  setPreview(null);
+                }}
+                data-testid={field.testId}
+              >
+                <option value="">{field.empty}</option>
+                {detectedHeaders.map((h) => (
+                  <option key={h} value={h}>
+                    {h}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
         </div>
       ) : null}
 
@@ -442,7 +360,7 @@ export function CsvImportPanel({
         </SketchButton>
         {preview ? (
           <SketchButton
-            variant="primaryInk"
+            variant="quiet"
             size="sm"
             onClick={() => void handleCommit()}
             disabled={busy || preview.willInsertCount + preview.willOverwriteCount === 0}

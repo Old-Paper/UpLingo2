@@ -62,6 +62,37 @@ test('登录 and 登录体检 open only the platforms the brand has accounts on'
   } finally { h.done(); }
 });
 
+test('登录 with only opens strictly the requested single platform and handles unknown/empty only safely', async () => {
+  const multiAccounts = [
+    ...accounts,
+    acc('m_ch', '墨点实验室', '视频号'),
+  ];
+  const h = hubWith(() => multiAccounts);
+  try {
+    const single = await h.hub.login({ brand: '墨点实验室', only: ['channels'] });
+    assert.deepEqual(single.platforms, ['channels']);
+    assert.equal(h.opened.length, 1);
+    assert.ok(h.opened[0].includes('channels.weixin.qq.com'), `expected channels URL, got ${h.opened[0]}`);
+    assert.ok(
+      h.opened.every((u) => !u.includes('bilibili.com') && !u.includes('douyin.com') && !u.includes('xiaohongshu.com') && !u.includes('youtube.com')),
+      `must not open other platforms of same brand, got ${h.opened.join(', ')}`,
+    );
+
+    h.opened.length = 0;
+    const unknown = await h.hub.login({ brand: '墨点实验室', only: ['nonexistent-platform'] });
+    assert.deepEqual(unknown.platforms, []);
+    assert.equal(h.opened.length, 0);
+
+    const empty = await h.hub.login({ brand: '墨点实验室', only: [] });
+    assert.deepEqual(empty.platforms, []);
+    assert.equal(h.opened.length, 0);
+
+    const notOwned = await h.hub.login({ brand: '莫扬', targetBrand: '莫扬Moyang', only: ['channels'] });
+    assert.deepEqual(notOwned.platforms, []);
+    assert.equal(h.opened.length, 0);
+  } finally { h.done(); }
+});
+
 test('a brand with no accounts opens nothing; an unreadable 积微 still lets you log in everywhere', async () => {
   const none = hubWith(() => []);
   try {

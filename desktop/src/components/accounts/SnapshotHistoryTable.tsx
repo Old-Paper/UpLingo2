@@ -151,7 +151,7 @@ export function SnapshotHistoryTable({
                         {confirmDeleteId === snap.id ? (
                           <>
                             <SketchButton
-                              variant="primaryInk"
+                              variant="quiet"
                               size="sm"
                               onClick={() => void handleDelete(snap.id)}
                               disabled={deletingId === snap.id}

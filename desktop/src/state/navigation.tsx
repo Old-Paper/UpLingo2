@@ -7,12 +7,13 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { subscribeTrayNavigateAccount } from '../api';
+import { subscribeTrayNavigate, subscribeTrayNavigateAccount } from '../api';
 import {
   readUiPreferences,
   updateUiPreferences,
   type NavTab,
 } from './preferences';
+import { useOptionalWorkspace } from './workspace';
 
 export type SettingsSection = 'general' | 'appearance' | 'connections' | 'advanced';
 export type AccountsFocusSection = 'detail' | 'pending' | 'sidecar';
@@ -23,16 +24,36 @@ export interface NavigationTarget {
   selectedAccountId?: string | null;
   selectedWorkId?: string | null;
   selectedBenchmarkVideoId?: string | null;
+  selectedBenchmarkTimestampSec?: number | null;
+  reviewFocusSection?: 'comments' | null;
+  selectedScheduleDay?: string | null;
+  selectedScheduleBrand?: string | null;
+  openShareCard?: boolean;
   settingsSection?: SettingsSection;
   accountsFocus?: AccountsFocusSection | null;
 }
 
+export interface PendingScheduleFocus {
+  day?: string | null;
+  brand?: string | null;
+}
+
 export interface AppNavigationContextValue {
   activeTab: NavTab;
+  globalBrand: string | null;
+  setGlobalBrand: (brand: string | null) => void;
   selectedBrand: string | null;
   selectedAccountId: string | null;
   selectedWorkId: string | null;
   selectedBenchmarkVideoId: string | null;
+  pendingBenchmarkTimestampSec: number | null;
+  clearPendingBenchmarkTimestampSec: () => void;
+  pendingReviewFocusSection: 'comments' | null;
+  clearPendingReviewFocusSection: () => void;
+  pendingScheduleFocus: PendingScheduleFocus | null;
+  clearPendingScheduleFocus: () => void;
+  pendingOpenShareCard: boolean;
+  clearPendingOpenShareCard: () => void;
   settingsSection: SettingsSection;
   accountsFocus: AccountsFocusSection | null;
   navigateTo: (target: NavigationTarget) => void;
@@ -94,18 +115,69 @@ export function NavigationProvider({
   children: ReactNode;
   initialTab?: NavTab;
 }) {
+  const workspace = useOptionalWorkspace();
+  const snapshot = workspace?.snapshot ?? null;
   const [activeTab, setActiveTab] = useState<NavTab>(
     () => initialTab ?? parseTabFromLocationHash() ?? readUiPreferences().activeTab,
+  );
+  const [globalBrand, setGlobalBrandState] = useState<string | null>(
+    () => readUiPreferences().globalBrand,
   );
   const [selectedBrand, setSelectedBrand] = useState<string | null>(null);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [selectedWorkId, setSelectedWorkId] = useState<string | null>(null);
   const [selectedBenchmarkVideoId, setSelectedBenchmarkVideoId] = useState<string | null>(null);
+  const [pendingBenchmarkTimestampSec, setPendingBenchmarkTimestampSec] = useState<number | null>(
+    null,
+  );
+  const [pendingReviewFocusSection, setPendingReviewFocusSection] = useState<'comments' | null>(
+    null,
+  );
+  const [pendingScheduleFocus, setPendingScheduleFocus] =
+    useState<PendingScheduleFocus | null>(null);
+  const [pendingOpenShareCard, setPendingOpenShareCard] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const [accountsFocus, setAccountsFocus] = useState<AccountsFocusSection | null>(null);
   const [isSetupWizardOpen, setIsSetupWizardOpen] = useState(false);
   const [wizardInitialStep, setWizardInitialStep] = useState<1 | 2>(1);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+
+  const setGlobalBrand = useCallback((brand: string | null) => {
+    const clean = brand?.trim() || null;
+    setGlobalBrandState(clean);
+    updateUiPreferences({ globalBrand: clean });
+    if (clean) {
+      setSelectedBrand(clean);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!snapshot || !globalBrand) return;
+    const brands = new Set<string>();
+    for (const acc of snapshot.accounts) {
+      const b = acc.brand.trim();
+      if (b) brands.add(b);
+    }
+    if (brands.size < 2 || !brands.has(globalBrand)) {
+      setGlobalBrand(null);
+    }
+  }, [snapshot, globalBrand, setGlobalBrand]);
+
+  const clearPendingScheduleFocus = useCallback(() => {
+    setPendingScheduleFocus(null);
+  }, []);
+
+  const clearPendingOpenShareCard = useCallback(() => {
+    setPendingOpenShareCard(false);
+  }, []);
+
+  const clearPendingBenchmarkTimestampSec = useCallback(() => {
+    setPendingBenchmarkTimestampSec(null);
+  }, []);
+
+  const clearPendingReviewFocusSection = useCallback(() => {
+    setPendingReviewFocusSection(null);
+  }, []);
 
   const navigateTo = useCallback((target: NavigationTarget) => {
     setActiveTab(target.tab);
@@ -121,6 +193,24 @@ export function NavigationProvider({
     }
     if (target.selectedBenchmarkVideoId !== undefined) {
       setSelectedBenchmarkVideoId(target.selectedBenchmarkVideoId);
+    }
+    if (target.selectedBenchmarkTimestampSec !== undefined) {
+      setPendingBenchmarkTimestampSec(target.selectedBenchmarkTimestampSec);
+    }
+    if (target.reviewFocusSection !== undefined) {
+      setPendingReviewFocusSection(target.reviewFocusSection);
+    }
+    if (
+      target.selectedScheduleDay !== undefined ||
+      target.selectedScheduleBrand !== undefined
+    ) {
+      setPendingScheduleFocus({
+        day: target.selectedScheduleDay,
+        brand: target.selectedScheduleBrand,
+      });
+    }
+    if (target.openShareCard) {
+      setPendingOpenShareCard(true);
     }
     if (target.settingsSection !== undefined) {
       setSettingsSection(target.settingsSection);
@@ -200,7 +290,8 @@ export function NavigationProvider({
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | undefined;
+    let unlistenAccount: (() => void) | undefined;
+    let unlistenTab: (() => void) | undefined;
     void subscribeTrayNavigateAccount((payload) => {
       if (!active) return;
       setIsSetupWizardOpen(false);
@@ -213,7 +304,34 @@ export function NavigationProvider({
     })
       .then((fn) => {
         if (active) {
-          unlisten = fn;
+          unlistenAccount = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        // Non-blocking outside runtime
+      });
+
+    void subscribeTrayNavigate((payload) => {
+      if (!active) return;
+      const targetTab = HASH_TAB_MAP[(payload.tab || '').trim().toLowerCase()];
+      if (!targetTab) return;
+      setIsSetupWizardOpen(false);
+      setIsCommandPaletteOpen(false);
+      if (payload.brand !== undefined) {
+        setGlobalBrand(payload.brand ?? null);
+      }
+      navigateTo({
+        tab: targetTab,
+        selectedBrand: payload.brand ?? undefined,
+        selectedScheduleBrand: targetTab === 'schedule' ? payload.brand ?? null : undefined,
+        selectedScheduleDay: targetTab === 'schedule' ? payload.day ?? null : undefined,
+      });
+    })
+      .then((fn) => {
+        if (active) {
+          unlistenTab = fn;
         } else {
           fn();
         }
@@ -224,17 +342,28 @@ export function NavigationProvider({
 
     return () => {
       active = false;
-      unlisten?.();
+      unlistenAccount?.();
+      unlistenTab?.();
     };
   }, [navigateTo]);
 
   const value = useMemo<AppNavigationContextValue>(
     () => ({
       activeTab,
+      globalBrand,
+      setGlobalBrand,
       selectedBrand,
       selectedAccountId,
       selectedWorkId,
       selectedBenchmarkVideoId,
+      pendingBenchmarkTimestampSec,
+      clearPendingBenchmarkTimestampSec,
+      pendingReviewFocusSection,
+      clearPendingReviewFocusSection,
+      pendingScheduleFocus,
+      clearPendingScheduleFocus,
+      pendingOpenShareCard,
+      clearPendingOpenShareCard,
       settingsSection,
       accountsFocus,
       navigateTo,
@@ -249,10 +378,20 @@ export function NavigationProvider({
     }),
     [
       activeTab,
+      globalBrand,
+      setGlobalBrand,
       selectedBrand,
       selectedAccountId,
       selectedWorkId,
       selectedBenchmarkVideoId,
+      pendingBenchmarkTimestampSec,
+      clearPendingBenchmarkTimestampSec,
+      pendingReviewFocusSection,
+      clearPendingReviewFocusSection,
+      pendingScheduleFocus,
+      clearPendingScheduleFocus,
+      pendingOpenShareCard,
+      clearPendingOpenShareCard,
       settingsSection,
       accountsFocus,
       navigateTo,

@@ -431,6 +431,7 @@ fn local_comment_insights_wordlists_threshold_sort_and_file_security() {
         truncated: false,
         closed: Some(false),
         comments: comments.clone(),
+        ai_insight: None,
     };
     save_work_comments(dir.path(), &file).unwrap();
     let loaded = load_work_comments(dir.path(), "acct_1", "BV1xx").unwrap().unwrap();
@@ -739,7 +740,7 @@ async fn ffmpeg_asr_chunks_progress_stitching_and_cancel_cleanup() {
     .await
     .unwrap();
 
-    assert_eq!(text, "片段1\n\n片段2");
+    assert_eq!(text, "[00:00] 片段1\n[00:00] 片段2");
     assert_eq!(*progress.lock().unwrap(), vec![(1, 2), (2, 2)]);
 
     // Cancellation kills ffmpeg & cleans up temp dir
@@ -758,6 +759,56 @@ async fn ffmpeg_asr_chunks_progress_stitching_and_cancel_cleanup() {
     )
     .await;
     assert!(matches!(cancel_res, Err(AiError::Cancelled)));
+}
+
+#[test]
+fn asr_timed_chunk_offsets_and_sentence_segmentation() {
+    use inchwise_desktop_lib::ai::asr::format_chunk_with_timestamps;
+    use inchwise_desktop_lib::ai::client::{AsrSegment, AsrTranscription};
+
+    // 1. Plain-text ASR fallback splits sentences cleanly and distributes across chunk duration
+    let chunk0 = AsrTranscription {
+        text: "朋友们大家好。我今天来到墨西哥！这里有很多辣椒。".to_string(),
+        segments: Vec::new(),
+    };
+    let chunk1 = AsrTranscription {
+        text: "第二段开始测试。".to_string(),
+        segments: Vec::new(),
+    };
+    let lines0 = format_chunk_with_timestamps(&chunk0, 0.0, 110.0);
+    assert_eq!(lines0.len(), 3);
+    assert!(lines0[0].starts_with("[00:00] 朋友们大家好。"));
+    assert!(lines0[1].starts_with("[00:"));
+    assert_ne!(&lines0[1][..7], "[00:00]");
+    assert!(lines0[2].starts_with("[01:"));
+
+    let lines1 = format_chunk_with_timestamps(&chunk1, 110.0, 60.0);
+    assert_eq!(lines1, vec!["[01:50] 第二段开始测试。".to_string()]);
+
+    // 2. Native API segments offset accurately by chunk_start_secs
+    let structured = AsrTranscription {
+        text: "ignored".to_string(),
+        segments: vec![
+            AsrSegment {
+                start: 3.2,
+                end: Some(8.0),
+                text: "原生时间段一。".to_string(),
+            },
+            AsrSegment {
+                start: 14.5,
+                end: Some(20.0),
+                text: "原生时间段二。".to_string(),
+            },
+        ],
+    };
+    let seg_lines = format_chunk_with_timestamps(&structured, 110.0, 60.0);
+    assert_eq!(
+        seg_lines,
+        vec![
+            "[01:53] 原生时间段一。".to_string(),
+            "[02:04] 原生时间段二。".to_string(),
+        ]
+    );
 }
 
 // ============================================================================
@@ -831,6 +882,7 @@ fn state_mutations_full_crud_guards_csv_schedules_and_benchmarks() {
                 status_override: None,
                 submitted_by: None,
                 submitted_at: None,
+            replace_snapshot_id: None,
             },
             now,
         )
@@ -852,6 +904,7 @@ fn state_mutations_full_crud_guards_csv_schedules_and_benchmarks() {
                 status_override: None,
                 submitted_by: None,
                 submitted_at: None,
+            replace_snapshot_id: None,
             },
             now,
         )
@@ -877,6 +930,7 @@ fn state_mutations_full_crud_guards_csv_schedules_and_benchmarks() {
                 status_override: None,
                 submitted_by: None,
                 submitted_at: None,
+            replace_snapshot_id: None,
             },
             now,
         )
@@ -1187,6 +1241,7 @@ async fn gateway_router_refresh_youtube_bundle_and_credential_masking() {
             ai_model: None,
             data_source: Some(DataSourcePreference::Auto),
             prefer_local_file: Some(true),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1266,7 +1321,7 @@ async fn gateway_router_refresh_youtube_bundle_and_credential_masking() {
             state_file: dir.path().join("state.json"),
             is_isolated_root: true,
         },
-        version: "1.0.0",
+        version: "1.1.2",
     };
     let usage = compute_tikhub_usage(&config).unwrap();
     assert_eq!(usage.used, 0);
@@ -1409,6 +1464,7 @@ fn agent_inbox_benchmark_limits_and_force_approve_checks() {
                 status_override: None,
                 submitted_by: None,
                 submitted_at: None,
+            replace_snapshot_id: None,
             },
             now,
         )
@@ -2463,4 +2519,144 @@ async fn refresh_modes_fetch_and_skip_works_by_local_day() {
     assert!(!forced.skipped_works_today);
     assert_eq!(works_calls.load(Ordering::SeqCst), 2);
     assert_eq!(profile_calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn asr_silence_detect_elastic_split_and_resumable_wav_cache() {
+    use inchwise_desktop_lib::ai::asr::{
+        build_ffmpeg_asr_args_with_splits, choose_elastic_split_points,
+        parse_ffmpeg_duration_stderr, parse_silencedetect_stderr,
+        transcribe_video_file_with_ffmpeg_options,
+    };
+
+    let sample_stderr = "\
+  Duration: 00:03:50.50, start: 0.000000, bitrate: 800 kb/s
+[silencedetect @ 0x1] silence_start: 42.10
+[silencedetect @ 0x1] silence_end: 42.90 | silence_duration: 0.80
+[silencedetect @ 0x1] silence_start: 98.00
+[silencedetect @ 0x1] silence_end: 98.80 | silence_duration: 0.80
+[silencedetect @ 0x1] silence_start: 201.40
+[silencedetect @ 0x1] silence_end: 202.20 | silence_duration: 0.80
+";
+    let dur = parse_ffmpeg_duration_stderr(sample_stderr).unwrap();
+    assert!((dur - 230.5).abs() < 0.01);
+
+    let silences = parse_silencedetect_stderr(sample_stderr);
+    assert_eq!(silences.len(), 3);
+    let splits = choose_elastic_split_points(dur, &silences);
+    assert_eq!(splits.len(), 2);
+    assert!((splits[0] - 98.4).abs() < 0.05);
+    assert!((splits[1] - 201.8).abs() < 0.05);
+
+    let custom_args = build_ffmpeg_asr_args_with_splits(
+        Path::new("input.mp4"),
+        Path::new("/tmp/out"),
+        Some(&splits),
+    );
+    assert!(custom_args.windows(2).any(|w| w == ["-segment_times", "98.400,201.800"]));
+
+    // Resumable SHA-256 WAV chunk cache: chunk 1 fails on 1st attempt, succeeds on 2nd without re-uploading chunk 0
+    let dir = tempfile::tempdir().unwrap();
+    let mock_ffmpeg = compile_mock_ffmpeg(dir.path());
+    let video_file = dir.path().join("resumable.mp4");
+    std::fs::write(&video_file, b"resumable mp4 bytes").unwrap();
+    let cache_dir = dir.path().join("asr_cache");
+
+    let asr_calls = Arc::new(AtomicUsize::new(0));
+    let fail_second = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let asr_calls_srv = Arc::clone(&asr_calls);
+    let fail_second_srv = Arc::clone(&fail_second);
+    let (addr, recorded) = spawn_mock_http(move |_req| {
+        let count = asr_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+        if count == 2 && fail_second_srv.swap(false, Ordering::SeqCst) {
+            return MockAiResponse::json(500, json!({ "error": "transient error" }));
+        }
+        MockAiResponse::json(200, json!({ "text": format!("缓存段{count}。") }))
+    })
+    .await;
+
+    let client = DeepSeekClient::new(
+        &format!("http://127.0.0.1:{}", addr.port()),
+        "deepseek-flash",
+        SecretString::new("sk-asr-cache-test".into()),
+    )
+    .unwrap();
+    let cancel = DownloadCancelToken::new();
+
+    let first_err = transcribe_video_file_with_ffmpeg_options(
+        &video_file,
+        &mock_ffmpeg,
+        &client,
+        &cancel,
+        false,
+        Some(&cache_dir),
+        |_, _| {},
+    )
+    .await;
+    assert!(first_err.is_err());
+    assert_eq!(asr_calls.load(Ordering::SeqCst), 2);
+
+    // Second run must skip HTTP call for cached chunk 0 (only chunk 1 calls HTTP -> total 3 requests)
+    let resumed = transcribe_video_file_with_ffmpeg_options(
+        &video_file,
+        &mock_ffmpeg,
+        &client,
+        &cancel,
+        false,
+        Some(&cache_dir),
+        |_, _| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(asr_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(recorded.lock().unwrap().len(), 3);
+    assert!(resumed.contains("缓存段1。"));
+    assert!(resumed.contains("缓存段3。"));
+}
+
+#[tokio::test]
+async fn benchmark_study_multimodal_falls_back_to_text_on_vision_rejection() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let (addr, recorded) = spawn_mock_http(move |req| {
+        calls_srv.fetch_add(1, Ordering::SeqCst);
+        let body_str = String::from_utf8_lossy(&req.body);
+        if body_str.contains("image_url") {
+            return MockAiResponse::json(400, json!({ "error": "vision not supported" }));
+        }
+        MockAiResponse::json(
+            200,
+            json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": "{\"hookArchetype\":\"反常识前置\",\"visualHookNotes\":\"首帧字幕对比\",\"modules\":{\"hook\":\"强钩子\",\"pain\":\"直击痛点\",\"proof\":\"数据佐证\",\"turningPoint\":\"节奏反转\",\"cta\":\"评论区领清单\"}}"
+                    }
+                }]
+            }),
+        )
+    })
+    .await;
+
+    let client = DeepSeekClient::new(
+        &format!("http://127.0.0.1:{}", addr.port()),
+        "deepseek-flash",
+        SecretString::new("sk-vision-fallback".into()),
+    )
+    .unwrap();
+
+    let res = client
+        .generate_script_with_images(
+            "system prompt",
+            "user prompt",
+            &["data:image/jpeg;base64,/9j/4AAQSkZJRg==".to_string()],
+        )
+        .await
+        .unwrap();
+
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    let reqs = recorded.lock().unwrap();
+    assert!(String::from_utf8_lossy(&reqs[0].body).contains("image_url"));
+    assert!(!String::from_utf8_lossy(&reqs.last().unwrap().body).contains("image_url"));
+    assert!(res.contains("\"hookArchetype\":\"反常识前置\""));
 }

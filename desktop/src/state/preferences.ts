@@ -16,7 +16,7 @@ export type NavTab =
 
 export type TrendColorScheme = 'red-up-green-down' | 'green-up-red-down';
 export type TodayPeriodDays = 7 | 30 | 90;
-export type TodayChartMode = 'gain' | 'total';
+export type TodayChartMode = 'gain' | 'percent' | 'total';
 
 export interface UiPreferences {
   onboardingCompleted: boolean;
@@ -29,6 +29,7 @@ export interface UiPreferences {
   activeTab: NavTab;
   todayPeriodDays: TodayPeriodDays;
   todayChartMode: TodayChartMode;
+  globalBrand: string | null;
   todayChartBrand: string | null;
   todayChartPlatform: string | null;
 }
@@ -44,6 +45,7 @@ export const PREFERENCE_KEYS = {
   activeTab: 'inchwise.ui.activeTab',
   todayPeriodDays: 'inchwise.ui.todayPeriodDays',
   todayChartMode: 'inchwise.ui.todayChartMode',
+  globalBrand: 'inchwise.ui.globalBrand',
   todayChartBrand: 'inchwise.ui.todayChartBrand',
   todayChartPlatform: 'inchwise.ui.todayChartPlatform',
 } as const;
@@ -59,6 +61,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   activeTab: 'today',
   todayPeriodDays: 30,
   todayChartMode: 'gain',
+  globalBrand: null,
   todayChartBrand: null,
   todayChartPlatform: null,
 };
@@ -151,8 +154,16 @@ export function readUiPreferences(): UiPreferences {
   const tabRaw = safeReadJson(PREFERENCE_KEYS.activeTab);
   const periodRaw = safeReadJson(PREFERENCE_KEYS.todayPeriodDays);
   const chartRaw = safeReadJson(PREFERENCE_KEYS.todayChartMode);
+  const globalBrandRaw = safeReadJson(PREFERENCE_KEYS.globalBrand);
   const chartBrandRaw = safeReadJson(PREFERENCE_KEYS.todayChartBrand);
   const chartPlatformRaw = safeReadJson(PREFERENCE_KEYS.todayChartPlatform);
+  const legacyScheduleBrandRaw = getStorage()?.getItem('inchwise.ui.scheduleBrand');
+  const normalizedChartBrand = normalizeNullableFilter(chartBrandRaw);
+  const normalizedScheduleBrand = normalizeNullableFilter(legacyScheduleBrandRaw);
+  const normalizedGlobalBrand =
+    globalBrandRaw !== undefined
+      ? normalizeNullableFilter(globalBrandRaw)
+      : (normalizedChartBrand ?? normalizedScheduleBrand);
 
   return {
     onboardingCompleted:
@@ -186,10 +197,11 @@ export function readUiPreferences(): UiPreferences {
         ? periodRaw
         : DEFAULT_UI_PREFERENCES.todayPeriodDays,
     todayChartMode:
-      chartRaw === 'gain' || chartRaw === 'total'
+      chartRaw === 'gain' || chartRaw === 'percent' || chartRaw === 'total'
         ? chartRaw
         : DEFAULT_UI_PREFERENCES.todayChartMode,
-    todayChartBrand: normalizeNullableFilter(chartBrandRaw),
+    globalBrand: normalizedGlobalBrand,
+    todayChartBrand: normalizedGlobalBrand ?? normalizedChartBrand,
     todayChartPlatform: normalizeNullableFilter(chartPlatformRaw),
   };
 }
@@ -209,6 +221,13 @@ export function updateUiPreferences(
   patch: Partial<UiPreferences>,
 ): UiPreferences {
   const current = readUiPreferences();
+  const nextGlobalBrand =
+    patch.globalBrand !== undefined
+      ? normalizeNullableFilter(patch.globalBrand)
+      : patch.todayChartBrand !== undefined
+        ? normalizeNullableFilter(patch.todayChartBrand)
+        : current.globalBrand;
+
   const next: UiPreferences = {
     ...current,
     ...patch,
@@ -220,10 +239,8 @@ export function updateUiPreferences(
       patch.sidebarWidth !== undefined
         ? clampSidebarWidth(patch.sidebarWidth)
         : current.sidebarWidth,
-    todayChartBrand:
-      patch.todayChartBrand !== undefined
-        ? normalizeNullableFilter(patch.todayChartBrand)
-        : current.todayChartBrand,
+    globalBrand: nextGlobalBrand,
+    todayChartBrand: nextGlobalBrand,
     todayChartPlatform:
       patch.todayChartPlatform !== undefined
         ? normalizeNullableFilter(patch.todayChartPlatform)
@@ -260,8 +277,17 @@ export function updateUiPreferences(
   if (patch.todayChartMode !== undefined) {
     safeWriteJson(PREFERENCE_KEYS.todayChartMode, next.todayChartMode);
   }
-  if (patch.todayChartBrand !== undefined) {
+  if (patch.globalBrand !== undefined || patch.todayChartBrand !== undefined) {
+    safeWriteJson(PREFERENCE_KEYS.globalBrand, next.globalBrand);
     safeWriteJson(PREFERENCE_KEYS.todayChartBrand, next.todayChartBrand);
+    const storage = getStorage();
+    if (storage && next.globalBrand === null) {
+      try {
+        storage.removeItem('inchwise.ui.scheduleBrand');
+      } catch {
+        // ignore
+      }
+    }
   }
   if (patch.todayChartPlatform !== undefined) {
     safeWriteJson(PREFERENCE_KEYS.todayChartPlatform, next.todayChartPlatform);

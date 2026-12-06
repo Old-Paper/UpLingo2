@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { AccountDto } from '../../api';
+import { CachedMediaImage } from './CachedMediaImage';
 import { PlatformLogo } from './PlatformLogo';
 
 export interface CreatorAvatarProps {
@@ -59,10 +60,12 @@ export function CreatorAvatar({
         }}
       >
         {showImg ? (
-          <img
-            src={avatarUrl!}
+          <CachedMediaImage
+            src={avatarUrl}
+            folder="avatars"
+            cacheKey={label}
             alt={label}
-            referrerPolicy="no-referrer"
+            fallback={<span aria-hidden="true">{initial}</span>}
             onError={() => setFailed(true)}
           />
         ) : (

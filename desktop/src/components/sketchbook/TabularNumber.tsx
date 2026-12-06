@@ -10,6 +10,10 @@ export interface TabularNumberProps {
 
 const integerFormatter = new Intl.NumberFormat('zh-CN');
 
+export function formatIntegerZh(value: number): string {
+  return integerFormatter.format(Math.round(value));
+}
+
 export function formatCompactNumber(value: number): string {
   const abs = Math.abs(value);
   if (abs >= 10_000) {

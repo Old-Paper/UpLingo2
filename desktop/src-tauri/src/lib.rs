@@ -11,7 +11,7 @@ mod process_tree;
 
 use serde::Serialize;
 use state::{validate_workspace_root, EnvRoots};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -167,14 +167,111 @@ pub struct ManagedActiveDownloads {
     pub tokens: Arc<Mutex<HashMap<String, media::DownloadCancelToken>>>,
 }
 
+impl ManagedActiveDownloads {
+    pub fn cancel(&self, video_id: &str) -> bool {
+        if let Ok(guard) = self.tokens.lock() {
+            if let Some(token) = guard.get(video_id) {
+                token.cancel();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn cancel_all(&self) {
+        if let Ok(guard) = self.tokens.lock() {
+            for token in guard.values() {
+                token.cancel();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ManagedActiveTranscriptions {
     pub tokens: Arc<Mutex<HashMap<String, media::DownloadCancelToken>>>,
 }
 
+impl ManagedActiveTranscriptions {
+    pub fn cancel(&self, video_id: &str) -> bool {
+        if let Ok(guard) = self.tokens.lock() {
+            if let Some(token) = guard.get(video_id) {
+                token.cancel();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn cancel_all(&self) {
+        if let Ok(guard) = self.tokens.lock() {
+            for token in guard.values() {
+                token.cancel();
+            }
+        }
+    }
+}
+
+pub const MAX_BENCHMARK_UNDO_SLOTS: usize = 10;
+
 #[derive(Default)]
 pub struct ManagedAccountUndo {
     pub last_deleted: Mutex<Option<state::DeletedAccountTombstone>>,
+    pub deleted_benchmark_accounts: Mutex<VecDeque<state::RemovedBenchmarkAccountTombstone>>,
+    pub deleted_benchmark_videos: Mutex<VecDeque<state::DeletedBenchmarkVideoTombstone>>,
+}
+
+impl ManagedAccountUndo {
+    pub fn push_benchmark_account(&self, tombstone: state::RemovedBenchmarkAccountTombstone) {
+        if let Ok(mut guard) = self.deleted_benchmark_accounts.lock() {
+            guard.retain(|item| item.id != tombstone.id);
+            guard.push_back(tombstone);
+            while guard.len() > MAX_BENCHMARK_UNDO_SLOTS {
+                guard.pop_front();
+            }
+        }
+    }
+
+    pub fn push_benchmark_video(&self, tombstone: state::DeletedBenchmarkVideoTombstone) -> Vec<String> {
+        let mut evicted = Vec::new();
+        if let Ok(mut guard) = self.deleted_benchmark_videos.lock() {
+            guard.retain(|item| {
+                if item.id == tombstone.id {
+                    evicted.extend(item.safe_files.iter().cloned());
+                    false
+                } else {
+                    true
+                }
+            });
+            guard.push_back(tombstone);
+            while guard.len() > MAX_BENCHMARK_UNDO_SLOTS {
+                if let Some(oldest) = guard.pop_front() {
+                    evicted.extend(oldest.safe_files);
+                }
+            }
+        }
+        evicted
+    }
+
+    pub fn clear_and_drain_video_files(&self) -> Vec<String> {
+        let mut files = Vec::new();
+        if let Ok(mut guard) = self.last_deleted.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.deleted_benchmark_accounts.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.deleted_benchmark_videos.lock() {
+            while let Some(item) = guard.pop_front() {
+                files.extend(item.safe_files);
+            }
+        }
+        files
+    }
+
+    pub fn clear(&self) {
+        let _ = self.clear_and_drain_video_files();
+    }
 }
 
 pub struct ManagedScheduler {
@@ -469,13 +566,21 @@ pub fn run() {
         version: env!("CARGO_PKG_VERSION"),
     };
 
-    let open_res = state::WorkspaceStore::open_from_validated_paths(
+    let mut open_res = state::WorkspaceStore::open_from_validated_paths(
         config.paths.root_dir.clone(),
         config.paths.is_isolated_root,
         false,
     );
-    if let Err(ref err) = open_res {
-        eprintln!("inchwise-desktop: workspace store open warning: {err}");
+    match &mut open_res {
+        Ok(store) => {
+            if let Err(err) = store.migrate_inline_benchmark_texts() {
+                eprintln!("inchwise-desktop: benchmark text migration warning: {err}");
+            }
+            store.cleanup_orphan_benchmark_video_files();
+        }
+        Err(err) => {
+            eprintln!("inchwise-desktop: workspace store open warning: {err}");
+        }
     }
     let managed_store = ManagedWorkspaceStore::from_open_result(open_res);
     let cred_arc = Arc::new(credentials::CredentialStore::for_app_paths(&config.paths));
@@ -546,6 +651,7 @@ pub fn run() {
             commands::workspace::create_backup,
             commands::workspace::restore_backup,
             commands::workspace::get_safe_data_dir,
+            commands::workspace::search_workspace_corpus,
             commands::accounts::create_account,
             commands::accounts::update_account,
             commands::accounts::set_account_enabled,
@@ -571,15 +677,20 @@ pub fn run() {
             commands::accounts::get_work_growth_history,
             commands::accounts::create_publish_schedule,
             commands::accounts::update_publish_schedule,
+            commands::accounts::prioritize_publish_schedule,
+            commands::accounts::restore_publish_schedules_batch,
             commands::accounts::delete_publish_schedule,
             commands::accounts::reconcile_publish_schedules,
             commands::accounts::add_benchmark_account,
             commands::accounts::remove_benchmark_account,
+            commands::accounts::undo_remove_benchmark_account,
             commands::accounts::add_benchmark_video,
             commands::accounts::update_benchmark_video,
             commands::accounts::attach_local_benchmark_video,
             commands::accounts::remove_benchmark_video_local_file,
             commands::accounts::delete_benchmark_video,
+            commands::accounts::undo_delete_benchmark_video,
+            commands::accounts::finalize_benchmark_video_delete,
             commands::gateway::search_gateway_users,
             commands::gateway::resolve_gateway_account,
             commands::gateway::refresh_account_data,
@@ -604,6 +715,7 @@ pub fn run() {
             commands::media::download_benchmark_video,
             commands::media::cancel_benchmark_download,
             commands::media::get_media_playback_url,
+            commands::media::export_png_to_downloads,
             commands::scheduler::get_scheduler_status,
             commands::scheduler::update_scheduler_settings,
             commands::scheduler::trigger_daily_refresh,
@@ -614,9 +726,12 @@ pub fn run() {
             commands::sidecar::sidecar_fetch_comments,
             commands::sidecar::sidecar_widget_status,
             commands::sidecar::sidecar_widget_control,
+            commands::sidecar::send_feishu_notification,
             tray::set_tray_visible,
             tray::show_main_window,
             tray::open_account_from_tray,
+            tray::open_tab_from_tray,
+            tray::set_app_theme,
             // [FORK-FIX]: Register Windows tray readiness and initial app theme.
             tray::tray_card_ready,
             tray::get_windows_system_theme,
@@ -630,8 +745,18 @@ pub fn run() {
                 let _ = tray::wake_and_focus_main_window(app_handle);
             }
             tauri::RunEvent::Exit => {
+                let pending_files = app_handle
+                    .state::<ManagedAccountUndo>()
+                    .clear_and_drain_video_files();
+                if !pending_files.is_empty() {
+                    let _ = app_handle.state::<ManagedWorkspaceStore>().with_store(|store| {
+                        store.cleanup_unreferenced_benchmark_video_files(&pending_files);
+                        Ok(())
+                    });
+                }
                 let sidecar_state = app_handle.state::<sidecar::ManagedSidecarState>();
                 sidecar_state.stop_widget_server_blocking();
+                sidecar::terminate_active_hub_jobs_blocking();
                 // [FORK-FIX]: Cover Windows exits initiated outside the tray menu as well.
                 #[cfg(windows)]
                 process_tree::terminate_all_jobs();
@@ -915,7 +1040,7 @@ mod tests {
 
         let info = build_app_info(&config);
         assert_eq!(info.name, "Inchwise");
-        assert_eq!(info.version, "1.0.0");
+        assert_eq!(info.version, "1.1.2");
         assert_eq!(info.root_dir, isolated_root.to_string_lossy());
         assert!(info.is_isolated_root);
         assert_eq!(info.state_schema_version, 2);
@@ -1120,5 +1245,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn managed_account_undo_evicts_oldest_benchmark_video_files_past_cap() {
+        let undo = ManagedAccountUndo::default();
+        for i in 0..12 {
+            let evicted = undo.push_benchmark_video(state::DeletedBenchmarkVideoTombstone {
+                id: format!("vid_{i}"),
+                state_id: "state-1".into(),
+                video_raw: serde_json::json!({ "id": format!("vid_{i}") }),
+                safe_files: vec![format!("vid_{i}.mp4")],
+            });
+            if i < MAX_BENCHMARK_UNDO_SLOTS {
+                assert!(evicted.is_empty());
+            } else if i == 10 {
+                assert_eq!(evicted, vec!["vid_0.mp4"]);
+            } else if i == 11 {
+                assert_eq!(evicted, vec!["vid_1.mp4"]);
+            }
+        }
+        let remaining = undo.clear_and_drain_video_files();
+        assert_eq!(remaining.len(), MAX_BENCHMARK_UNDO_SLOTS);
+        assert_eq!(remaining.first().map(String::as_str), Some("vid_2.mp4"));
+        assert_eq!(remaining.last().map(String::as_str), Some("vid_11.mp4"));
     }
 }

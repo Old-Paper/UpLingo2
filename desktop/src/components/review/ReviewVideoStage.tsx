@@ -1,8 +1,20 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type DragEvent,
+} from 'react';
 import { getMediaPlaybackUrl } from '../../api';
 import { SketchButton, SketchCard } from '../sketchbook';
 
 const CONTROLLED_MEDIA_PREFIX = /^(benchmarks|avatars|covers)\//i;
+const MAX_CACHED_REVIEW_BLOB_URLS = 8;
+
+export interface ReviewVideoStageHandle {
+  focusOrPick: () => void;
+}
 
 export interface ReviewVideoStageProps {
   localVideoPath: string | null;
@@ -10,24 +22,48 @@ export interface ReviewVideoStageProps {
   onUnlinkVideo: () => void;
 }
 
-export function ReviewVideoStage({
-  localVideoPath,
-  onAttachPath,
-  onUnlinkVideo,
-}: ReviewVideoStageProps) {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const blobUrlsRef = useRef<Record<string, string>>({});
-  const [blobByPath, setBlobByPath] = useState<Record<string, string>>({});
-  const [controlledUrl, setControlledUrl] = useState<string | null>(null);
-  const [dragging, setDragging] = useState(false);
-  const [playbackError, setPlaybackError] = useState<string | null>(null);
+export const ReviewVideoStage = forwardRef<ReviewVideoStageHandle, ReviewVideoStageProps>(
+  function ReviewVideoStage({ localVideoPath, onAttachPath, onUnlinkVideo }, ref) {
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const stageContainerRef = useRef<HTMLDivElement | null>(null);
+    const videoElementRef = useRef<HTMLVideoElement | null>(null);
+    const blobUrlsRef = useRef<Map<string, string>>(new Map());
+    const [blobByPath, setBlobByPath] = useState<Record<string, string>>({});
+    const [controlledUrl, setControlledUrl] = useState<string | null>(null);
+    const [dragging, setDragging] = useState(false);
+    const [playbackError, setPlaybackError] = useState<string | null>(null);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focusOrPick: () => {
+          if (localVideoPath) {
+            stageContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            videoElementRef.current?.focus();
+          } else {
+            fileInputRef.current?.click();
+          }
+        },
+      }),
+      [localVideoPath],
+    );
 
   const isControlledRelative = Boolean(
     localVideoPath && CONTROLLED_MEDIA_PREFIX.test(localVideoPath.trim()),
   );
 
-  useEffect(() => {
-    let active = true;
+    useEffect(() => {
+      if (!localVideoPath) return;
+      const map = blobUrlsRef.current;
+      const hit = map.get(localVideoPath);
+      if (hit !== undefined) {
+        map.delete(localVideoPath);
+        map.set(localVideoPath, hit);
+      }
+    }, [localVideoPath]);
+
+    useEffect(() => {
+      let active = true;
     setPlaybackError(null);
     if (!localVideoPath || !isControlledRelative) {
       setControlledUrl(null);
@@ -50,14 +86,14 @@ export function ReviewVideoStage({
 
   useEffect(() => {
     return () => {
-      for (const url of Object.values(blobUrlsRef.current)) {
+      for (const url of blobUrlsRef.current.values()) {
         try {
           URL.revokeObjectURL(url);
         } catch {
           // ignore
         }
       }
-      blobUrlsRef.current = {};
+      blobUrlsRef.current.clear();
     };
   }, []);
 
@@ -71,7 +107,8 @@ export function ReviewVideoStage({
       nextBlob = '';
     }
     if (nextBlob) {
-      const prevUrl = blobUrlsRef.current[rawPath];
+      const map = blobUrlsRef.current;
+      const prevUrl = map.get(rawPath);
       if (prevUrl && prevUrl !== nextBlob) {
         try {
           URL.revokeObjectURL(prevUrl);
@@ -79,8 +116,28 @@ export function ReviewVideoStage({
           // ignore
         }
       }
-      blobUrlsRef.current[rawPath] = nextBlob;
-      setBlobByPath((prev) => ({ ...prev, [rawPath]: nextBlob }));
+      map.delete(rawPath);
+      map.set(rawPath, nextBlob);
+      const evictedPaths: string[] = [];
+      while (map.size > MAX_CACHED_REVIEW_BLOB_URLS) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestUrl = map.get(oldestKey);
+        map.delete(oldestKey);
+        evictedPaths.push(oldestKey);
+        if (oldestUrl) {
+          try {
+            URL.revokeObjectURL(oldestUrl);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      setBlobByPath((prev) => {
+        const next = { ...prev, [rawPath]: nextBlob };
+        for (const k of evictedPaths) delete next[k];
+        return next;
+      });
     }
     setPlaybackError(null);
     onAttachPath(rawPath);
@@ -143,84 +200,87 @@ export function ReviewVideoStage({
   }
 
   return (
-    <SketchCard variant="raised" data-testid="review-video-stage">
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div className="wb-toolbar-row">
-          <strong style={{ fontSize: 'var(--text-section-title)' }}>回看成片</strong>
-          <div className="wb-inline-actions">
-            {fileInput}
-            <SketchButton
-              variant="quiet"
-              size="sm"
-              onClick={() => fileInputRef.current?.click()}
-              data-testid="review-video-select-btn"
-            >
-              更换…
-            </SketchButton>
-            <SketchButton
-              variant="inline"
-              size="sm"
-              onClick={onUnlinkVideo}
-              data-testid="review-video-unlink-btn"
-            >
-              取消关联
-            </SketchButton>
-          </div>
-        </div>
-
-        {videoSrc ? (
-          <div
-            className="wb-stage-surface"
-            data-dragging={dragging ? 'true' : 'false'}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={handleDrop}
-          >
-            <video
-              className="wb-stage-video"
-              src={videoSrc}
-              controls
-              preload="metadata"
-              data-testid="review-video-player"
-              onError={() =>
-                setPlaybackError('视频流加载失败，请检查文件或重新拖入本地视频。')
-              }
-            />
-          </div>
-        ) : (
-          <div
-            className="wb-stage-strip"
-            data-dragging={dragging ? 'true' : 'false'}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={handleDrop}
-          >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-              <span style={{ fontSize: 'var(--text-secondary)', fontWeight: 600 }}>
-                找不到或受限：请重新选择或拖入视频文件
-              </span>
-              <span
-                className="sketch-mono"
-                style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink-muted)' }}
+    <div ref={stageContainerRef} style={{ minWidth: 0 }}>
+      <SketchCard variant="raised" data-testid="review-video-stage">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="wb-toolbar-row">
+            <strong style={{ fontSize: 'var(--text-section-title)' }}>回看成片</strong>
+            <div className="wb-inline-actions">
+              {fileInput}
+              <SketchButton
+                variant="quiet"
+                size="sm"
+                onClick={() => fileInputRef.current?.click()}
+                data-testid="review-video-select-btn"
               >
-                {localVideoPath}
-              </span>
+                更换…
+              </SketchButton>
+              <SketchButton
+                variant="inline"
+                size="sm"
+                onClick={onUnlinkVideo}
+                data-testid="review-video-unlink-btn"
+              >
+                取消关联
+              </SketchButton>
             </div>
           </div>
-        )}
 
-        {playbackError ? (
-          <div className="sketch-feedback sketch-feedback--error" role="alert">
-            {playbackError}
-          </div>
-        ) : null}
-      </div>
-    </SketchCard>
+          {videoSrc ? (
+            <div
+              className="wb-stage-surface"
+              data-dragging={dragging ? 'true' : 'false'}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDrop}
+            >
+              <video
+                ref={videoElementRef}
+                className="wb-stage-video"
+                src={videoSrc}
+                controls
+                preload="metadata"
+                data-testid="review-video-player"
+                onError={() =>
+                  setPlaybackError('视频流加载失败，请检查文件或重新拖入本地视频。')
+                }
+              />
+            </div>
+          ) : (
+            <div
+              className="wb-stage-strip"
+              data-dragging={dragging ? 'true' : 'false'}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDrop}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                <span style={{ fontSize: 'var(--text-secondary)', fontWeight: 600 }}>
+                  找不到或受限：请重新选择或拖入视频文件
+                </span>
+                <span
+                  className="sketch-mono"
+                  style={{ fontSize: 'var(--text-caption)', color: 'var(--sketch-ink-muted)' }}
+                >
+                  {localVideoPath}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {playbackError ? (
+            <div className="sketch-feedback sketch-feedback--error" role="alert">
+              {playbackError}
+            </div>
+          ) : null}
+        </div>
+      </SketchCard>
+    </div>
   );
-}
+});

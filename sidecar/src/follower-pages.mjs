@@ -18,89 +18,95 @@ export async function douyinFansPage() {
   return { days };
 }
 
-/// YouTube Studio: each day's net subscriber change for the last `days` days, and the lifetime net (the count on
-/// the last day analytics has). Studio signs its own analytics requests, so this opens 数据分析 the way a click
-/// would and asks the same endpoint, with the page's own headers, for one more table.
-export async function youtubeSubscribersPage({ days = 90 }) {
-  let seen = null;
-  const pageFetch = window.fetch;
-  const open = XMLHttpRequest.prototype.open;
-  const setHeader = XMLHttpRequest.prototype.setRequestHeader;
-  const send = XMLHttpRequest.prototype.send;
-  const isJoin = (u) => /\/youtubei\/v1\/yta_web\/join/.test(String(u || ''));
-  // Only the analytics request is noted, kept off the request objects, and the page's own functions come back the
-  // moment it is seen.
-  const notes = new WeakMap();
-  const restore = () => {
-    window.fetch = pageFetch;
-    Object.assign(XMLHttpRequest.prototype, { open, setRequestHeader: setHeader, send });
-  };
-  const found = (request) => { if (!seen) { seen = request; restore(); } };
-  window.fetch = function (input, init) {
-    const isRequest = typeof Request !== 'undefined' && input instanceof Request;
-    const u = isRequest ? input.url : String(input && input.url ? input.url : input);
-    if (isJoin(u) && !seen) {
-      if (init && typeof init.body === 'string') found({ url: u, headers: init.headers, body: init.body });
-      else if (isRequest) input.clone().text().then((body) => found({ url: u, headers: input.headers, body })).catch(() => {});
-    }
-    return pageFetch.apply(this, arguments);
-  };
-  XMLHttpRequest.prototype.open = function (m, u) { if (isJoin(u)) notes.set(this, { url: u, headers: {} }); return open.apply(this, arguments); };
-  XMLHttpRequest.prototype.setRequestHeader = function (k, v) { const n = notes.get(this); if (n) n.headers[k] = v; return setHeader.apply(this, arguments); };
-  XMLHttpRequest.prototype.send = function (b) {
-    const n = notes.get(this);
-    if (n && typeof b === 'string') found({ ...n, body: b });
-    return send.apply(this, arguments);
-  };
-  try {
-    // Studio's own links only (「/channel/…」): the public channel page would reload the tab and end this read.
-    const find = (re) => [...document.querySelectorAll('a[href^="/channel/"]')].find((a) => re.test(a.getAttribute('href') || ''));
-    const link = find(/\/channel\/[^/]+\/analytics/);
-    if (!link) return { error: '没找到「数据分析」入口' };
-    const channel = (link.getAttribute('href').match(/\/channel\/([^/]+)/) || [])[1];
-    // Any of Studio's analytics requests will do (only its headers and context are reused). One visit sometimes
-    // sends none (it answered from cache): go back to 信息中心 and in again, a few times at most.
-    for (let attempt = 0; attempt < 4 && !seen; attempt++) {
-      const target = attempt % 2 === 0 ? find(/\/channel\/[^/]+\/analytics/) : find(/^\/channel\/[^/]+(\/dashboard)?\/?$/);
-      if (target) target.click();
-      for (let i = 0; i < 40 && !seen; i++) await new Promise((r) => setTimeout(r, 500));
-    }
-    if (!seen) return { error: '数据分析没有加载出来' };
-    const dayId = (d) => Number(d.toISOString().slice(0, 10).replace(/-/g, ''));
-    const query = (timeRange, dimensions) => ({ query: {
-      dimensions, metrics: [{ type: 'SUBSCRIBERS_NET_CHANGE' }],
-      restricts: [{ dimension: { type: 'USER' }, inValues: [channel] }], orders: [], timeRange,
-      currency: 'USD', returnDataInNewFormat: true, limitedToBatchedData: false,
-    } });
-    const body = JSON.parse(seen.body);
-    // Both tables end on the same day, so the lifetime count is the count on the daily table's last day (an
-    // unbounded total could already include days the daily table doesn't have yet).
-    const end = dayId(new Date());
-    body.nodes = [
-      { key: 'daily', value: query({ dateIdRange: { inclusiveStart: dayId(new Date(Date.now() - (days + 2) * 86400e3)), exclusiveEnd: end } }, [{ type: 'DAY' }]) },
-      { key: 'lifetime', value: query({ dateIdRange: { inclusiveStart: 20050101, exclusiveEnd: end } }, []) },
-    ];
-    delete body.connectors;
-    const headers = seen.headers instanceof Headers ? Object.fromEntries(seen.headers.entries()) : seen.headers;
-    const res = await pageFetch(seen.url, { method: 'POST', credentials: 'include', headers, body: JSON.stringify(body) })
-      .then((x) => (x.ok === false ? { error: { message: `HTTP ${x.status}` } } : x.json()));
-    if (res.error) return { error: `YouTube ${res.error.code || ''} ${res.error.message || ''}`.trim() };
-    const table = (key) => ((res.results || []).find((x) => x.key === key) || {}).value;
-    const values = (t) => ((((t || {}).resultTable || {}).metricColumns || [])[0] || {}).counts?.values || [];
-    const ids = ((((table('daily') || {}).resultTable || {}).dimensionColumns || [])[0] || {}).dateIds?.values || [];
-    const nets = values(table('daily'));
-    const lifetime = values(table('lifetime'))[0];
-    if (!Number.isFinite(Number(lifetime)) || ids.length !== nets.length) return { error: '数据分析的订阅数表格读不懂' };
-    return {
-      lifetime: Number(lifetime),
-      days: ids.map((id, i) => {
-        const d = String(id);
-        return { day: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`, net: Number(nets[i]) || 0 };
-      }),
-    };
-  } finally {
-    restore();
+/// YouTube Studio (CDP zero-injection): locate the channel analytics link and extract the channel ID
+/// without mutating browser fetch or XHR globals.
+export function youtubeFindChannelInfo({ channelLinkSelector = 'a[href^="/channel/"]' } = {}) {
+  const link = [...document.querySelectorAll(channelLinkSelector)]
+    .find((a) => /\/channel\/[^/]+\/analytics/.test(a.getAttribute('href') || ''));
+  if (!link) return { error: '没找到「数据分析」入口' };
+  const channel = (String(link.getAttribute('href') || '').match(/\/channel\/([^/]+)/) || [])[1] || '';
+  if (!channel) return { error: '没找到 YouTube 频道 ID' };
+  return { channel };
+}
+
+/// YouTube Studio (CDP zero-injection): alternate clicking analytics and dashboard links to trigger
+/// Studio's own `/youtubei/v1/yta_web/join` request, observed passively by CDP `Network.*`.
+export function youtubeNavigateAnalyticsStep({ step = 0, channelLinkSelector = 'a[href^="/channel/"]' } = {}) {
+  const find = (re) => [...document.querySelectorAll(channelLinkSelector)]
+    .find((a) => re.test(a.getAttribute('href') || ''));
+  const target = step % 2 === 0
+    ? find(/\/channel\/[^/]+\/analytics/)
+    : find(/^\/channel\/[^/]+(\/dashboard)?\/?$/);
+  if (target) {
+    target.click();
+    return true;
   }
+  return false;
+}
+
+/// YouTube Studio (CDP zero-injection): replay the CDP-snuffed `/youtubei/v1/yta_web/join` payload
+/// using unmodified `window.fetch` to request daily & lifetime subscriber series.
+export async function youtubeReplayJoinRequest({ url, headers = {}, postBody = '', channel = '', days = 90 }) {
+  if (!url || !postBody) return { error: '数据分析没有加载出来' };
+  const body = JSON.parse(postBody);
+  const dayId = (d) => Number(d.toISOString().slice(0, 10).replace(/-/g, ''));
+  const query = (timeRange, dimensions) => ({
+    query: {
+      dimensions,
+      metrics: [{ type: 'SUBSCRIBERS_NET_CHANGE' }],
+      restricts: [{ dimension: { type: 'USER' }, inValues: [channel] }],
+      orders: [],
+      timeRange,
+      currency: 'USD',
+      returnDataInNewFormat: true,
+      limitedToBatchedData: false,
+    },
+  });
+  const end = dayId(new Date());
+  body.nodes = [
+    { key: 'daily', value: query({ dateIdRange: { inclusiveStart: dayId(new Date(Date.now() - (days + 2) * 86400e3)), exclusiveEnd: end } }, [{ type: 'DAY' }]) },
+    { key: 'lifetime', value: query({ dateIdRange: { inclusiveStart: 20050101, exclusiveEnd: end } }, []) },
+  ];
+  delete body.connectors;
+
+  const forbiddenHeaders = new Set([
+    'host', 'content-length', 'connection', 'origin', 'referer', 'cookie',
+    'user-agent', 'accept-encoding', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest',
+  ]);
+  const safeHeaders = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    const lk = String(k).toLowerCase();
+    if (!lk.startsWith(':') && !forbiddenHeaders.has(lk) && v != null) {
+      safeHeaders[k] = String(v);
+    }
+  }
+  if (!safeHeaders['content-type'] && !safeHeaders['Content-Type']) {
+    safeHeaders['content-type'] = 'application/json';
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    credentials: 'include',
+    headers: safeHeaders,
+    body: JSON.stringify(body),
+  }).then((x) => (x.ok === false ? { error: { message: `HTTP ${x.status}` } } : x.json()));
+
+  if (res.error) return { error: `YouTube ${res.error.code || ''} ${res.error.message || ''}`.trim() };
+  const table = (key) => ((res.results || []).find((x) => x.key === key) || {}).value;
+  const values = (t) => ((((t || {}).resultTable || {}).metricColumns || [])[0] || {}).counts?.values || [];
+  const ids = ((((table('daily') || {}).resultTable || {}).dimensionColumns || [])[0] || {}).dateIds?.values || [];
+  const nets = values(table('daily'));
+  const lifetime = values(table('lifetime'))[0];
+  if (!Number.isFinite(Number(lifetime)) || ids.length !== nets.length) {
+    return { error: '数据分析的订阅数表格读不懂' };
+  }
+  return {
+    lifetime: Number(lifetime),
+    days: ids.map((id, i) => {
+      const d = String(id);
+      return { day: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`, net: Number(nets[i]) || 0 };
+    }),
+  };
 }
 
 /// Each day's count from YouTube's nets: the lifetime net is the count on the last day analytics has; walking back,

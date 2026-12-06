@@ -3,10 +3,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use uuid::Uuid;
 
 pub const MAX_COMMENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -119,6 +116,8 @@ pub struct WorkCommentFile {
     pub closed: Option<bool>,
     #[serde(default)]
     pub comments: Vec<WorkComment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_insight: Option<crate::ai::comment_insights_ai::AiCommentInsight>,
 }
 
 fn parse_flexible_utc(val: &Value) -> Option<DateTime<Utc>> {
@@ -277,33 +276,8 @@ pub fn save_work_comments(root: &Path, file: &WorkCommentFile) -> Result<PathBuf
         return Err(AiError::InvalidInput("评论数据超过 16 MiB 上限。".into()));
     }
 
-    let tmp_path = account_dir.join(format!(".comments-{}.tmp", Uuid::new_v4().simple()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AiError::Io(format!("写入评论临时文件失败：{err}")));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, &file_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AiError::Io(format!("保存评论文件失败：{err}")));
-    }
+    crate::state::persistence::atomic_write_bytes(&file_path, ".comments-", &bytes)
+        .map_err(|err| AiError::Io(format!("保存评论文件失败：{err}")))?;
     Ok(file_path)
 }
 
@@ -500,5 +474,42 @@ impl LocalCommentInsights {
             complaints,
             summary,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::comment_insights_ai::AiCommentInsight;
+
+    #[test]
+    fn work_comment_file_persists_ai_insight_and_reads_legacy_without_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_json = r#"{
+            "platform": "B站",
+            "accountId": "acc-1",
+            "workId": "w-1",
+            "fetchedAt": "2026-11-20T10:00:00Z",
+            "comments": [{"id": "c-1", "author": "读者A", "text": "讲得很清楚", "likes": 5}]
+        }"#;
+        let parsed_legacy: WorkCommentFile = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed_legacy.ai_insight.is_none());
+
+        let insight = AiCommentInsight {
+            praise_points: vec!["节奏紧凑".into()],
+            pain_points: vec!["案例略少".into()],
+            topic_ideas: vec!["实操续集".into()],
+            next_improvement: "开头直接给对照结果".into(),
+            analyzed_comment_count: 1,
+            generated_at: "2026-11-20T10:05:00Z".into(),
+        };
+        let mut with_ai = parsed_legacy;
+        with_ai.ai_insight = Some(insight.clone());
+        save_work_comments(dir.path(), &with_ai).unwrap();
+
+        let reloaded = load_work_comments(dir.path(), "acc-1", "w-1")
+            .unwrap()
+            .expect("comment file should exist");
+        assert_eq!(reloaded.ai_insight, Some(insight));
     }
 }

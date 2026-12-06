@@ -5,6 +5,7 @@ import {
   SketchCard,
   TabularNumber,
   formatCompactNumber,
+  formatIntegerZh,
   getPlatformChartColor,
 } from '../sketchbook';
 
@@ -25,7 +26,11 @@ export function AccountFollowerChart({
     for (const snap of snapshots) {
       if (snap.status !== 'active') continue;
       const existing = map.get(snap.date);
-      if (!existing || snap.capturedAt > existing.capturedAt) {
+      if (
+        !existing ||
+        snap.capturedAt > existing.capturedAt ||
+        (snap.capturedAt === existing.capturedAt && snap.id > existing.id)
+      ) {
         map.set(snap.date, snap);
       }
     }
@@ -49,7 +54,7 @@ export function AccountFollowerChart({
       <SketchCard variant="raised" data-testid="account-chart-single">
         <h3 style={{ margin: '0 0 6px', fontSize: '14px', fontWeight: 600 }}>粉丝趋势</h3>
         <p style={{ margin: 0, fontSize: '12px', color: 'var(--sketch-ink-muted)' }}>
-          当前仅有 1 个节点（{only.date}：
+          当前仅有 1 天记录（{only.date}：
           <strong style={{ color: 'var(--sketch-ink)' }}>
             <TabularNumber value={only.followers} format="integer" />
           </strong>{' '}
@@ -60,11 +65,11 @@ export function AccountFollowerChart({
   }
 
   const w = 640;
-  const h = 150;
+  const h = 136;
   const left = 48;
   const right = 16;
-  const top = 14;
-  const bottom = 122;
+  const top = 12;
+  const bottom = 108;
 
   const vals = ordered.map((s) => s.followers);
   const minVal = Math.min(...vals);
@@ -104,13 +109,13 @@ export function AccountFollowerChart({
         }}
       >
         <h3 style={{ margin: 0, fontSize: '14px', fontWeight: 600 }}>
-          粉丝趋势（{ordered.length} 个节点）
+          粉丝趋势（{ordered.length} 天记录）
         </h3>
         {hovered ? (
           <span style={{ fontSize: '12px', color: 'var(--sketch-ink-muted)' }} className="tabular-nums">
             {hovered.snap.date} ·{' '}
             <strong style={{ color: 'var(--sketch-ink)' }}>
-              {new Intl.NumberFormat('zh-CN').format(hovered.snap.followers)}
+              {formatIntegerZh(hovered.snap.followers)}
             </strong>{' '}
             粉
             {hovered.deltaFromPrev !== null

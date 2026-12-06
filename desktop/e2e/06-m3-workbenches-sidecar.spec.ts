@@ -291,9 +291,28 @@ test.describe('E2E 06: M3 Workbenches (Review / Schedule / Benchmark) & Sidecar'
       )
       .toBe(true);
 
-    // 2. Speed 1.5x, +3s seek, insert [mm:ss] timestamp & click pill to seek
+    // 2. Hover vertical volume capsule (+/-) & click-to-mute speaker, Speed 1.5x, +3s seek, insert [mm:ss] timestamp & click pill to seek
+    await page.getByTestId('benchmark-volume-trigger').hover();
+    await expect(page.getByTestId('benchmark-volume-popover')).toBeVisible();
+    await page.getByTestId('benchmark-volume-down').click();
+    await page.getByTestId('benchmark-volume-down').click();
+    await expect(page.getByTestId('benchmark-volume-percent')).toHaveText('80%');
+    const volAfterDown = await player.evaluate((el: HTMLVideoElement) => el.volume);
+    expect(volAfterDown).toBeCloseTo(0.8, 2);
+
+    await page.getByTestId('benchmark-volume-trigger').click();
+    const mutedAfterClick = await player.evaluate((el: HTMLVideoElement) => el.muted);
+    expect(mutedAfterClick).toBe(true);
+    await expect(page.getByTestId('benchmark-volume-percent')).toHaveText('0%');
+
+    await page.getByTestId('benchmark-volume-trigger').click();
+    const unmutedAfterClick = await player.evaluate((el: HTMLVideoElement) => el.muted);
+    expect(unmutedAfterClick).toBe(false);
+    await expect(page.getByTestId('benchmark-volume-percent')).toHaveText('80%');
+
+    await page.getByTestId('benchmark-speed-trigger').click();
     await page.getByTestId('benchmark-speed-1.5').click();
-    await expect(page.getByTestId('benchmark-speed-1.5')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('benchmark-speed-trigger')).toContainText('1.5×');
     await page.getByTestId('benchmark-seek-forward').click();
     await page.getByTestId('benchmark-insert-timestamp-btn').click();
     const pill = page.locator('[data-testid^="timestamp-pill-"]').first();
@@ -305,7 +324,33 @@ test.describe('E2E 06: M3 Workbenches (Review / Schedule / Benchmark) & Sidecar'
     expect(currentAfterPill).toBeGreaterThanOrEqual(2);
     expect(currentAfterPill).toBeLessThanOrEqual(4.5);
 
-    // 3. 5-module AI breakdown
+    // 3. 5-module AI breakdown & Theater Enlarge Mode (Esc exit) + Transcript Quote Toast
+    await page.getByTestId('benchmark-theater-toggle').click();
+    await expect(page.getByTestId('benchmark-video-detail')).toHaveAttribute(
+      'data-theater-mode',
+      'true',
+    );
+    await expect(page.locator('.sketch-sidebar')).toBeHidden();
+    await expect(page.getByTestId('benchmark-study-workspace')).toBeVisible();
+    const theaterBox = await page.getByTestId('benchmark-video-detail').boundingBox();
+    const playerBox = await player.boundingBox();
+    expect(theaterBox).not.toBeNull();
+    expect(theaterBox!.x).toBeLessThanOrEqual(1);
+    expect(playerBox).not.toBeNull();
+    expect(playerBox!.x).toBeGreaterThanOrEqual(0);
+    // Prove Theater Mode cleanly owns the left edge with zero Sidebar occlusion
+    const leftEdgeOwner = await page.evaluate(() => {
+      const el = document.elementFromPoint(20, 200);
+      return Boolean(el?.closest('[data-testid="benchmark-video-detail"][data-theater-mode="true"]'));
+    });
+    expect(leftEdgeOwner).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('benchmark-video-detail')).toHaveAttribute(
+      'data-theater-mode',
+      'false',
+    );
+    await expect(page.locator('.sketch-sidebar')).toBeVisible();
+
     await page.getByTestId('study-tab-ai').click();
     await page.getByTestId('benchmark-ai-analyze-btn').click();
     await expect(page.getByTestId('benchmark-ai-breakdown-text')).toBeVisible();
@@ -322,11 +367,44 @@ test.describe('E2E 06: M3 Workbenches (Review / Schedule / Benchmark) & Sidecar'
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('schedule-modal-dialog')).not.toHaveAttribute('open');
 
-    // 5. Return to Benchmark -> Bloggers tab -> Add blogger & verify detail
+    // 5. Return to Benchmark -> Bloggers tab -> Test 6+ search candidates sticky footer & Add blogger
     await page.getByTestId('nav-item-benchmarks').click();
+    await page.evaluate(() => {
+      const bridge = (window as unknown as {
+        __INCHWISE_MOCK_BRIDGE__: {
+          invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+        };
+      }).__INCHWISE_MOCK_BRIDGE__;
+      const orig = bridge.invoke.bind(bridge);
+      bridge.invoke = async (cmd, args) => {
+        if (cmd === 'resolve_gateway_account' || cmd === 'search_gateway_users') {
+          return Array.from({ length: 8 }, (_, idx) => ({
+            id: `MS4wLjABAAAAmock${idx + 1}abcdefghijk`,
+            name: '小五狼',
+            handle: `MS4wLjABAAAAmock${idx + 1}abcdefghijk`,
+            avatarUrl: null,
+            followers: (8 - idx) * 1200,
+            profileUrl: `https://www.douyin.com/user/MS4wLjABAAAAmock${idx + 1}abcdefghijk`,
+          }));
+        }
+        return orig(cmd, args);
+      };
+    });
     await page.getByTestId('benchmark-tab-bloggers').click();
     await page.getByTestId('benchmark-add-blogger-btn').click();
     await expect(page.getByTestId('benchmark-account-modal')).toBeVisible();
+    await page.getByTestId('benchmark-account-platform-select').selectOption('抖音');
+    await page.getByTestId('benchmark-account-input').fill('小五狼');
+    await page.getByTestId('benchmark-account-resolve-btn').click();
+    await expect(page.getByTestId('benchmark-candidate-list')).toBeVisible();
+
+    const submitBtnBox = await page.getByTestId('benchmark-account-submit').boundingBox();
+    const viewport = page.viewportSize()!;
+    expect(submitBtnBox).not.toBeNull();
+    expect(submitBtnBox!.y + submitBtnBox!.height).toBeLessThanOrEqual(viewport.height);
+
+    // Clear candidates by switching back to direct B站 link
+    await page.getByTestId('benchmark-account-platform-select').selectOption('自动识别平台');
     await page
       .getByTestId('benchmark-account-input')
       .fill('https://space.bilibili.com/99887766');
@@ -339,6 +417,34 @@ test.describe('E2E 06: M3 Workbenches (Review / Schedule / Benchmark) & Sidecar'
     await expect(page.getByTestId('benchmark-blogger-detail')).toBeVisible();
     await expect(page.getByTestId('blogger-stats-line')).toBeVisible();
     await expect(page.getByTestId('blogger-median-comparison')).toBeVisible();
+
+    // 6. Verify Today Share Card top-left shows creator brand rather than 积微 Inchwise
+    await page.getByTestId('nav-item-today').click();
+    await page.getByTestId('platform-card-B站').click();
+    const peek = page.getByTestId('platform-peek-B站');
+    await expect(peek).toBeVisible();
+    const sidebarBox = await page.locator('.sketch-sidebar').boundingBox();
+    const peekBox = await peek.boundingBox();
+    expect(sidebarBox).not.toBeNull();
+    expect(peekBox).not.toBeNull();
+    expect(peekBox!.x).toBeGreaterThanOrEqual(sidebarBox!.x + sidebarBox!.width - 1);
+    const peekTopHit = await page.evaluate(() => {
+      const p = document.querySelector('[data-testid="platform-peek-B站"]');
+      if (!p) return false;
+      const r = p.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + 14, r.top + 40);
+      return Boolean(hit && p.contains(hit));
+    });
+    expect(peekTopHit).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(peek).toHaveCount(0);
+
+    await page.getByTestId('today-share-card-btn').click();
+    await expect(page.getByTestId('today-share-bento-preview')).toBeVisible();
+    await expect(
+      page.getByTestId('today-share-bento-preview').locator('.sketch-bento-share-brand'),
+    ).not.toContainText('积微 Inchwise');
+    await page.getByTestId('today-share-close-btn').click();
 
     expect(errors).toEqual([]);
   });
@@ -361,9 +467,10 @@ test.describe('E2E 06: M3 Workbenches (Review / Schedule / Benchmark) & Sidecar'
     await page.getByTestId('sidecar-collect-btn-积微工坊').click();
     await expect(page.getByTestId('sidecar-feedback')).toContainText('采集完成');
 
-    await expect(page.getByTestId('sidecar-widget-pill')).toContainText('不花 TikHub 额度');
+    await expect(page.getByTestId('sidecar-widget-pill')).toContainText('免 API 额度');
+    await page.getByText('高级工具：iPhone 小组件与外部投递').click();
     await page.getByTestId('sidecar-widget-toggle-btn').click();
-    await expect(page.getByTestId('sidecar-widget-pill')).toContainText('小组件网关运行中');
+    await expect(page.getByTestId('sidecar-widget-pill')).toContainText('小组件已开启');
 
     // Verify raw widget token never leaks into DOM
     const bodyText = await page.evaluate(() => document.body.textContent || '');

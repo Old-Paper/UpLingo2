@@ -2141,3 +2141,155 @@ async fn daily_refresh_scheduler_tolerates_negative_and_out_of_range_minute_of_d
         assert_eq!(rec.note, "粉丝：已更新 1 个账号");
     }
 }
+
+#[tokio::test]
+async fn golden_window_scheduler_selects_and_runs_probes() {
+    use inchwise_desktop_lib::commands::scheduler::select_golden_window_accounts;
+    use inchwise_desktop_lib::state::{FollowerWork, WorksListState, WorkspaceStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut store = WorkspaceStore::open(dir.path(), true).unwrap();
+    let acc_hot = store
+        .create_account("品牌", "B站", "新片号", Some("https://space.bilibili.com/11"), None, Some("11"))
+        .unwrap();
+    let acc_mid = store
+        .create_account("品牌", "B站", "温和号", Some("https://space.bilibili.com/22"), None, Some("22"))
+        .unwrap();
+    let acc_old = store
+        .create_account("品牌", "B站", "老片号", Some("https://space.bilibili.com/33"), None, Some("33"))
+        .unwrap();
+
+    store.bind_account(&acc_hot.id, "B站", "11", None, None).unwrap();
+    store.bind_account(&acc_mid.id, "B站", "22", None, None).unwrap();
+    store.bind_account(&acc_old.id, "B站", "33", None, None).unwrap();
+
+    let ls = |binding: &str, wid: &str| WorksListState {
+        binding: binding.into(),
+        seen: vec![wid.into()],
+        seen_count_hint: Some(1),
+        complete: true,
+        resume: None,
+        retry_after: None,
+    };
+
+    // acc_hot: published 45m ago (<2h -> 15m interval)
+    store.state_mut().merge_follower_works(
+        &acc_hot.id,
+        "B站",
+        "11",
+        None,
+        vec![FollowerWork {
+            id: "w_hot".into(),
+            title: "热片".into(),
+            url: None,
+            published_at: Some(now - chrono::Duration::minutes(45)),
+            views: Some(300),
+            likes: Some(20),
+            comments: None,
+            shares: None,
+            collects: None,
+        }],
+        ls("11", "w_hot"),
+        now - chrono::Duration::minutes(20),
+    );
+    // acc_mid: published 5h ago (2h..24h -> 2h interval)
+    store.state_mut().merge_follower_works(
+        &acc_mid.id,
+        "B站",
+        "22",
+        None,
+        vec![FollowerWork {
+            id: "w_mid".into(),
+            title: "温和片".into(),
+            url: None,
+            published_at: Some(now - chrono::Duration::hours(5)),
+            views: Some(1200),
+            likes: Some(50),
+            comments: None,
+            shares: None,
+            collects: None,
+        }],
+        ls("22", "w_mid"),
+        now - chrono::Duration::minutes(90),
+    );
+    // acc_old: published 30h ago (>=24h -> not in golden window)
+    store.state_mut().merge_follower_works(
+        &acc_old.id,
+        "B站",
+        "33",
+        None,
+        vec![FollowerWork {
+            id: "w_old".into(),
+            title: "老片".into(),
+            url: None,
+            published_at: Some(now - chrono::Duration::hours(30)),
+            views: Some(5000),
+            likes: Some(200),
+            comments: None,
+            shares: None,
+            collects: None,
+        }],
+        ls("33", "w_old"),
+        now - chrono::Duration::hours(10),
+    );
+
+    let mut last_probe = HashMap::new();
+    let due_initial = select_golden_window_accounts(&store, now, &last_probe);
+    assert_eq!(due_initial, vec![acc_hot.id.clone()]);
+
+    // Mark acc_hot as probed 10m ago (within 15m -> skipped), acc_mid probed 130m ago (>=2h -> due)
+    last_probe.insert(acc_hot.id.clone(), now - chrono::Duration::minutes(10));
+    last_probe.insert(acc_mid.id.clone(), now - chrono::Duration::minutes(130));
+    let due_next = select_golden_window_accounts(&store, now, &last_probe);
+    assert_eq!(due_next, vec![acc_mid.id.clone()]);
+
+    // Scheduler tick runs golden_window_account_ids even on wait decision when enabled
+    struct GoldenMockExecutor(Arc<Mutex<MockSchedulerState>>, String);
+    impl DailyRefreshExecutor for GoldenMockExecutor {
+        fn has_pending_followers(&self) -> BoxFuture<'_, bool> {
+            let state = Arc::clone(&self.0);
+            Box::pin(async move { state.lock().unwrap().pending_followers })
+        }
+        fn bound_account_ids(&self) -> BoxFuture<'_, Vec<String>> {
+            let state = Arc::clone(&self.0);
+            Box::pin(async move { state.lock().unwrap().bound_ids.clone() })
+        }
+        fn has_benchmark_accounts(&self) -> BoxFuture<'_, bool> {
+            let state = Arc::clone(&self.0);
+            Box::pin(async move { state.lock().unwrap().has_benchmarks })
+        }
+        fn golden_window_account_ids(&self, _now: DateTime<Utc>) -> BoxFuture<'_, Vec<String>> {
+            let target = self.1.clone();
+            Box::pin(async move { vec![target] })
+        }
+        fn refresh_followers(&self) -> BoxFuture<'_, FollowersRefreshOutcome> {
+            Box::pin(async { FollowersRefreshOutcome::Updated { accounts: 0 } })
+        }
+        fn refresh_works(&self, account_ids: Vec<String>) -> BoxFuture<'_, WorksRefreshOutcome> {
+            let state = Arc::clone(&self.0);
+            Box::pin(async move {
+                state.lock().unwrap().work_calls.push(account_ids);
+                WorksRefreshOutcome {
+                    summary: "golden ok".into(),
+                    settled: true,
+                }
+            })
+        }
+        fn refresh_benchmarks(&self) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+    }
+
+    let sched_dir = tempfile::tempdir().unwrap();
+    let mock = Arc::new(Mutex::new(MockSchedulerState::default()));
+    let sched = DailyRefreshScheduler::new(
+        sched_dir.path(),
+        false,
+        Arc::new(GoldenMockExecutor(Arc::clone(&mock), acc_hot.id.clone())),
+    );
+    let tz = FixedOffset::east_opt(0).unwrap();
+    let decision = sched.tick_at_in_tz(utc_at(10, 8, 0), &tz).await;
+    assert_eq!(decision, RefreshDecision::Wait);
+    assert_eq!(mock.lock().unwrap().work_calls.last().cloned(), Some(vec![acc_hot.id]));
+}

@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$DESKTOP_DIR/.." && pwd)"
 
-ASSETS_DIR="$REPO_ROOT/macos/Assets"
+ASSETS_DIR="$DESKTOP_DIR/src-tauri/icons/macos-assets"
 LIGHT_PNG="$ASSETS_DIR/AppIcon-1024.png"
 DARK_PNG="$ASSETS_DIR/AppIcon-Dark-1024.png"
 LIGHT_ICNS="$ASSETS_DIR/AppIcon.icns"

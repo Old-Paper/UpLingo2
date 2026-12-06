@@ -125,7 +125,12 @@ pub fn non_bool_i64(value: Option<&Value>) -> Option<i64> {
             .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
             .or_else(|| {
                 n.as_f64()
-                    .filter(|f| f.is_finite() && f.fract() == 0.0)
+                    .filter(|&f| {
+                        f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= (i64::MIN as f64)
+                            && f < 9_223_372_036_854_775_808.0_f64
+                    })
                     .map(|f| f as i64)
             }),
         Value::String(s) => s.trim().parse::<i64>().ok(),
@@ -244,6 +249,8 @@ pub fn extract_avatar(row: &Map<String, Value>) -> Option<Url> {
         "avatar_thumb",
         "avatar_medium",
         "avatar_larger",
+        "avatar_168x168",
+        "avatar_300x300",
         "avatarLarger",
         "avatarMedium",
         "avatarThumb",
@@ -682,6 +689,8 @@ pub fn parse_account_candidates(platform: Platform, payload: &Value) -> Vec<Gate
         "fans_count",
         "fansCount",
         "fans_cnt",
+        "fans_num",
+        "follower",
         "subscriber_count",
     ];
 
@@ -720,7 +729,8 @@ pub fn parse_account_candidates(platform: Platform, payload: &Value) -> Vec<Gate
             let handle = handle_keys
                 .iter()
                 .filter_map(|k| text(&item, &[k]))
-                .find(|h| h != "0")
+                .map(|h| h.trim().to_string())
+                .find(|h| !h.is_empty() && h != "0")
                 .unwrap_or_else(|| id.clone());
             let avatar_url = extract_avatar(&item).map(|u| u.to_string());
             let follower_count = follower_keys
@@ -770,23 +780,25 @@ pub fn parse_followers(platform: Platform, payload: &Value) -> Result<i64, Gatew
 
     let mut saw_zero = false;
     for item in rows_recursive(payload) {
-        let Some(mut raw) = text(&item, keys) else {
-            continue;
-        };
-        for suffix in ["位订阅者", "位訂閱者", " subscribers", " subscriber"] {
-            if raw.ends_with(suffix) {
-                raw.truncate(raw.len() - suffix.len());
-                break;
-            }
-        }
-        raw = raw.trim().replace(',', "");
-        let parsed = parse_scaled_nonneg_int(&raw);
-        if let Some(count) = parsed {
-            if platform == Platform::WeChatChannels && count == 0 {
-                saw_zero = true;
+        for key in keys {
+            let Some(mut raw) = text_val(item.get(*key)) else {
                 continue;
+            };
+            for suffix in ["位订阅者", "位訂閱者", " subscribers", " subscriber"] {
+                if raw.ends_with(suffix) {
+                    raw.truncate(raw.len() - suffix.len());
+                    break;
+                }
             }
-            return Ok(count);
+            raw = raw.trim().replace(',', "");
+            let parsed = parse_scaled_nonneg_int(&raw);
+            if let Some(count) = parsed {
+                if platform == Platform::WeChatChannels && count == 0 {
+                    saw_zero = true;
+                    continue;
+                }
+                return Ok(count);
+            }
         }
     }
 
@@ -955,21 +967,21 @@ pub fn relative_date(raw: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         return None;
     }
     let delta = if ["分钟", "minute"].iter().any(|u| lower.contains(u)) {
-        Duration::minutes(amount)
+        Duration::try_minutes(amount)?
     } else if ["小时", "hour"].iter().any(|u| lower.contains(u)) {
-        Duration::hours(amount)
+        Duration::try_hours(amount)?
     } else if ["天", "day"].iter().any(|u| lower.contains(u)) {
-        Duration::days(amount)
+        Duration::try_days(amount)?
     } else if ["周", "星期", "week"].iter().any(|u| lower.contains(u)) {
-        Duration::days(amount * 7)
+        Duration::try_days(amount.checked_mul(7)?)?
     } else if ["个月", "月", "month"].iter().any(|u| lower.contains(u)) {
-        Duration::days(amount * 30)
+        Duration::try_days(amount.checked_mul(30)?)?
     } else if ["年", "year"].iter().any(|u| lower.contains(u)) {
-        Duration::days(amount * 365)
+        Duration::try_days(amount.checked_mul(365)?)?
     } else {
         return None;
     };
-    Some(now - delta)
+    now.checked_sub_signed(delta)
 }
 
 fn rich_text(row: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -1733,17 +1745,36 @@ pub fn redact_sensitive(message: &str, secrets: &[&str]) -> String {
 
     let mut out = message.to_string();
     for term in terms {
+        let escaped = regex::escape(&term);
+        let Ok(re) = Regex::new(&format!("(?i){escaped}")) else {
+            continue;
+        };
         if term.len() <= 4 && term.is_ascii() {
-            let escaped = regex::escape(&term);
-            if let Ok(re) = Regex::new(&format!(r"(?i)(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])"))
-            {
-                out = re.replace_all(&out, "[已省略]").into_owned();
+            let mut replaced = String::with_capacity(out.len());
+            let mut last = 0usize;
+            for m in re.find_iter(&out) {
+                let prev_word = m.start() > 0
+                    && out[..m.start()]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                let next_word = m.end() < out.len()
+                    && out[m.end()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                replaced.push_str(&out[last..m.start()]);
+                if !prev_word && !next_word {
+                    replaced.push_str("[已省略]");
+                } else {
+                    replaced.push_str(m.as_str());
+                }
+                last = m.end();
             }
+            replaced.push_str(&out[last..]);
+            out = replaced;
         } else {
-            let escaped = regex::escape(&term);
-            if let Ok(re) = Regex::new(&format!("(?i){escaped}")) {
-                out = re.replace_all(&out, "[已省略]").into_owned();
-            }
+            out = re.replace_all(&out, "[已省略]").into_owned();
         }
     }
 

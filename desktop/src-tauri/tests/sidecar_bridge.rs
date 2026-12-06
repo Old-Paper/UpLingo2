@@ -122,7 +122,27 @@ if (root) {
 if (cmd === 'doctor') {
   console.log(`[${opt('--brand')}:9335]\nB站：✅ 已登录`);
 } else if (cmd === 'login') {
-  console.log(`已在品牌「${opt('--brand')}」专用 Chrome（端口 9335）打开 B站 的登录页`);
+  const onlyArg = opt('--only');
+  if (root) {
+    fs.writeFileSync(
+      path.join(root, 'last_login_args.json'),
+      JSON.stringify({ args, only: onlyArg }, null, 2),
+    );
+  }
+  const slugToCn = {
+    bilibili: 'B站',
+    xhs: '小红书',
+    douyin: '抖音',
+    channels: '视频号',
+    youtube: 'YouTube',
+    x: 'X',
+    instagram: 'Instagram',
+    tiktok: 'TikTok',
+  };
+  const names = onlyArg
+    ? onlyArg.split(',').filter(Boolean).map((s) => slugToCn[s] || s).join('、')
+    : 'B站、视频号';
+  console.log(`已在品牌「${opt('--brand')}」专用 Chrome（端口 9335）打开 ${names} 的登录页`);
 } else if (cmd === 'collect') {
   // Simulate dropping an inbox file for scan_agent_inbox and updating state.json on disk
   const statePath = path.join(root, 'state.json');
@@ -315,6 +335,7 @@ fn headless_cli_handles_exports_snapshot_add_and_removed_flags() {
                 status_override: Some(AccountSnapshotStatus::Active),
                 submitted_by: None,
                 submitted_at: None,
+            replace_snapshot_id: None,
             },
             Utc::now(),
         )
@@ -333,6 +354,7 @@ fn headless_cli_handles_exports_snapshot_add_and_removed_flags() {
                 status_override: Some(AccountSnapshotStatus::Pending),
                 submitted_by: None,
                 submitted_at: None,
+            replace_snapshot_id: None,
             },
             Utc::now(),
         )
@@ -514,6 +536,52 @@ async fn end_to_end_sidecar_commands_collect_reload_comments_and_widget_lifecycl
     .await
     .unwrap();
     assert!(login.ok);
+    let login_all_probe: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("last_login_args.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(login_all_probe["only"].is_null());
+
+    // Single-platform login forwards `--only channels` and reports only 视频号
+    let login_channels = run_login_impl(
+        &sidecar_state,
+        &app_config,
+        None,
+        SidecarBrandInput {
+            brand: "测试品牌".into(),
+            target_brand: None,
+            only: Some(vec!["channels".into()]),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(login_channels.ok);
+    assert!(
+        login_channels.message.contains("视频号"),
+        "expected 视频号 in login message, got: {}",
+        login_channels.message
+    );
+    assert!(
+        !login_channels.message.contains("B站"),
+        "single-platform login must not mention other platforms, got: {}",
+        login_channels.message
+    );
+    let login_only_probe: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("last_login_args.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(login_only_probe["only"], "channels");
+    let raw_args: Vec<&str> = login_only_probe["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let only_pos = raw_args
+        .iter()
+        .position(|&a| a == "--only")
+        .expect("--only flag must be passed to hub.mjs");
+    assert_eq!(raw_args.get(only_pos + 1), Some(&"channels"));
 
     // 2. Collect -> reloads store + scans inbox/accounts -> pending snapshot imported!
     let collect = run_collect_impl(

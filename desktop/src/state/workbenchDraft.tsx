@@ -11,9 +11,14 @@ export interface ScheduleDraftPrefill {
   title: string;
   platforms: string[];
   notes: string;
-  benchmarkVideoId: string;
+  benchmarkVideoId?: string | null;
   brand?: string | null;
   scheduledDay?: string | null;
+  originType?: 'benchmarkClip' | 'commentQuestion' | 'manual' | string | null;
+  benchmarkClipRange?: [number, number] | null;
+  hookArchetype?: string | null;
+  platformVariants?: Record<string, string> | null;
+  triageState?: 'inbox' | 'scheduled' | 'evergreen' | string | null;
 }
 
 export interface SchedulePrefillContextValue {

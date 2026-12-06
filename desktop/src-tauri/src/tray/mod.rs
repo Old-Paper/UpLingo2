@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime, Window, WindowEvent};
 #[cfg(not(target_os = "windows"))]
@@ -12,9 +13,13 @@ mod win_popup;
 
 pub mod win_theme;
 
-pub use crate::commands::{EVENT_SYSTEM_THEME_CHANGED, EVENT_TRAY_NAVIGATE_ACCOUNT};
+pub use crate::commands::{
+    EVENT_SYSTEM_THEME_CHANGED, EVENT_TRAY_NAVIGATE, EVENT_TRAY_NAVIGATE_ACCOUNT,
+};
 pub use win_theme::{tray_icon_for_theme, SystemThemeChangedEvent, WindowsTrayTheme};
 pub const TRAY_ID: &str = "main-tray";
+pub const TRAY_MENU_OPEN_ID: &str = "tray-menu-open";
+pub const TRAY_MENU_QUIT_ID: &str = "tray-menu-quit";
 pub const TRAY_WINDOW_LABEL: &str = "tray-card";
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const EVENT_TRAY_OPENED: &str = "tray://opened";
@@ -30,6 +35,14 @@ pub struct TrayNavigateAccountPayload {
     pub brand: Option<String>,
     pub platform: Option<String>,
     pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayNavigatePayload {
+    pub tab: String,
+    pub brand: Option<String>,
+    pub day: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,16 +112,30 @@ impl TrayDebounceGuard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainCloseAction {
+    AllowClose,
     Hide,
     ExitFullscreen,
+    QuitApp,
     KeepOpen,
 }
 
-/// Conservative macOS main-window close policy:
+/// Conservative main-window close policy:
+/// - `exiting == true`: explicit shutdown in progress — allow the window to close.
+/// - `allow_hide_to_tray == false` (e.g. tray hidden on Windows/Linux with no Dock Reopen): quit cleanly.
 /// - `Ok(false)` (normal desktop window): hide immediately so Dock Reopen / tray brings it back.
-/// - `Ok(true)` (native macOS fullscreen): exit fullscreen only — never call `hide()` mid-transition.
+/// - `Ok(true)` (native fullscreen): exit fullscreen only — never call `hide()` mid-transition.
 /// - `Err(_)` (unknown): stay conservative and avoid hiding during an unverified state.
-pub fn decide_main_close_action(is_fullscreen: Result<bool, ()>) -> MainCloseAction {
+pub fn decide_main_close_action(
+    exiting: bool,
+    allow_hide_to_tray: bool,
+    is_fullscreen: Result<bool, ()>,
+) -> MainCloseAction {
+    if exiting {
+        return MainCloseAction::AllowClose;
+    }
+    if !allow_hide_to_tray {
+        return MainCloseAction::QuitApp;
+    }
     match is_fullscreen {
         Ok(false) => MainCloseAction::Hide,
         Ok(true) => MainCloseAction::ExitFullscreen,
@@ -119,6 +146,7 @@ pub fn decide_main_close_action(is_fullscreen: Result<bool, ()>) -> MainCloseAct
 pub struct ManagedTrayState {
     pub debounce: Mutex<TrayDebounceGuard>,
     pub visible: AtomicBool,
+    exiting: AtomicBool,
     #[cfg(target_os = "windows")]
     windows_popup: Mutex<win_popup::Presentation>,
 }
@@ -134,6 +162,7 @@ impl ManagedTrayState {
         Self {
             debounce: Mutex::new(TrayDebounceGuard::new(TRAY_DEBOUNCE_WINDOW)),
             visible: AtomicBool::new(true),
+            exiting: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             windows_popup: Mutex::new(win_popup::Presentation::default()),
         }
@@ -148,8 +177,8 @@ fn cancel_pending_windows_popup<R: Runtime>(app: &AppHandle<R>) {
 }
 
 pub fn wake_and_focus_main_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    cancel_pending_windows_popup(app);
+    // [FORK-FIX]: hide_tray_card also cancels a Windows popup awaiting WebView startup.
+    let _ = hide_tray_card(app.clone());
     let main_win = app
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or_else(|| "main window is not available".to_string())?;
@@ -158,24 +187,35 @@ pub fn wake_and_focus_main_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
         main_win.unminimize().map_err(|e| e.to_string())?;
     }
     main_win.show().map_err(|e| e.to_string())?;
-    main_win.set_focus().map_err(|e| e.to_string())?;
-    if let Some(tray_win) = app.get_webview_window(TRAY_WINDOW_LABEL) {
-        let _ = app.emit_to(TRAY_WINDOW_LABEL, EVENT_TRAY_CLOSED, ());
-        let _ = tray_win.hide();
-    }
-    Ok(())
+    main_win.set_focus().map_err(|e| e.to_string())
 }
 
-// [FORK-FIX]: Mark explicit exit before stopping the Widget and active tool processes.
-#[cfg(target_os = "windows")]
-fn exit_on_windows<R: Runtime>(app: &AppHandle<R>) {
+fn quit_application<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(state) = app.try_state::<ManagedTrayState>() {
+        state.exiting.store(true, Ordering::SeqCst);
+    }
+    let _ = hide_tray_card(app.clone());
+    // [FORK-FIX]: Mark explicit exit before stopping the Widget and active tool processes.
+    #[cfg(target_os = "windows")]
     if EXITING.swap(true, Ordering::AcqRel) {
         return;
     }
-    app.state::<crate::sidecar::ManagedSidecarState>()
-        .stop_widget_server_blocking();
-    crate::process_tree::terminate_all_jobs();
+    #[cfg(target_os = "windows")]
+    {
+        app.state::<crate::sidecar::ManagedSidecarState>()
+            .stop_widget_server_blocking();
+        crate::process_tree::terminate_all_jobs();
+    }
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = main_win.hide();
+    }
     app.exit(0);
+}
+
+// [FORK-FIX]: Windows exits route through quit_application so jobs are reaped first.
+#[cfg(target_os = "windows")]
+fn exit_on_windows<R: Runtime>(app: &AppHandle<R>) {
+    quit_application(app);
 }
 
 pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -188,9 +228,25 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let icon = tauri::include_image!("icons/tray-win.png");
 
+    let open = MenuItemBuilder::with_id(TRAY_MENU_OPEN_ID, "打开积微").build(app)?;
+    let quit = MenuItemBuilder::with_id(TRAY_MENU_QUIT_ID, "退出积微").build(app)?;
+    let menu = MenuBuilder::new(app)
+        .item(&open)
+        .item(&PredefinedMenuItem::separator(app)?)
+        .item(&quit)
+        .build()?;
+
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip("积微 Inchwise")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            TRAY_MENU_OPEN_ID => {
+                let _ = wake_and_focus_main_window(app);
+            }
+            TRAY_MENU_QUIT_ID => quit_application(app),
+            _ => {}
+        })
         .show_menu_on_left_click(false);
 
     #[cfg(target_os = "macos")]
@@ -231,14 +287,21 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 }
             );
             #[cfg(not(target_os = "macos"))]
-            let is_trigger = matches!(
-                event,
+            let is_trigger = match event {
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let _ = wake_and_focus_main_window(app);
+                    return;
+                }
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
-                }
-            );
+                } => true,
+                _ => false,
+            };
 
             if is_trigger {
                 let Some(tray_win) = app.get_webview_window(TRAY_WINDOW_LABEL) else {
@@ -322,38 +385,39 @@ fn is_cursor_over_tray_icon<R: Runtime>(window: &Window<R>) -> Option<bool> {
 }
 
 pub fn handle_tray_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
-    // On macOS, clicking the red close button (×) or pressing ⌘W hides a normal main window
-    // instead of destroying it so clicking the Dock icon or menu-bar "打开积微 ↗" brings it back instantly.
-    // If the window is in native fullscreen, exit fullscreen only (never hide mid-transition).
-    #[cfg(target_os = "macos")]
     if window.label() == MAIN_WINDOW_LABEL {
         if let WindowEvent::CloseRequested { api, .. } = event {
+            let exiting = window
+                .try_state::<ManagedTrayState>()
+                .map(|state| state.exiting.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            #[cfg(target_os = "macos")]
+            let allow_hide_to_tray = true;
+            #[cfg(not(target_os = "macos"))]
+            let allow_hide_to_tray = window
+                .try_state::<ManagedTrayState>()
+                .map(|state| state.visible.load(Ordering::SeqCst))
+                .unwrap_or(true);
+            let action = decide_main_close_action(
+                exiting,
+                allow_hide_to_tray,
+                window.is_fullscreen().map_err(|_| ()),
+            );
+            if action == MainCloseAction::AllowClose {
+                return;
+            }
             api.prevent_close();
-            match decide_main_close_action(window.is_fullscreen().map_err(|_| ())) {
+            match action {
                 MainCloseAction::Hide => {
                     let _ = window.hide();
                 }
                 MainCloseAction::ExitFullscreen => {
                     let _ = window.set_fullscreen(false);
                 }
-                MainCloseAction::KeepOpen => {}
-            }
-        }
-        return;
-    }
-
-    // [FORK-FIX]: Keep the Windows main window reopenable while the tray is enabled.
-    #[cfg(target_os = "windows")]
-    if window.label() == MAIN_WINDOW_LABEL {
-        if let WindowEvent::CloseRequested { api, .. } = event {
-            if !EXITING.load(Ordering::Acquire) {
-                api.prevent_close();
-                let app = window.app_handle();
-                if app.state::<ManagedTrayState>().visible.load(Ordering::Acquire) {
-                    let _ = window.hide();
-                } else {
-                    exit_on_windows(app);
+                MainCloseAction::QuitApp => {
+                    quit_application(window.app_handle());
                 }
+                MainCloseAction::KeepOpen | MainCloseAction::AllowClose => {}
             }
         }
         return;
@@ -404,16 +468,31 @@ pub fn get_windows_system_theme() -> Option<WindowsTrayTheme> {
     }
 }
 
+pub fn apply_tray_visibility<F>(
+    state: &ManagedTrayState,
+    visible: bool,
+    apply_os: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(bool) -> Result<(), String>,
+{
+    apply_os(visible)?;
+    state.visible.store(visible, Ordering::SeqCst);
+    Ok(visible)
+}
+
 #[tauri::command]
 pub fn set_tray_visible<R: Runtime>(
     app: AppHandle<R>,
     state: tauri::State<'_, ManagedTrayState>,
     visible: bool,
 ) -> Result<bool, String> {
-    state.visible.store(visible, Ordering::SeqCst);
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        tray.set_visible(visible).map_err(|e| e.to_string())?;
-    }
+    apply_tray_visibility(&state, visible, |v| {
+        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+            tray.set_visible(v).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
     if !visible {
         #[cfg(target_os = "windows")]
         cancel_pending_windows_popup(&app);
@@ -451,12 +530,146 @@ pub fn open_account_from_tray<R: Runtime>(
 }
 
 #[tauri::command]
+pub fn open_tab_from_tray<R: Runtime>(
+    app: AppHandle<R>,
+    tab: String,
+    brand: Option<String>,
+    day: Option<String>,
+) -> Result<(), String> {
+    let clean_tab = tab.trim().to_string();
+    if clean_tab.is_empty() {
+        return Err("target tab cannot be empty".to_string());
+    }
+    wake_and_focus_main_window(&app)?;
+    app.emit_to(
+        MAIN_WINDOW_LABEL,
+        EVENT_TRAY_NAVIGATE,
+        TrayNavigatePayload {
+            tab: clean_tab,
+            brand,
+            day,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
 pub fn hide_tray_card<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     cancel_pending_windows_popup(&app);
     if let Some(tray_win) = app.get_webview_window(TRAY_WINDOW_LABEL) {
         let _ = app.emit_to(TRAY_WINDOW_LABEL, EVENT_TRAY_CLOSED, ());
         tray_win.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod macos_dock_icon {
+    use std::ffi::{c_char, c_void};
+
+    static LIGHT_ICON_PNG: &[u8] =
+        include_bytes!("../../icons/macos-assets/AppIcon-1024.png");
+    static DARK_ICON_PNG: &[u8] =
+        include_bytes!("../../icons/macos-assets/AppIcon-Dark-1024.png");
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    pub fn apply(is_dark: bool) {
+        let png = if is_dark { DARK_ICON_PNG } else { LIGHT_ICON_PNG };
+        unsafe {
+            type Msg0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+            type Msg1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+            type MsgBytes =
+                unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> *mut c_void;
+            type MsgVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+            let msg0: Msg0 = std::mem::transmute(objc_msgSend as *const ());
+            let msg1: Msg1 = std::mem::transmute(objc_msgSend as *const ());
+            let msg_bytes: MsgBytes = std::mem::transmute(objc_msgSend as *const ());
+            let msg_void: MsgVoid = std::mem::transmute(objc_msgSend as *const ());
+
+            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+            let ns_data_cls = objc_getClass(c"NSData".as_ptr());
+            let ns_image_cls = objc_getClass(c"NSImage".as_ptr());
+            if ns_app_cls.is_null() || ns_data_cls.is_null() || ns_image_cls.is_null() {
+                return;
+            }
+
+            let shared_app = msg0(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if shared_app.is_null() {
+                return;
+            }
+
+            let data = msg_bytes(
+                ns_data_cls,
+                sel_registerName(c"dataWithBytes:length:".as_ptr()),
+                png.as_ptr().cast::<c_void>(),
+                png.len(),
+            );
+            if data.is_null() {
+                return;
+            }
+
+            let image_alloc = msg0(ns_image_cls, sel_registerName(c"alloc".as_ptr()));
+            if image_alloc.is_null() {
+                return;
+            }
+            let image = msg1(
+                image_alloc,
+                sel_registerName(c"initWithData:".as_ptr()),
+                data,
+            );
+            if image.is_null() {
+                return;
+            }
+
+            let _ = msg1(
+                shared_app,
+                sel_registerName(c"setApplicationIconImage:".as_ptr()),
+                image,
+            );
+            msg_void(image, sel_registerName(c"release".as_ptr()));
+        }
+    }
+}
+
+#[tauri::command]
+pub fn set_app_theme<R: Runtime>(app: AppHandle<R>, theme: String) -> Result<(), String> {
+    let target = match theme.trim().to_ascii_lowercase().as_str() {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    };
+    for label in [MAIN_WINDOW_LABEL, TRAY_WINDOW_LABEL] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.set_theme(target);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let is_dark = match target {
+            Some(tauri::Theme::Light) => false,
+            Some(tauri::Theme::Dark) => true,
+            None => app
+                .get_webview_window(MAIN_WINDOW_LABEL)
+                .and_then(|win| win.theme().ok())
+                .map(|t| matches!(t, tauri::Theme::Dark))
+                .unwrap_or(false),
+            Some(_) => false,
+        };
+        let _ = app.run_on_main_thread(move || {
+            macos_dock_icon::apply(is_dark);
+        });
     }
     Ok(())
 }
@@ -546,12 +759,52 @@ mod tests {
 
     #[test]
     fn main_close_action_is_conservative_for_fullscreen_and_errors() {
-        assert_eq!(decide_main_close_action(Ok(false)), MainCloseAction::Hide);
         assert_eq!(
-            decide_main_close_action(Ok(true)),
+            decide_main_close_action(false, true, Ok(false)),
+            MainCloseAction::Hide
+        );
+        assert_eq!(
+            decide_main_close_action(false, true, Ok(true)),
             MainCloseAction::ExitFullscreen
         );
-        assert_eq!(decide_main_close_action(Err(())), MainCloseAction::KeepOpen);
+        assert_eq!(
+            decide_main_close_action(false, true, Err(())),
+            MainCloseAction::KeepOpen
+        );
+    }
+
+    #[test]
+    fn exiting_allows_main_close() {
+        assert_eq!(
+            decide_main_close_action(true, true, Ok(false)),
+            MainCloseAction::AllowClose
+        );
+        assert_eq!(
+            decide_main_close_action(true, false, Ok(false)),
+            MainCloseAction::AllowClose
+        );
+    }
+
+    #[test]
+    fn hidden_tray_quits_when_hiding_is_disallowed() {
+        assert_eq!(
+            decide_main_close_action(false, false, Ok(false)),
+            MainCloseAction::QuitApp
+        );
+        assert_eq!(
+            decide_main_close_action(false, false, Ok(true)),
+            MainCloseAction::QuitApp
+        );
+        assert_eq!(
+            decide_main_close_action(false, false, Err(())),
+            MainCloseAction::QuitApp
+        );
+    }
+
+    #[test]
+    fn tray_menu_ids_are_stable() {
+        assert_eq!(TRAY_MENU_OPEN_ID, "tray-menu-open");
+        assert_eq!(TRAY_MENU_QUIT_ID, "tray-menu-quit");
     }
 
     #[test]
@@ -566,6 +819,16 @@ mod tests {
         assert_eq!(json["platform"], "B站");
         assert_eq!(json["accountId"], "acc-123");
         assert!(json.get("account_id").is_none());
+
+        let tab_payload = TrayNavigatePayload {
+            tab: "schedule".to_string(),
+            brand: Some("示例品牌".to_string()),
+            day: Some("2026-12-02".to_string()),
+        };
+        let tab_json = serde_json::to_value(&tab_payload).unwrap();
+        assert_eq!(tab_json["tab"], "schedule");
+        assert_eq!(tab_json["brand"], "示例品牌");
+        assert_eq!(tab_json["day"], "2026-12-02");
     }
 
     #[test]
@@ -596,7 +859,8 @@ mod tests {
         assert_eq!(tray_win["focus"], false);
         assert_eq!(tray_win["transparent"], true);
         assert_eq!(tray_win["noRedirectionBitmap"], true);
-        assert_eq!(tray_win["shadow"], true);
+        // Disable OS-level shadow so macOS does not draw a dark rectangular outline around the transparent tray window.
+        assert_eq!(tray_win["shadow"], false);
 
         let csp = conf["app"]["security"]["csp"]
             .as_str()

@@ -436,9 +436,9 @@ jobs:
     async run(ctx) {
       const realBefore = ctx.guards.captureRealStateSet();
 
-      // 1. macos/lint.sh passes on darwin
-      let lintStatus = 'skipped-non-darwin';
-      if (process.platform === 'darwin') {
+      // 1. macos/lint.sh passes on darwin when legacy macos/ is present (archived at tag archive/macos-native)
+      let lintStatus = 'archived';
+      if (process.platform === 'darwin' && fs.existsSync(path.join(REPO_ROOT, 'macos', 'lint.sh'))) {
         const lintRes = await ctx.sandbox.runCmd('bash', [path.join(REPO_ROOT, 'macos', 'lint.sh')], {
           cwd: REPO_ROOT,
           env: ctx.sandbox.sanitizedChildEnv(),
@@ -446,6 +446,8 @@ jobs:
         });
         assert.equal(lintRes.status, 0, `macos/lint.sh failed:\n${lintRes.stdout}\n${lintRes.stderr}`);
         lintStatus = 'ok';
+      } else if (process.platform !== 'darwin') {
+        lintStatus = 'skipped-non-darwin';
       }
 
       // 2. sidecar/test has >= 11 files and passes in isolated TMPDIR & INCHWISE_BIN=/nonexistent
@@ -469,9 +471,9 @@ jobs:
       });
       assert.equal(scRes.status, 0, `sidecar tests failed:\n${scRes.stdout}\n${scRes.stderr}`);
 
-      // 3. test/e2e/run-e2e.mjs on darwin: full mode in --mode app when dist-next/Inchwise.app exists, static otherwise
-      let e2eTotal = 'skipped-non-darwin';
-      if (process.platform === 'darwin') {
+      // 3. test/e2e/run-e2e.mjs on darwin when legacy macos/ Swift harness is present
+      let e2eTotal = 'archived';
+      if (process.platform === 'darwin' && fs.existsSync(path.join(REPO_ROOT, 'macos')) && fs.existsSync(path.join(REPO_ROOT, 'test', 'e2e', 'run-e2e.mjs'))) {
         const hasSwiftApp = fs.existsSync(path.join(REPO_ROOT, 'dist-next', 'Inchwise.app', 'Contents', 'MacOS', 'Inchwise'));
         const e2eMode = (ctx.mode === 'app' && hasSwiftApp) ? 'full' : 'static';
         const e2eRes = await ctx.sandbox.runCmd(

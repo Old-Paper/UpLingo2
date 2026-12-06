@@ -57,6 +57,16 @@ fn lock_conflict_error(owner: Option<u32>) -> StateError {
     StateError::LockConflict(format!("工作台正在被另一个进程写入（{desc}）"))
 }
 
+/// Returns `true` if a corrupt lock file's `mtime` is stale relative to `now`:
+/// either older than `CORRUPT_LOCK_STALE_SECS`, or >`CORRUPT_LOCK_STALE_SECS` in the future
+/// (recovering cleanly from backward wall-clock jumps while preserving <=60s skew safety).
+pub fn is_corrupt_lock_mtime_stale(mtime: SystemTime, now: SystemTime) -> bool {
+    match now.duration_since(mtime) {
+        Ok(age) => age.as_secs() > CORRUPT_LOCK_STALE_SECS,
+        Err(skew) => skew.duration().as_secs() > CORRUPT_LOCK_STALE_SECS,
+    }
+}
+
 // ============================================================================
 // Unix / macOS implementation: flock(appRoot, LOCK_EX|LOCK_NB) + state.lock
 // ============================================================================
@@ -213,8 +223,7 @@ fn remove_stale_lock_unix(lock_file: &Path) -> Result<Option<u32>, StateError> {
         let is_stale = meta
             .modified()
             .ok()
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .is_some_and(|age| age.as_secs() > CORRUPT_LOCK_STALE_SECS);
+            .is_some_and(|mtime| is_corrupt_lock_mtime_stale(mtime, SystemTime::now()));
         if !is_stale {
             return Ok(None);
         }
@@ -520,8 +529,7 @@ fn clean_stale_impl(paths: &WorkspacePaths) -> Result<(), StateError> {
         file.metadata()
             .ok()
             .and_then(|m| m.modified().ok())
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .is_some_and(|age| age.as_secs() > CORRUPT_LOCK_STALE_SECS)
+            .is_some_and(|mtime| is_corrupt_lock_mtime_stale(mtime, SystemTime::now()))
     };
 
     if stale {
@@ -615,13 +623,12 @@ fn acquire_impl(paths: &WorkspacePaths) -> Result<StateLock, StateError> {
                     external_conflict = true;
                 }
             } else {
-                let is_fresh_corrupt = file
+                let is_stale = file
                     .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
-                    .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-                    .is_none_or(|age| age.as_secs() <= CORRUPT_LOCK_STALE_SECS);
-                if is_fresh_corrupt {
+                    .is_some_and(|mtime| is_corrupt_lock_mtime_stale(mtime, SystemTime::now()));
+                if !is_stale {
                     external_conflict = true;
                 }
             }

@@ -8,6 +8,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const SAFE_ENV_KEYS = new Set([
   'HOME', 'USER', 'LOGNAME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', '__CF_USER_TEXT_ENCODING',
   'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'OS',
+  'SYSTEMDRIVE', 'ALLUSERSPROFILE', 'PUBLIC', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME',
   'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP',
   'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES', 'COMMONPROGRAMFILES(X86)',
   'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'HOMEDRIVE', 'HOMEPATH',
@@ -176,6 +177,8 @@ export function createChromeShim(profileCfg, deps = {}) {
   const waiting = new Map();
   const tabs = new Map();
   const byTarget = new Map();
+  const sessionToTab = new Map();
+  const eventListeners = new Set();
   // This run started the Chrome (rather than finding the one opened for 登录): it may close it when done.
   let launchedHere = false;
   // The port's owner was checked for this connection: no lsof/ps on every tab.
@@ -352,8 +355,18 @@ export function createChromeShim(profileCfg, deps = {}) {
       if (m.method === 'Target.targetDestroyed') {
         const t = byTarget.get(m.params?.targetId);
         if (t) {
+          const tabObj = tabs.get(t);
+          if (tabObj?.sessionId) sessionToTab.delete(tabObj.sessionId);
           tabs.delete(t);
           byTarget.delete(m.params.targetId);
+        }
+      }
+      if (!m.id && m.method && m.sessionId) {
+        const tabId = sessionToTab.get(m.sessionId);
+        if (tabId !== undefined) {
+          for (const listener of [...eventListeners]) {
+            try { listener({ tabId }, m.method, m.params || {}); } catch {}
+          }
         }
       }
     };
@@ -365,6 +378,7 @@ export function createChromeShim(profileCfg, deps = {}) {
       waiting.clear();
       tabs.clear();
       byTarget.clear();
+      sessionToTab.clear();
     };
     await raw('Target.setDiscoverTargets', { discover: true });
   }
@@ -384,6 +398,7 @@ export function createChromeShim(profileCfg, deps = {}) {
     const t = tabOf(id);
     if (!t.sessionId) {
       t.sessionId = (await raw('Target.attachToTarget', { targetId: t.targetId, flatten: true })).sessionId;
+      sessionToTab.set(t.sessionId, id);
       await raw('Page.enable', {}, t.sessionId).catch(() => {});
     }
     return t.sessionId;
@@ -430,11 +445,24 @@ export function createChromeShim(profileCfg, deps = {}) {
     },
     debugger: {
       onDetach: { addListener() {} },
+      onEvent: {
+        addListener(fn) {
+          if (typeof fn === 'function') eventListeners.add(fn);
+        },
+        removeListener(fn) {
+          eventListeners.delete(fn);
+        },
+      },
       async attach({ tabId }) {
         await connect();
         await session(tabId);
       },
-      async detach() {},
+      async detach({ tabId } = {}) {
+        if (tabId !== undefined && tabs.has(tabId)) {
+          const t = tabs.get(tabId);
+          if (t?.sessionId) sessionToTab.delete(t.sessionId);
+        }
+      },
       async sendCommand({ tabId }, method, params) {
         await connect();
         const sid = await session(tabId);

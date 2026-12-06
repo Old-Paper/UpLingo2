@@ -6,7 +6,7 @@ import type {
   BenchmarkWorksCacheDto,
   FollowerWorkDto,
 } from '../api';
-import { normalizePlatformName } from '../components/sketchbook';
+import { NO_PUBLIC_VIEWS_PLATFORMS, normalizePlatformName } from '../components/sketchbook';
 import { addDaysToCivilDay, getLocalTodayDay } from './followerTrends';
 import { computeMedian } from './workReview';
 
@@ -43,6 +43,7 @@ export interface BenchmarkTimestamp {
   clock: string;
   seconds: number;
   snippet: string;
+  fullText?: string;
 }
 
 export function formatClock(seconds: number): string {
@@ -82,13 +83,16 @@ export function extractBenchmarkTimestamps(text: string): BenchmarkTimestamp[] {
       .split(/\r?\n/)[0]
       .replace(/^[\s:：-]+/, '')
       .trim();
-    const snippet = Array.from(afterRaw).slice(0, 6).join('');
+    const chars = Array.from(afterRaw);
+    const snippet =
+      chars.length > 16 ? `${chars.slice(0, 16).join('')}…` : afterRaw;
 
     results.push({
       token: match[0],
       clock: formatClock(seconds),
       seconds,
       snippet,
+      fullText: afterRaw || undefined,
     });
     if (results.length >= 8) break;
   }
@@ -259,7 +263,7 @@ export function computeBenchmarkAccountSummary(
     }
   }
 
-  const useLikes = normPlat === '抖音' || normPlat === '小红书' || normPlat === '视频号';
+  const useLikes = NO_PUBLIC_VIEWS_PLATFORMS.has(normPlat);
   const metricLabel: '赞' | '播放' = useLikes ? '赞' : '播放';
   const getMetric = (w: FollowerWorkDto) => (useLikes ? w.likes : w.views);
 

@@ -275,19 +275,20 @@ jobs:
     title: 'Frozen macos/ CutLoom compatibility boundary vs unapproved brand leaks in new desktop/ code',
     tags: ['fi-17', 'lint', 'compatibility'],
     async run(ctx) {
-      // 1. Verify macos/lint.sh still passes with frozen identifiers in macos/Core/DataLocations.swift (on darwin)
+      // 1. Verify macos/lint.sh when legacy macos/ is present (archived at tag archive/macos-native)
       const dataLocPath = path.join(REPO_ROOT, 'macos', 'Core', 'DataLocations.swift');
-      assert.equal(fs.existsSync(dataLocPath), true);
-      const dataLocSrc = fs.readFileSync(dataLocPath, 'utf8');
-      assert.ok(dataLocSrc.includes('CutLoom') || dataLocSrc.includes('MediaWorkbench'));
+      if (fs.existsSync(dataLocPath)) {
+        const dataLocSrc = fs.readFileSync(dataLocPath, 'utf8');
+        assert.ok(dataLocSrc.includes('CutLoom') || dataLocSrc.includes('MediaWorkbench'));
 
-      if (process.platform === 'darwin') {
-        const lintRes = await ctx.sandbox.runCmd('bash', [path.join(REPO_ROOT, 'macos', 'lint.sh')], {
-          cwd: REPO_ROOT,
-          env: ctx.sandbox.sanitizedChildEnv(),
-          timeoutMs: 20000,
-        });
-        assert.equal(lintRes.status, 0, 'macos/lint.sh must preserve frozen migration identifiers');
+        if (process.platform === 'darwin') {
+          const lintRes = await ctx.sandbox.runCmd('bash', [path.join(REPO_ROOT, 'macos', 'lint.sh')], {
+            cwd: REPO_ROOT,
+            env: ctx.sandbox.sanitizedChildEnv(),
+            timeoutMs: 20000,
+          });
+          assert.equal(lintRes.status, 0, 'macos/lint.sh must preserve frozen migration identifiers');
+        }
       }
 
       // 2. Negative probe on scanDesktopSourceForLeaks (rejects CutLoom, mdldm, compound tokens like CutLoomApp /

@@ -6,6 +6,8 @@ import {
   computeFollowerMilestone,
   computeFollowerTrend,
   computeSystemHealth,
+  extractLocalDateKey,
+  getLocalTodayDay,
 } from '../followerTrends';
 
 function buildBaseSnapshot(): WorkspaceSnapshotDto {
@@ -688,5 +690,51 @@ describe('followerTrends domain calculations', () => {
     expect(trend.continuousDayMeta[i24].anchoredPlatforms).toEqual(['TikTok']);
     expect(trend.continuousDayMeta[i26].exact).toBe(true);
     expect(trend.continuousDayMeta[i27].carriedPlatforms).toEqual(['小红书']);
+  });
+
+  it('CE-11: extractLocalDateKey resolves midnight UTC timestamps to local civil day instead of UTC slice(0,10)', () => {
+    const snap = buildBaseSnapshot();
+    snap.accounts = [
+      {
+        id: 'acc-b',
+        brand: '主号',
+        platform: 'B站',
+        displayName: 'B站主号',
+        url: '',
+        enabled: true,
+        notes: '',
+        avatarUrl: null,
+      },
+    ];
+    // Construct a timestamp whose local day & UTC day are tested via real Date() conversion
+    const lateUtcIso = '2026-11-25T23:30:00Z';
+    const expectedLocalDay = getLocalTodayDay(new Date(lateUtcIso));
+    expect(extractLocalDateKey(lateUtcIso)).toBe(expectedLocalDay);
+    expect(extractLocalDateKey('2026-11-25')).toBe('2026-11-25');
+
+    // Also verify explicit offset timestamp converts accurately to runtime local day
+    const offsetIso = '2026-11-25T16:30:00Z';
+    const expectedOffsetLocalDay = getLocalTodayDay(new Date(offsetIso));
+    snap.followerWorks = {
+      'acc-b': [
+        {
+          id: 'w-midnight',
+          title: '凌晨发布的视频',
+          url: null,
+          publishedAt: offsetIso,
+          fetchedAt: '2026-11-26T01:00:00Z',
+          views: 1200,
+          likes: 50,
+          comments: 3,
+          shares: 1,
+          collects: 2,
+          previousValues: null,
+          coverUrl: null,
+          pageIndex: 0,
+        },
+      ],
+    };
+    const works = buildPublishedWorks(snap);
+    expect(works[0].publishedDay).toBe(expectedOffsetLocalDay);
   });
 });

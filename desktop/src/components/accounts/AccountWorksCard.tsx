@@ -1,23 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { AccountDto, FollowerWorkDto, PlatformBindingDto } from '../../api';
-import { formatMonthDay } from '../../domain/followerTrends';
+import { extractLocalDateKey, formatMonthDay } from '../../domain/followerTrends';
 import {
+  API_SUPPORTED_PLATFORMS,
+  CachedMediaImage,
+  NO_PUBLIC_VIEWS_PLATFORMS,
   PlatformLogo,
   SketchButton,
   SketchCard,
   TabularNumber,
   normalizePlatformName,
 } from '../sketchbook';
-
-const NO_PUBLIC_VIEWS_PLATFORMS = new Set(['抖音', '小红书', '视频号']);
-const API_SUPPORTED_PLATFORMS = new Set([
-  'B站',
-  '小红书',
-  '抖音',
-  '视频号',
-  'YouTube',
-  'TikTok',
-]);
 
 export interface AccountWorksCardProps {
   account: AccountDto;
@@ -152,8 +145,11 @@ export function AccountWorksCard({
               </thead>
               <tbody>
                 {visibleWorks.map((work) => {
-                  const showCover = Boolean(work.coverUrl) && !failedCovers.has(work.id);
-                  const pubDay = work.publishedAt ? work.publishedAt.slice(0, 10) : null;
+                  const showCover =
+                    Boolean(work.coverUrl) &&
+                    !work.coverUrl?.startsWith('data:image/svg+xml') &&
+                    !failedCovers.has(work.id);
+                  const pubDay = extractLocalDateKey(work.publishedAt);
                   return (
                     <tr
                       key={work.id}
@@ -178,8 +174,10 @@ export function AccountWorksCard({
                             }}
                           >
                             {showCover ? (
-                              <img
-                                src={work.coverUrl!}
+                              <CachedMediaImage
+                                src={work.coverUrl}
+                                folder="workCovers"
+                                cacheKey={`${account.id}_${work.id}`}
                                 alt={work.title}
                                 style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                                 onError={() =>

@@ -1,3 +1,6 @@
+use super::benchmark_texts::{
+    self, benchmark_text_filename, validate_existing_benchmark_texts_dir_safe,
+};
 use super::numeric::{
     format_iso_utc_millis, format_iso_utc_seconds, is_valid_civil_day, parse_flexible_date,
     ChineseNumberParser, MetricCeiling,
@@ -46,8 +49,10 @@ pub fn normalize_platform_name(raw: &str) -> String {
             "bilibili" => "B站".into(),
             "xiaohongshu" | "xhs" => "小红书".into(),
             "douyin" => "抖音".into(),
-            "wechatchannels" | "wechat_channels" | "wechat" => "视频号".into(),
-            "youtube" => "YouTube".into(),
+            "wechatchannels" | "wechat_channels" | "wechat" | "channels" | "shipinhao" => {
+                "视频号".into()
+            }
+            "youtube" | "yt" => "YouTube".into(),
             "tiktok" => "TikTok".into(),
             "x" | "twitter" => "X".into(),
             "instagram" | "ig" => "Instagram".into(),
@@ -109,6 +114,113 @@ pub struct DeletedAccountTombstone {
 }
 
 #[derive(Debug, Clone)]
+pub struct RemovedBenchmarkAccountTombstone {
+    pub id: String,
+    pub state_id: String,
+    pub account_raw: Value,
+    pub snapshots_raw: Option<Value>,
+    pub works_raw: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeletedBenchmarkVideoTombstone {
+    pub id: String,
+    pub state_id: String,
+    pub video_raw: Value,
+    pub safe_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishScheduleRollbackItem {
+    pub id: String,
+    pub scheduled_day: String,
+    pub status: String,
+    pub triage_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrioritizePublishScheduleOutcome {
+    pub prioritized: PublishScheduleRecord,
+    pub created_id: Option<String>,
+    pub shifted_count: usize,
+    pub rollback: Vec<PublishScheduleRollbackItem>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PublishScheduleCreateExtras<'a> {
+    pub origin_type: Option<&'a str>,
+    pub benchmark_clip_range: Option<[f64; 2]>,
+    pub hook_archetype: Option<&'a str>,
+    pub platform_variants: Option<BTreeMap<String, String>>,
+    pub triage_state: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrioritizePublishCreateInput<'a> {
+    pub title: &'a str,
+    pub brand: &'a str,
+    pub platforms: Vec<String>,
+    pub notes: Option<&'a str>,
+    pub benchmark_video_id: Option<&'a str>,
+    pub extras: PublishScheduleCreateExtras<'a>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PublishScheduleUpdateExtras<'a> {
+    pub origin_type: Option<Option<&'a str>>,
+    pub benchmark_clip_range: Option<Option<[f64; 2]>>,
+    pub hook_archetype: Option<Option<&'a str>>,
+    pub platform_variants: Option<Option<BTreeMap<String, String>>>,
+    pub triage_state: Option<Option<&'a str>>,
+}
+
+fn clean_opt_str(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn clean_clip_range(raw: Option<[f64; 2]>) -> Option<[f64; 2]> {
+    raw.filter(|[s, e]| s.is_finite() && e.is_finite() && *s >= 0.0 && *e >= *s)
+}
+
+fn clean_platform_variants(
+    raw: Option<BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    let raw = raw?;
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let plat = normalize_platform_name(&k);
+        let val = v.trim();
+        if !plat.is_empty() && !val.is_empty() {
+            out.insert(plat, val.to_string());
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn resolved_schedule_title_for_platform<'a>(
+    schedule: &'a PublishScheduleRecord,
+    plat_norm: &str,
+) -> &'a str {
+    schedule
+        .platform_variants
+        .as_ref()
+        .and_then(|variants| {
+            variants.iter().find_map(|(k, v)| {
+                (normalize_platform_name(k) == plat_norm)
+                    .then(|| v.trim())
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .unwrap_or(schedule.title.as_str())
+}
+
+#[derive(Debug, Clone)]
 pub struct RecordSnapshotParams {
     pub account_id: String,
     pub date: String,
@@ -121,6 +233,7 @@ pub struct RecordSnapshotParams {
     pub status_override: Option<AccountSnapshotStatus>,
     pub submitted_by: Option<String>,
     pub submitted_at: Option<String>,
+    pub replace_snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +500,43 @@ pub struct ReconciledSchedulesResult {
 impl WorkspaceState {
     pub fn find_account(&self, id: &str) -> Option<AccountRecord> {
         self.accounts().into_iter().find(|a| a.id == id)
+    }
+
+    /// Removes historical `api:TikHub` placeholder `followers == 0` snapshots written for WeChat Channels
+    /// accounts before public-profile zero counts were rejected, preserving manual & browser-captured counts.
+    pub fn prune_wechat_placeholder_zero_snapshots(&mut self) -> usize {
+        let wechat_ids: HashSet<String> = self
+            .accounts()
+            .into_iter()
+            .filter(|a| normalize_platform_name(&a.platform) == "视频号")
+            .map(|a| a.id)
+            .collect();
+        if wechat_ids.is_empty() {
+            return 0;
+        }
+        let rows = self
+            .raw
+            .get("accountSnapshots")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let before_count = rows.len();
+        let kept: Vec<Value> = rows
+            .into_iter()
+            .filter(|val| {
+                let Some(rec) = AccountSnapshotRecord::from_value(val) else {
+                    return true;
+                };
+                !(wechat_ids.contains(&rec.account_id)
+                    && rec.source == "api:TikHub"
+                    && rec.followers == 0)
+            })
+            .collect();
+        let removed = before_count.saturating_sub(kept.len());
+        if removed > 0 {
+            self.set_account_snapshots_raw(kept);
+        }
+        removed
     }
 
     pub fn status_guarding_zero(
@@ -839,6 +989,13 @@ impl WorkspaceState {
             if !(0..=WORK_HISTORY_WINDOW_SECS).contains(&age) {
                 continue;
             }
+            let merge_secs = if age < 2 * 3_600 {
+                10 * 60
+            } else if age < 24 * 3_600 {
+                90 * 60
+            } else {
+                WORK_HISTORY_MERGE_SECS
+            };
             let mut samples: Vec<WorkGrowthSample> = next_account
                 .get(work_id)
                 .and_then(|v| v.as_array())
@@ -851,9 +1008,7 @@ impl WorkspaceState {
                 .unwrap_or_default();
 
             if let Some(last) = samples.last() {
-                if observed_at.signed_duration_since(last.at).num_seconds()
-                    < WORK_HISTORY_MERGE_SECS
-                {
+                if observed_at.signed_duration_since(last.at).num_seconds() < merge_secs {
                     samples.pop();
                 }
             }
@@ -933,7 +1088,11 @@ impl WorkspaceState {
         &self,
         works_override: Option<&[PublishedWorkView]>,
     ) -> ReconciledSchedulesResult {
-        let mut schedules = self.publish_schedules();
+        let mut schedules: Vec<PublishScheduleRecord> = self
+            .publish_schedules()
+            .into_iter()
+            .filter(|s| !matches!(s.triage_state.as_deref(), Some("inbox" | "evergreen")))
+            .collect();
         schedules.sort_by(|a, b| {
             a.scheduled_day
                 .cmp(&b.scheduled_day)
@@ -953,13 +1112,34 @@ impl WorkspaceState {
         let candidates: Vec<&PublishedWorkView> =
             works.iter().filter(|w| w.published_at.is_some()).collect();
 
-        let mut work_days: HashMap<&str, NaiveDate> = HashMap::new();
-        for w in &candidates {
-            if let Some(ref pub_str) = w.published_at {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(pub_str) {
-                    let local_day = dt.with_timezone(&Local).date_naive();
-                    work_days.insert(w.id.as_str(), local_day);
-                }
+        // Pre-compute normalized platform, lowercase title, local civil day, and O(1) lookup indices.
+        // Turning O(S * P * W) nested scans into O(W + S * P * works_within_±1_day).
+        let mut work_days: Vec<Option<NaiveDate>> = Vec::with_capacity(candidates.len());
+        let mut work_norm_plats: Vec<String> = Vec::with_capacity(candidates.len());
+        let mut work_lower_titles: Vec<String> = Vec::with_capacity(candidates.len());
+        let mut by_bp_day: HashMap<(&str, &str, NaiveDate), Vec<usize>> = HashMap::new();
+        let mut by_link_id: HashMap<&str, Vec<usize>> = HashMap::new();
+
+        for (idx, w) in candidates.iter().enumerate() {
+            let local_day = w
+                .published_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Local).date_naive());
+            work_days.push(local_day);
+            work_norm_plats.push(normalize_platform_name(&w.platform));
+            work_lower_titles.push(w.title.trim().to_lowercase());
+            by_link_id.entry(w.id.as_str()).or_default().push(idx);
+            if w.work_id != w.id {
+                by_link_id.entry(w.work_id.as_str()).or_default().push(idx);
+            }
+        }
+        for (idx, w) in candidates.iter().enumerate() {
+            if let Some(day) = work_days[idx] {
+                by_bp_day
+                    .entry((w.brand.as_str(), work_norm_plats[idx].as_str(), day))
+                    .or_default()
+                    .push(idx);
             }
         }
 
@@ -973,40 +1153,62 @@ impl WorkspaceState {
         }
 
         let mut pairs: Vec<Pair<'_>> = Vec::new();
+        let mut seen_candidate_idx: HashSet<usize> = HashSet::new();
+
         for schedule in &schedules {
             let Ok(sched_civil) = NaiveDate::parse_from_str(&schedule.scheduled_day, "%Y-%m-%d")
             else {
                 continue;
             };
-            let clean_title = schedule.title.trim().to_lowercase();
+            let adjacent_days = [
+                sched_civil.pred_opt(),
+                Some(sched_civil),
+                sched_civil.succ_opt(),
+            ];
+            let explicit_indices = schedule
+                .linked_work_id
+                .as_deref()
+                .and_then(|link| by_link_id.get(link));
+
+            let mut seen_plats: HashSet<String> = HashSet::new();
             for platform in &schedule.platforms {
                 let plat_norm = normalize_platform_name(platform);
-                for work in &candidates {
-                    if work.brand != schedule.brand
-                        || normalize_platform_name(&work.platform) != plat_norm
-                    {
-                        continue;
+                if !seen_plats.insert(plat_norm.clone()) {
+                    continue;
+                }
+                let clean_title =
+                    resolved_schedule_title_for_platform(schedule, &plat_norm).trim().to_lowercase();
+                seen_candidate_idx.clear();
+
+                let mut consider_candidate = |idx: usize| {
+                    if !seen_candidate_idx.insert(idx) {
+                        return;
+                    }
+                    let work = candidates[idx];
+                    if work.brand != schedule.brand || work_norm_plats[idx] != plat_norm {
+                        return;
                     }
                     let is_explicit = schedule
                         .linked_work_id
                         .as_deref()
                         .is_some_and(|l| l == work.id || l == work.work_id);
 
-                    let day_distance = if let Some(wd) = work_days.get(work.id.as_str()) {
-                        (*wd - sched_civil).num_days().abs()
+                    let day_distance = if let Some(wd) = work_days[idx] {
+                        (wd - sched_civil).num_days().abs()
                     } else {
                         i64::MAX
                     };
 
                     if !is_explicit && day_distance > 1 {
-                        continue;
+                        return;
                     }
 
-                    let work_title = work.title.trim().to_lowercase();
+                    let work_title = work_lower_titles[idx].as_str();
                     let title_score = if work_title == clean_title {
                         3
                     } else if !clean_title.is_empty()
-                        && (work_title.contains(&clean_title) || clean_title.contains(&work_title))
+                        && !work_title.is_empty()
+                        && (work_title.contains(&clean_title) || clean_title.contains(work_title))
                     {
                         2
                     } else {
@@ -1017,12 +1219,27 @@ impl WorkspaceState {
 
                     pairs.push(Pair {
                         schedule_id: schedule.id.clone(),
-                        platform: platform.clone(),
+                        platform: plat_norm.clone(),
                         work,
                         score: explicit_score + title_score + day_score,
                         day_distance,
                         schedule_day: schedule.scheduled_day.clone(),
                     });
+                };
+
+                for day in adjacent_days.into_iter().flatten() {
+                    if let Some(bucket) =
+                        by_bp_day.get(&(schedule.brand.as_str(), plat_norm.as_str(), day))
+                    {
+                        for &idx in bucket {
+                            consider_candidate(idx);
+                        }
+                    }
+                }
+                if let Some(linked_bucket) = explicit_indices {
+                    for &idx in linked_bucket {
+                        consider_candidate(idx);
+                    }
                 }
             }
         }
@@ -1033,6 +1250,7 @@ impl WorkspaceState {
                 .then_with(|| a.day_distance.cmp(&b.day_distance))
                 .then_with(|| a.schedule_day.cmp(&b.schedule_day))
                 .then_with(|| a.schedule_id.cmp(&b.schedule_id))
+                .then_with(|| a.platform.cmp(&b.platform))
                 .then_with(|| a.work.id.cmp(&b.work.id))
         });
 
@@ -1068,21 +1286,28 @@ impl WorkspaceState {
         let mut calendar_entries = Vec::new();
         for schedule in &schedules {
             let matched_plats = reconciled.get(&schedule.id);
+            let mut emitted_plats: HashSet<String> = HashSet::new();
             for platform in &schedule.platforms {
-                if matched_plats.is_some_and(|m| m.contains_key(platform)) {
+                let plat_norm = normalize_platform_name(platform);
+                if !emitted_plats.insert(plat_norm.clone()) {
                     continue;
                 }
-                let key = (schedule.brand.clone(), normalize_platform_name(platform));
+                if matched_plats.is_some_and(|m| m.contains_key(&plat_norm)) {
+                    continue;
+                }
+                let key = (schedule.brand.clone(), plat_norm.clone());
                 let account_id = accounts_by_bp
                     .get(&key)
                     .filter(|v| v.len() == 1)
                     .and_then(|v| v.first().cloned());
+                let display_title =
+                    resolved_schedule_title_for_platform(schedule, &plat_norm).to_string();
                 calendar_entries.push(CalendarScheduleEntry {
                     day: schedule.scheduled_day.clone(),
                     account_id,
                     brand: schedule.brand.clone(),
-                    platform: platform.clone(),
-                    title: schedule.title.clone(),
+                    platform: plat_norm,
+                    title: display_title,
                     state: "scheduled".into(),
                     schedule_id: schedule.id.clone(),
                 });
@@ -1592,41 +1817,11 @@ impl WorkspaceStore {
     }
 
     pub fn prune_wechat_placeholder_zero_snapshots(&mut self) -> Result<usize, StateError> {
-        let wechat_ids: HashSet<String> = self
-            .state
-            .accounts()
-            .into_iter()
-            .filter(|a| normalize_platform_name(&a.platform) == "视频号")
-            .map(|a| a.id)
-            .collect();
-        if wechat_ids.is_empty() {
-            return Ok(0);
-        }
-        let rows = self
-            .state
-            .raw
-            .get("accountSnapshots")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let before_count = rows.len();
-        let kept: Vec<Value> = rows
-            .into_iter()
-            .filter(|val| {
-                let Some(rec) = AccountSnapshotRecord::from_value(val) else {
-                    return true;
-                };
-                !(wechat_ids.contains(&rec.account_id)
-                    && rec.source == "api:TikHub"
-                    && rec.followers == 0)
-            })
-            .collect();
-        let removed = before_count.saturating_sub(kept.len());
+        let before = self.state.clone();
+        let removed = self.state.prune_wechat_placeholder_zero_snapshots();
         if removed == 0 {
             return Ok(0);
         }
-        let before = self.state.clone();
-        self.state.set_account_snapshots_raw(kept);
         if let Err(err) = self.persist("prune_wechat_placeholder_zero") {
             *self.state_mut() = before;
             return Err(err);
@@ -1641,6 +1836,31 @@ impl WorkspaceStore {
     ) -> Result<RecordSnapshotOutcome, StateError> {
         if self.state.find_account(&params.account_id).is_none() {
             return Err(StateError::Io("找不到这个账号。".into()));
+        }
+        let replace_snapshot_id = params
+            .replace_snapshot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(old_id) = replace_snapshot_id {
+            let exists_for_account = self
+                .state
+                .raw
+                .get("accountSnapshots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(AccountSnapshotRecord::from_value)
+                .any(|row| {
+                    row.id == old_id
+                        && row.account_id == params.account_id
+                        && row.status == AccountSnapshotStatus::Active
+                });
+            if !exists_for_account {
+                return Err(StateError::Validation(
+                    "要替换的旧快照不存在或不属于当前账号。".into(),
+                ));
+            }
         }
         let clean_date = ChineseNumberParser::normalize_date(&params.date).map_err(StateError::Io)?;
         let followers = MetricCeiling::clamp(params.followers);
@@ -1758,6 +1978,18 @@ impl WorkspaceStore {
         } else {
             WorkspaceState::upsert_active_snapshot_raw(&mut rows, record)
         };
+
+        if !conflict_pending {
+            if let Some(old_id) = replace_snapshot_id {
+                if saved.id != old_id {
+                    rows.retain(|value| {
+                        !(value.get("id").and_then(Value::as_str) == Some(old_id)
+                            && value.get("accountId").and_then(Value::as_str)
+                                == Some(params.account_id.as_str()))
+                    });
+                }
+            }
+        }
 
         self.state.set_account_snapshots_raw(rows);
         if let Err(err) = self.persist("record_account_snapshot") {
@@ -2089,6 +2321,7 @@ impl WorkspaceStore {
                         status_override: Some(AccountSnapshotStatus::Pending),
                         submitted_by,
                         submitted_at,
+                        replace_snapshot_id: None,
                     });
                 }
                 Ok(out)
@@ -2481,6 +2714,34 @@ impl WorkspaceStore {
         linked_work_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<PublishScheduleRecord, StateError> {
+        self.create_publish_schedule_with_extras(
+            title,
+            brand,
+            platforms,
+            scheduled_day,
+            status,
+            notes,
+            benchmark_video_id,
+            linked_work_id,
+            PublishScheduleCreateExtras::default(),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_publish_schedule_with_extras(
+        &mut self,
+        title: &str,
+        brand: &str,
+        platforms: Vec<String>,
+        scheduled_day: &str,
+        status: Option<&str>,
+        notes: Option<&str>,
+        benchmark_video_id: Option<&str>,
+        linked_work_id: Option<&str>,
+        extras: PublishScheduleCreateExtras<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<PublishScheduleRecord, StateError> {
         let clean_title = title.trim();
         if clean_title.is_empty() {
             return Err(StateError::Io("请填写选题标题。".into()));
@@ -2527,6 +2788,11 @@ impl WorkspaceStore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            origin_type: clean_opt_str(extras.origin_type),
+            benchmark_clip_range: clean_clip_range(extras.benchmark_clip_range),
+            hook_archetype: clean_opt_str(extras.hook_archetype),
+            platform_variants: clean_platform_variants(extras.platform_variants),
+            triage_state: clean_opt_str(extras.triage_state),
             created_at: stamp.clone(),
             updated_at: stamp,
         };
@@ -2552,6 +2818,36 @@ impl WorkspaceStore {
         notes: Option<&str>,
         benchmark_video_id: Option<Option<&str>>,
         linked_work_id: Option<Option<&str>>,
+        now: DateTime<Utc>,
+    ) -> Result<PublishScheduleRecord, StateError> {
+        self.update_publish_schedule_with_extras(
+            id,
+            title,
+            brand,
+            platforms,
+            scheduled_day,
+            status,
+            notes,
+            benchmark_video_id,
+            linked_work_id,
+            PublishScheduleUpdateExtras::default(),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_publish_schedule_with_extras(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        brand: Option<&str>,
+        platforms: Option<Vec<String>>,
+        scheduled_day: Option<&str>,
+        status: Option<&str>,
+        notes: Option<&str>,
+        benchmark_video_id: Option<Option<&str>>,
+        linked_work_id: Option<Option<&str>>,
+        extras: PublishScheduleUpdateExtras<'_>,
         now: DateTime<Utc>,
     ) -> Result<PublishScheduleRecord, StateError> {
         let Some(mut rec) = self
@@ -2597,6 +2893,21 @@ impl WorkspaceStore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+        }
+        if let Some(orig) = extras.origin_type {
+            rec.origin_type = clean_opt_str(orig);
+        }
+        if let Some(range) = extras.benchmark_clip_range {
+            rec.benchmark_clip_range = clean_clip_range(range);
+        }
+        if let Some(arch) = extras.hook_archetype {
+            rec.hook_archetype = clean_opt_str(arch);
+        }
+        if let Some(variants) = extras.platform_variants {
+            rec.platform_variants = clean_platform_variants(variants);
+        }
+        if let Some(triage) = extras.triage_state {
+            rec.triage_state = clean_opt_str(triage);
         }
 
         if rec.title.is_empty() {
@@ -2646,6 +2957,194 @@ impl WorkspaceStore {
             return Err(err);
         }
         Ok(true)
+    }
+
+    pub fn prioritize_publish_schedule(
+        &mut self,
+        schedule_id: Option<&str>,
+        target_day: &str,
+        create_params: Option<PrioritizePublishCreateInput<'_>>,
+        now: DateTime<Utc>,
+    ) -> Result<PrioritizePublishScheduleOutcome, StateError> {
+        let clean_day = target_day.trim();
+        if !is_valid_civil_day(clean_day) {
+            return Err(StateError::Io(
+                "预计发布日期无效，请使用 YYYY-MM-DD 格式。".into(),
+            ));
+        }
+        let stamp = format_iso_utc_millis(now);
+        let before = self.state.clone();
+        let mut rollback: Vec<PublishScheduleRollbackItem> = Vec::new();
+        let mut created_id: Option<String> = None;
+
+        let target_record = if let Some(sid) = schedule_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(mut rec) = self
+                .state
+                .publish_schedules()
+                .into_iter()
+                .find(|r| r.id == sid)
+            else {
+                return Err(StateError::Io("找不到这条待插队的排期记录。".into()));
+            };
+            rollback.push(PublishScheduleRollbackItem {
+                id: rec.id.clone(),
+                scheduled_day: rec.scheduled_day.clone(),
+                status: rec.status.as_str().to_string(),
+                triage_state: rec.triage_state.clone(),
+            });
+            rec.scheduled_day = clean_day.to_string();
+            rec.status = PublishScheduleStatus::Scheduled;
+            rec.triage_state = Some("scheduled".to_string());
+            rec.updated_at = stamp.clone();
+            rec
+        } else if let Some(PrioritizePublishCreateInput {
+            title,
+            brand,
+            platforms,
+            notes,
+            benchmark_video_id,
+            extras,
+        }) = create_params
+        {
+            let clean_title = title.trim();
+            if clean_title.is_empty() {
+                return Err(StateError::Io("请填写选题标题。".into()));
+            }
+            let clean_brand = brand.trim();
+            if clean_brand.is_empty() {
+                return Err(StateError::Io("请选择或填写品牌名称。".into()));
+            }
+            let mut seen = BTreeSet::new();
+            let clean_platforms: Vec<String> = platforms
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty() && seen.insert(p.clone()))
+                .collect();
+            if clean_platforms.is_empty() {
+                return Err(StateError::Io("请至少选择一个发布平台。".into()));
+            }
+            let id = format!("sched_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            created_id = Some(id.clone());
+            PublishScheduleRecord {
+                id,
+                title: clean_title.to_string(),
+                brand: clean_brand.to_string(),
+                platforms: clean_platforms,
+                scheduled_day: clean_day.to_string(),
+                status: PublishScheduleStatus::Scheduled,
+                notes: notes.unwrap_or("").trim().to_string(),
+                benchmark_video_id: clean_opt_str(benchmark_video_id),
+                linked_work_id: None,
+                origin_type: clean_opt_str(extras.origin_type),
+                benchmark_clip_range: clean_clip_range(extras.benchmark_clip_range),
+                hook_archetype: clean_opt_str(extras.hook_archetype),
+                platform_variants: clean_platform_variants(extras.platform_variants),
+                triage_state: Some("scheduled".to_string()),
+                created_at: stamp.clone(),
+                updated_at: stamp.clone(),
+            }
+        } else {
+            return Err(StateError::Io("请指定待插队排期或新建内容。".into()));
+        };
+
+        let target_brand = target_record.brand.trim().to_string();
+        let mut to_shift: Vec<PublishScheduleRecord> = self
+            .state
+            .publish_schedules()
+            .into_iter()
+            .filter(|s| {
+                s.id != target_record.id
+                    && s.brand.trim() == target_brand
+                    && s.status == PublishScheduleStatus::Scheduled
+                    && !matches!(s.triage_state.as_deref(), Some("inbox" | "evergreen"))
+                    && s.scheduled_day.as_str() >= clean_day
+            })
+            .collect();
+        to_shift.sort_by(|a, b| b.scheduled_day.cmp(&a.scheduled_day));
+
+        let shifted_count = to_shift.len();
+        for mut item in to_shift {
+            let Some(next_day) = NaiveDate::parse_from_str(&item.scheduled_day, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.succ_opt())
+                .map(|d| d.format("%Y-%m-%d").to_string())
+            else {
+                continue;
+            };
+            rollback.push(PublishScheduleRollbackItem {
+                id: item.id.clone(),
+                scheduled_day: item.scheduled_day.clone(),
+                status: item.status.as_str().to_string(),
+                triage_state: item.triage_state.clone(),
+            });
+            item.scheduled_day = next_day;
+            item.updated_at = stamp.clone();
+            self.state.upsert_publish_schedule(&item);
+        }
+
+        self.state.upsert_publish_schedule(&target_record);
+
+        if let Err(err) = self.persist("prioritize_publish_schedule") {
+            *self.state_mut() = before;
+            return Err(err);
+        }
+
+        Ok(PrioritizePublishScheduleOutcome {
+            prioritized: target_record,
+            created_id,
+            shifted_count,
+            rollback,
+        })
+    }
+
+    pub fn restore_publish_schedules_batch(
+        &mut self,
+        delete_id: Option<&str>,
+        restore: &[PublishScheduleRollbackItem],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<PublishScheduleRecord>, StateError> {
+        let before = self.state.clone();
+        let stamp = format_iso_utc_millis(now);
+
+        if let Some(del_id) = delete_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut arr = self
+                .state
+                .raw
+                .get("publishSchedules")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            arr.retain(|v| v.get("id").and_then(|x| x.as_str()) != Some(del_id));
+            self.state
+                .raw
+                .insert("publishSchedules".into(), Value::Array(arr));
+        }
+
+        let mut restored_records = Vec::new();
+        for item in restore {
+            let Some(mut rec) = self
+                .state
+                .publish_schedules()
+                .into_iter()
+                .find(|r| r.id == item.id)
+            else {
+                continue;
+            };
+            if is_valid_civil_day(item.scheduled_day.trim()) {
+                rec.scheduled_day = item.scheduled_day.trim().to_string();
+            }
+            rec.status = PublishScheduleStatus::from_str_lossy(&item.status);
+            rec.triage_state = clean_opt_str(item.triage_state.as_deref());
+            rec.updated_at = stamp.clone();
+            self.state.upsert_publish_schedule(&rec);
+            restored_records.push(rec);
+        }
+
+        if let Err(err) = self.persist("restore_publish_schedules_batch") {
+            *self.state_mut() = before;
+            return Err(err);
+        }
+        Ok(restored_records)
     }
 
     pub fn add_benchmark_account(
@@ -2714,6 +3213,13 @@ impl WorkspaceStore {
     }
 
     pub fn remove_benchmark_account(&mut self, id: &str) -> Result<bool, StateError> {
+        Ok(self.remove_benchmark_account_with_tombstone(id)?.is_some())
+    }
+
+    pub fn remove_benchmark_account_with_tombstone(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<RemovedBenchmarkAccountTombstone>, StateError> {
         let before = self.state.clone();
         let mut arr = self
             .state
@@ -2722,15 +3228,19 @@ impl WorkspaceStore {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let before_len = arr.len();
-        arr.retain(|v| v.get("id").and_then(|x| x.as_str()) != Some(id));
-        if arr.len() == before_len {
-            return Ok(false);
-        }
+        let Some(pos) = arr
+            .iter()
+            .position(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))
+        else {
+            return Ok(None);
+        };
+        let account_raw = arr.remove(pos);
         self.state
             .raw
             .insert("benchmarkAccounts".into(), Value::Array(arr));
 
+        let mut snapshots_raw = None;
+        let mut works_raw = None;
         for key in ["benchmarkSnapshots", "benchmarkWorks"] {
             if let Some(mut map) = self
                 .state
@@ -2739,9 +3249,82 @@ impl WorkspaceStore {
                 .and_then(|v| v.as_object())
                 .cloned()
             {
-                map.remove(id);
+                let removed = map.remove(id);
+                if key == "benchmarkSnapshots" {
+                    snapshots_raw = removed;
+                } else {
+                    works_raw = removed;
+                }
                 self.state.raw.insert(key.into(), Value::Object(map));
             }
+        }
+
+        if let Err(err) = self.persist("benchmarks") {
+            *self.state_mut() = before;
+            return Err(err);
+        }
+        Ok(Some(RemovedBenchmarkAccountTombstone {
+            id: id.to_string(),
+            state_id: self.snapshot().state_id.clone(),
+            account_raw,
+            snapshots_raw,
+            works_raw,
+        }))
+    }
+
+    pub fn restore_benchmark_account_tombstone(
+        &mut self,
+        tombstone: RemovedBenchmarkAccountTombstone,
+    ) -> Result<bool, StateError> {
+        if self.snapshot().state_id != tombstone.state_id {
+            return Err(StateError::Validation(
+                "工作区已切换或恢复备份，无法撤销先前的对标博主移除。".into(),
+            ));
+        }
+        let before = self.state.clone();
+        let mut arr = self
+            .state
+            .raw
+            .get("benchmarkAccounts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if arr
+            .iter()
+            .any(|v| v.get("id").and_then(|x| x.as_str()) == Some(tombstone.id.as_str()))
+        {
+            return Ok(false);
+        }
+        arr.push(tombstone.account_raw);
+        self.state
+            .raw
+            .insert("benchmarkAccounts".into(), Value::Array(arr));
+
+        if let Some(snaps) = tombstone.snapshots_raw {
+            let mut map = self
+                .state
+                .raw
+                .get("benchmarkSnapshots")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            map.insert(tombstone.id.clone(), snaps);
+            self.state
+                .raw
+                .insert("benchmarkSnapshots".into(), Value::Object(map));
+        }
+        if let Some(works) = tombstone.works_raw {
+            let mut map = self
+                .state
+                .raw
+                .get("benchmarkWorks")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            map.insert(tombstone.id, works);
+            self.state
+                .raw
+                .insert("benchmarkWorks".into(), Value::Object(map));
         }
 
         if let Err(err) = self.persist("benchmarks") {
@@ -3006,6 +3589,75 @@ impl WorkspaceStore {
         Ok(video)
     }
 
+    pub fn hydrate_benchmark_video(&self, mut video: BenchmarkVideo) -> BenchmarkVideo {
+        if video.transcript.is_empty() || video.ai_breakdown.is_empty() {
+            if let Ok(Some(cold)) =
+                benchmark_texts::read_benchmark_texts(&self.paths.root_dir, &video.id)
+            {
+                if video.transcript.is_empty() && !cold.transcript.is_empty() {
+                    video.transcript = cold.transcript;
+                }
+                if video.ai_breakdown.is_empty() && !cold.ai_breakdown.is_empty() {
+                    video.ai_breakdown = cold.ai_breakdown;
+                }
+            }
+        }
+        video
+    }
+
+    pub fn benchmark_videos_hydrated(&self) -> Vec<BenchmarkVideo> {
+        self.state
+            .benchmark_videos()
+            .into_iter()
+            .map(|v| self.hydrate_benchmark_video(v))
+            .collect()
+    }
+
+    pub fn migrate_inline_benchmark_texts(&mut self) -> Result<usize, StateError> {
+        if self.read_only {
+            return Ok(0);
+        }
+        let videos = self.state.benchmark_videos();
+        let before = self.state.clone();
+        let mut migrated = 0usize;
+        for mut vid in videos {
+            if vid.transcript.is_empty() && vid.ai_breakdown.is_empty() {
+                continue;
+            }
+            let existing = benchmark_texts::read_benchmark_texts(&self.paths.root_dir, &vid.id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let merged_transcript = if vid.transcript.is_empty() {
+                existing.transcript
+            } else {
+                vid.transcript.clone()
+            };
+            let merged_ai = if vid.ai_breakdown.is_empty() {
+                existing.ai_breakdown
+            } else {
+                vid.ai_breakdown.clone()
+            };
+            benchmark_texts::write_benchmark_texts(
+                &self.paths.root_dir,
+                &vid.id,
+                &merged_transcript,
+                &merged_ai,
+            )?;
+            vid.transcript.clear();
+            vid.ai_breakdown.clear();
+            self.state.upsert_benchmark_video(&vid);
+            migrated += 1;
+        }
+        if migrated > 0 {
+            if let Err(err) = self.persist("migrate_benchmark_texts") {
+                *self.state_mut() = before;
+                return Err(err);
+            }
+        }
+        Ok(migrated)
+    }
+
     pub fn update_benchmark_video<F>(
         &mut self,
         id: &str,
@@ -3015,7 +3667,7 @@ impl WorkspaceStore {
     where
         F: FnOnce(&mut BenchmarkVideo),
     {
-        let Some(mut video) = self
+        let Some(raw_video) = self
             .state
             .benchmark_videos()
             .into_iter()
@@ -3023,6 +3675,9 @@ impl WorkspaceStore {
         else {
             return Err(StateError::Io("找不到对标视频。".into()));
         };
+        let mut video = self.hydrate_benchmark_video(raw_video);
+        let prev_transcript = video.transcript.clone();
+        let prev_ai_breakdown = video.ai_breakdown.clone();
         mutate(&mut video);
         if let Some(ref name) = video.local_video_filename {
             if !BenchmarkVideo::is_safe_filename(name) {
@@ -3035,14 +3690,36 @@ impl WorkspaceStore {
             }
         }
         video.updated_at = now;
+        let hydrated_result = video.clone();
+
+        if video.transcript != prev_transcript || video.ai_breakdown != prev_ai_breakdown {
+            benchmark_texts::write_benchmark_texts(
+                &self.paths.root_dir,
+                &video.id,
+                &video.transcript,
+                &video.ai_breakdown,
+            )?;
+        }
+        video.transcript.clear();
+        video.ai_breakdown.clear();
 
         let before = self.state.clone();
         self.state.upsert_benchmark_video(&video);
         if let Err(err) = self.persist("benchmark_videos") {
             *self.state_mut() = before;
+            if hydrated_result.transcript != prev_transcript
+                || hydrated_result.ai_breakdown != prev_ai_breakdown
+            {
+                let _ = benchmark_texts::write_benchmark_texts(
+                    &self.paths.root_dir,
+                    &video.id,
+                    &prev_transcript,
+                    &prev_ai_breakdown,
+                );
+            }
             return Err(err);
         }
-        Ok(video)
+        Ok(hydrated_result)
     }
 
     pub fn attach_local_benchmark_video(
@@ -3106,21 +3783,14 @@ impl WorkspaceStore {
             }
         }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = super::persistence::set_file_0600(&tmp_path);
 
-        if let Err(e) = std::fs::rename(&tmp_path, &destination) {
+        if let Err(e) = super::persistence::rename_with_retry(&tmp_path, &destination) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(StateError::Io(format!("写入目标视频失败：{e}")));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = super::persistence::set_file_0600(&destination);
+        super::persistence::fsync_dir(&dir);
 
         let res = self.update_benchmark_video(id, now, |v| {
             v.local_video_filename = Some(target_filename.clone());
@@ -3209,6 +3879,15 @@ impl WorkspaceStore {
         id: &str,
         delete_local_files: bool,
     ) -> Result<bool, StateError> {
+        let _ = self.delete_benchmark_video_with_tombstone(id, delete_local_files)?;
+        Ok(true)
+    }
+
+    pub fn delete_benchmark_video_with_tombstone(
+        &mut self,
+        id: &str,
+        delete_local_files: bool,
+    ) -> Result<DeletedBenchmarkVideoTombstone, StateError> {
         let Some(video) = self
             .state
             .benchmark_videos()
@@ -3218,20 +3897,28 @@ impl WorkspaceStore {
             return Err(StateError::Io("找不到对标视频。".into()));
         };
 
-        let safe_files: Vec<String> = if delete_local_files {
-            [video.local_video_filename, video.cover_filename]
-                .into_iter()
-                .flatten()
-                .filter(|fname| BenchmarkVideo::is_safe_filename(fname))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut safe_files: Vec<String> = [video.local_video_filename, video.cover_filename]
+            .into_iter()
+            .flatten()
+            .filter(|fname| BenchmarkVideo::is_safe_filename(fname))
+            .collect();
+        let text_file_ref = benchmark_text_filename(id).and_then(|tf| {
+            let dir = validate_existing_benchmark_texts_dir_safe(&self.paths.root_dir)
+                .ok()
+                .flatten()?;
+            let meta = std::fs::symlink_metadata(dir.join(&tf)).ok()?;
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                Some(tf)
+            } else {
+                None
+            }
+        });
 
-        let verified_dir = if !safe_files.is_empty() {
+        let media_only_files = safe_files.clone();
+        let verified_dir = if delete_local_files && !media_only_files.is_empty() {
             let dir_opt = validate_existing_benchmark_videos_dir_safe(&self.paths.root_dir)?;
             if let Some(ref canon_dir) = dir_opt {
-                for fname in &safe_files {
+                for fname in &media_only_files {
                     validate_regular_file_within_dir(canon_dir, fname)?;
                 }
             }
@@ -3248,7 +3935,13 @@ impl WorkspaceStore {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        arr.retain(|v| v.get("id").and_then(|x| x.as_str()) != Some(id));
+        let Some(pos) = arr
+            .iter()
+            .position(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))
+        else {
+            return Err(StateError::Io("找不到对标视频。".into()));
+        };
+        let video_raw = arr.remove(pos);
         self.state
             .raw
             .insert("benchmarkVideos".into(), Value::Array(arr));
@@ -3259,11 +3952,174 @@ impl WorkspaceStore {
         }
 
         if let Some(canon_dir) = verified_dir {
-            for fname in &safe_files {
+            for fname in &media_only_files {
                 let _ = remove_regular_file_within_dir(&canon_dir, fname);
             }
         }
-        Ok(true)
+        if delete_local_files {
+            benchmark_texts::delete_benchmark_texts(&self.paths.root_dir, id);
+        } else if let Some(tf) = text_file_ref {
+            safe_files.push(format!("texts:{tf}"));
+        }
+        Ok(DeletedBenchmarkVideoTombstone {
+            id: id.to_string(),
+            state_id: self.snapshot().state_id.clone(),
+            video_raw,
+            safe_files: if delete_local_files {
+                Vec::new()
+            } else {
+                safe_files
+            },
+        })
+    }
+
+    pub fn restore_benchmark_video_tombstone(
+        &mut self,
+        tombstone: DeletedBenchmarkVideoTombstone,
+    ) -> Result<BenchmarkVideo, StateError> {
+        if self.snapshot().state_id != tombstone.state_id {
+            return Err(StateError::Validation(
+                "工作区已切换或恢复备份，无法撤销先前的对标视频删除。".into(),
+            ));
+        }
+        let before = self.state.clone();
+        let mut arr = self
+            .state
+            .raw
+            .get("benchmarkVideos")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !arr
+            .iter()
+            .any(|v| v.get("id").and_then(|x| x.as_str()) == Some(tombstone.id.as_str()))
+        {
+            arr.push(tombstone.video_raw);
+            self.state
+                .raw
+                .insert("benchmarkVideos".into(), Value::Array(arr));
+            let Some(restored) = self
+                .state
+                .benchmark_videos()
+                .into_iter()
+                .find(|v| v.id == tombstone.id)
+            else {
+                *self.state_mut() = before;
+                return Err(StateError::Io("反序列化对标视频撤销记录失败。".into()));
+            };
+            if let Err(err) = self.persist("benchmark_videos") {
+                *self.state_mut() = before;
+                return Err(err);
+            }
+            return Ok(restored);
+        }
+        self.state
+            .benchmark_videos()
+            .into_iter()
+            .find(|v| v.id == tombstone.id)
+            .ok_or_else(|| StateError::Io("对标视频记录异常。".into()))
+    }
+
+    pub fn cleanup_benchmark_video_files(&self, safe_files: &[String]) {
+        if safe_files.is_empty() {
+            return;
+        }
+        let video_dir_opt = validate_existing_benchmark_videos_dir_safe(&self.paths.root_dir)
+            .ok()
+            .flatten();
+        let text_dir_opt = validate_existing_benchmark_texts_dir_safe(&self.paths.root_dir)
+            .ok()
+            .flatten();
+        for fname in safe_files {
+            if let Some(tf) = fname.strip_prefix("texts:") {
+                if let Some(ref text_dir) = text_dir_opt {
+                    if BenchmarkVideo::is_safe_filename(tf)
+                        && validate_regular_file_within_dir(text_dir, tf).is_ok()
+                    {
+                        let _ = remove_regular_file_within_dir(text_dir, tf);
+                    }
+                }
+            } else if let Some(ref video_dir) = video_dir_opt {
+                if BenchmarkVideo::is_safe_filename(fname)
+                    && validate_regular_file_within_dir(video_dir, fname).is_ok()
+                {
+                    let _ = remove_regular_file_within_dir(video_dir, fname);
+                }
+            }
+        }
+    }
+
+    pub fn referenced_benchmark_video_files(&self) -> HashSet<String> {
+        let mut referenced = HashSet::new();
+        for video in self.state.benchmark_videos() {
+            if let Some(fname) = video.local_video_filename {
+                referenced.insert(fname);
+            }
+            if let Some(cover) = video.cover_filename {
+                referenced.insert(cover);
+            }
+            if let Some(tf) = benchmark_text_filename(&video.id) {
+                referenced.insert(format!("texts:{tf}"));
+            }
+        }
+        referenced
+    }
+
+    pub fn cleanup_unreferenced_benchmark_video_files(&self, safe_files: &[String]) {
+        if self.read_only || safe_files.is_empty() {
+            return;
+        }
+        let referenced = self.referenced_benchmark_video_files();
+        let unreferenced: Vec<String> = safe_files
+            .iter()
+            .filter(|fname| !referenced.contains(fname.as_str()))
+            .cloned()
+            .collect();
+        self.cleanup_benchmark_video_files(&unreferenced);
+    }
+
+    pub fn cleanup_orphan_benchmark_video_files(&self) {
+        if self.read_only {
+            return;
+        }
+        let referenced = self.referenced_benchmark_video_files();
+        if let Ok(Some(canon_dir)) = validate_existing_benchmark_videos_dir_safe(&self.paths.root_dir) {
+            if let Ok(entries) = std::fs::read_dir(&canon_dir) {
+                for entry in entries.flatten() {
+                    let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if fname.starts_with(".staging-") || fname.starts_with('.') {
+                        continue;
+                    }
+                    if !BenchmarkVideo::is_safe_filename(&fname) || referenced.contains(&fname) {
+                        continue;
+                    }
+                    if validate_regular_file_within_dir(&canon_dir, &fname).is_ok() {
+                        let _ = remove_regular_file_within_dir(&canon_dir, &fname);
+                    }
+                }
+            }
+        }
+        if let Ok(Some(text_dir)) = validate_existing_benchmark_texts_dir_safe(&self.paths.root_dir) {
+            if let Ok(entries) = std::fs::read_dir(&text_dir) {
+                for entry in entries.flatten() {
+                    let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if fname.starts_with('.') || !BenchmarkVideo::is_safe_filename(&fname) {
+                        continue;
+                    }
+                    let key = format!("texts:{fname}");
+                    if referenced.contains(&key) {
+                        continue;
+                    }
+                    if validate_regular_file_within_dir(&text_dir, &fname).is_ok() {
+                        let _ = remove_regular_file_within_dir(&text_dir, &fname);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3482,5 +4338,726 @@ mod tests {
             )
             .unwrap_err();
         assert!(bind_err.to_string().contains("http://"));
+    }
+
+    #[test]
+    fn replacing_snapshot_from_another_account_is_rejected_without_mutation() {
+        let dir = TempDir::new().unwrap();
+        let mut store = WorkspaceStore::open(dir.path(), true).unwrap();
+        let now = Utc::now();
+        let first = store
+            .create_account("品牌", "B站", "账号一", None, None, None)
+            .unwrap();
+        let second = store
+            .create_account("品牌", "B站", "账号二", None, None, None)
+            .unwrap();
+        let first_snapshot = store
+            .record_account_snapshot(
+                RecordSnapshotParams {
+                    account_id: first.id.clone(),
+                    date: "2026-12-01".into(),
+                    followers: 101,
+                    views: None,
+                    likes: None,
+                    works: None,
+                    source: "manual".into(),
+                    captured_at: None,
+                    status_override: Some(AccountSnapshotStatus::Active),
+                    submitted_by: None,
+                    submitted_at: None,
+                    replace_snapshot_id: None,
+                },
+                now,
+            )
+            .unwrap()
+            .snapshot
+            .unwrap();
+        let second_snapshot = store
+            .record_account_snapshot(
+                RecordSnapshotParams {
+                    account_id: second.id.clone(),
+                    date: "2026-12-01".into(),
+                    followers: 202,
+                    views: None,
+                    likes: None,
+                    works: None,
+                    source: "manual".into(),
+                    captured_at: None,
+                    status_override: Some(AccountSnapshotStatus::Active),
+                    submitted_by: None,
+                    submitted_at: None,
+                    replace_snapshot_id: None,
+                },
+                now,
+            )
+            .unwrap()
+            .snapshot
+            .unwrap();
+        let before = store.state().account_snapshots();
+
+        let err = store.record_account_snapshot(
+            RecordSnapshotParams {
+                account_id: first.id,
+                date: "2026-12-02".into(),
+                followers: 303,
+                views: None,
+                likes: None,
+                works: None,
+                source: "manual".into(),
+                captured_at: None,
+                status_override: Some(AccountSnapshotStatus::Active),
+                submitted_by: None,
+                submitted_at: None,
+                replace_snapshot_id: Some(second_snapshot.id.clone()),
+            },
+            now,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StateError::Validation(_)));
+        assert_eq!(store.state().account_snapshots(), before);
+        assert!(store
+            .state()
+            .account_snapshots()
+            .iter()
+            .any(|row| row.id == first_snapshot.id && row.followers == 101));
+        assert!(store
+            .state()
+            .account_snapshots()
+            .iter()
+            .any(|row| row.id == second_snapshot.id && row.followers == 202));
+    }
+
+    #[test]
+    fn replacing_nonexistent_snapshot_is_rejected_without_inserting() {
+        let dir = TempDir::new().unwrap();
+        let mut store = WorkspaceStore::open(dir.path(), true).unwrap();
+        let account = store
+            .create_account("品牌", "B站", "账号", None, None, None)
+            .unwrap();
+        let before = store.state().account_snapshots();
+
+        let err = store.record_account_snapshot(
+            RecordSnapshotParams {
+                account_id: account.id,
+                date: "2026-12-01".into(),
+                followers: 404,
+                views: None,
+                likes: None,
+                works: None,
+                source: "manual".into(),
+                captured_at: None,
+                status_override: Some(AccountSnapshotStatus::Active),
+                submitted_by: None,
+                submitted_at: None,
+                replace_snapshot_id: Some("missing_snapshot".into()),
+            },
+            Utc::now(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, StateError::Validation(_)));
+        assert_eq!(store.state().account_snapshots(), before);
+    }
+
+    #[test]
+    fn benchmark_account_and_video_tombstone_roundtrip_preserves_ids_caches_and_files() {
+        let dir = TempDir::new().unwrap();
+        let mut store = WorkspaceStore::open(dir.path(), true).unwrap();
+        let now = Utc::now();
+
+        let bm_acc = store
+            .add_benchmark_account("B站", "12345", "对标博主", Some("https://space.bilibili.com/12345"), now)
+            .unwrap();
+        let fw = FollowerWork {
+            id: "w1".into(),
+            title: "代表作".into(),
+            url: None,
+            published_at: Some(now),
+            views: Some(50000),
+            likes: Some(2000),
+            comments: None,
+            shares: None,
+            collects: None,
+        };
+        store
+            .record_benchmark_refresh(&bm_acc.id, Some(88000), None, Some(vec![fw]), now)
+            .unwrap();
+
+        let bm_tombstone = store
+            .remove_benchmark_account_with_tombstone(&bm_acc.id)
+            .unwrap()
+            .expect("tombstone should exist");
+        assert!(store.state().benchmark_accounts().is_empty());
+        assert!(!store.state().benchmark_snapshots().contains_key(&bm_acc.id));
+        assert!(!store.state().benchmark_works().contains_key(&bm_acc.id));
+
+        assert!(store.restore_benchmark_account_tombstone(bm_tombstone).unwrap());
+        assert_eq!(store.state().benchmark_accounts().len(), 1);
+        assert_eq!(store.state().benchmark_accounts()[0].id, bm_acc.id);
+        assert_eq!(
+            store
+                .state()
+                .benchmark_snapshots()
+                .get(&bm_acc.id)
+                .map(|v| v.len()),
+            Some(1)
+        );
+        assert_eq!(
+            store
+                .state()
+                .benchmark_works()
+                .get(&bm_acc.id)
+                .map(|w| w.works.len()),
+            Some(1)
+        );
+
+        // Video tombstone with local file preservation + deferred cleanup
+        let vid = store
+            .add_benchmark_video(
+                "B站",
+                "https://www.bilibili.com/video/BV1xx411c7mD",
+                Some("BV1xx411c7mD"),
+                "作者",
+                "标题",
+                "摘要",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&bm_acc.id),
+                now,
+            )
+            .unwrap();
+        let src_file = dir.path().join("sample.mp4");
+        std::fs::write(&src_file, b"mp4bytes").unwrap();
+        let attached = store
+            .attach_local_benchmark_video(&vid.id, &src_file, now)
+            .unwrap();
+        let local_fname = attached.local_video_filename.clone().unwrap();
+
+        let v_tombstone = store
+            .delete_benchmark_video_with_tombstone(&vid.id, false)
+            .unwrap();
+        assert!(store.state().benchmark_videos().is_empty());
+        let cached_path = dir.path().join("benchmarks").join("videos").join(&local_fname);
+        assert!(cached_path.is_file());
+
+        let restored_vid = store
+            .restore_benchmark_video_tombstone(v_tombstone.clone())
+            .unwrap();
+        assert_eq!(restored_vid.id, vid.id);
+        assert_eq!(restored_vid.local_video_filename.as_deref(), Some(local_fname.as_str()));
+        assert_eq!(restored_vid.source_benchmark_account_id.as_deref(), Some(bm_acc.id.as_str()));
+
+        store.cleanup_benchmark_video_files(&v_tombstone.safe_files);
+        assert!(!cached_path.exists());
+    }
+
+    #[test]
+    fn writable_open_cleans_orphan_benchmark_videos_while_preserving_referenced_staging_and_readonly() {
+        let dir = TempDir::new().unwrap();
+        let now = Utc::now();
+        let kept_mp4_name;
+        {
+            let mut store = WorkspaceStore::open(dir.path(), true).unwrap();
+            let mut vid = store
+                .add_benchmark_video(
+                    "B站",
+                    "https://www.bilibili.com/video/BV1xx411c7mD",
+                    Some("BV1xx411c7mD"),
+                    "作者",
+                    "保留视频",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    now,
+                )
+                .unwrap();
+            let src_file = dir.path().join("kept.mp4");
+            std::fs::write(&src_file, b"kept").unwrap();
+            vid = store
+                .attach_local_benchmark_video(&vid.id, &src_file, now)
+                .unwrap();
+            kept_mp4_name = vid.local_video_filename.clone().unwrap();
+            store
+                .update_benchmark_video(&vid.id, now, |v| {
+                    v.cover_filename = Some("kept_cover.jpg".into());
+                })
+                .unwrap();
+        }
+
+        let videos_dir = dir.path().join("benchmarks").join("videos");
+        let kept_cover = videos_dir.join("kept_cover.jpg");
+        let staging_file = videos_dir.join(".staging-in-flight.mp4");
+        let orphan_mp4 = videos_dir.join("orphan-crashed.mp4");
+        std::fs::write(&kept_cover, b"jpg").unwrap();
+        std::fs::write(&staging_file, b"partial").unwrap();
+        std::fs::write(&orphan_mp4, b"orphan").unwrap();
+
+        // Read-only open + calling cleanup directly must NEVER delete orphan files
+        let ro_store = WorkspaceStore::open_read_only(dir.path(), true).unwrap();
+        assert!(ro_store.read_only);
+        ro_store.cleanup_orphan_benchmark_video_files();
+        assert!(orphan_mp4.is_file());
+        drop(ro_store);
+
+        // Plain WorkspaceStore::open (e.g. headless CLI) preserves orphans until GUI startup explicitly cleans them
+        let rw_store = WorkspaceStore::open(dir.path(), true).unwrap();
+        assert!(!rw_store.read_only);
+        assert!(orphan_mp4.is_file());
+        rw_store.cleanup_orphan_benchmark_video_files();
+        assert!(!orphan_mp4.exists());
+        assert!(videos_dir.join(&kept_mp4_name).is_file());
+        assert!(kept_cover.is_file());
+        assert!(staging_file.is_file());
+    }
+
+    #[test]
+    fn publish_schedule_extras_roundtrip_and_platform_variant_reconciliation() {
+        let dir = TempDir::new().unwrap();
+        let now = Utc::now();
+        // [FORK-FIX]: `reconcile_publish_schedules` only matches works published within one
+        // day of the scheduled day, so pin the schedule to today instead of a fixed date
+        // that made this test pass only during a three-day window in December 2026.
+        let today = now.with_timezone(&Local).date_naive().to_string();
+        let account_id: String;
+        let sched_id: String;
+        {
+            let mut store = WorkspaceStore::open(dir.path(), true).unwrap();
+            let acc = store
+                .create_account(
+                    "测试品牌",
+                    "B站",
+                    "测试号",
+                    Some("https://space.bilibili.com/1"),
+                    None,
+                    Some("1"),
+                )
+                .unwrap();
+            account_id = acc.id.clone();
+
+            let mut variants = BTreeMap::new();
+            variants.insert("B站".into(), "深度长标题：10分钟搞懂脚本结构".into());
+            variants.insert("小红书".into(), "脚本怎么写不废片".into());
+
+            let created = store
+                .create_publish_schedule_with_extras(
+                    "通用母稿标题",
+                    "测试品牌",
+                    vec!["B站".into(), "小红书".into()],
+                    &today,
+                    Some("已排期"),
+                    None,
+                    None,
+                    None,
+                    PublishScheduleCreateExtras {
+                        origin_type: Some("benchmarkClip"),
+                        benchmark_clip_range: Some([12.5, 28.0]),
+                        hook_archetype: Some("反常识前置"),
+                        platform_variants: Some(variants),
+                        triage_state: Some("inbox"),
+                    },
+                    now,
+                )
+                .unwrap();
+            sched_id = created.id.clone();
+            assert_eq!(created.origin_type.as_deref(), Some("benchmarkClip"));
+            assert_eq!(created.benchmark_clip_range, Some([12.5, 28.0]));
+            assert_eq!(created.hook_archetype.as_deref(), Some("反常识前置"));
+            assert_eq!(
+                created
+                    .platform_variants
+                    .as_ref()
+                    .and_then(|m| m.get("B站"))
+                    .map(String::as_str),
+                Some("深度长标题：10分钟搞懂脚本结构")
+            );
+            assert_eq!(created.triage_state.as_deref(), Some("inbox"));
+
+            // Reconcile using the platform-specific variant title for B站
+            let list_state = WorksListState {
+                binding: "1".into(),
+                seen: vec!["work_variant_1".into()],
+                seen_count_hint: Some(1),
+                complete: true,
+                resume: None,
+                retry_after: None,
+            };
+            store.state_mut().merge_follower_works(
+                &account_id,
+                "B站",
+                "1",
+                None,
+                vec![FollowerWork {
+                    id: "work_variant_1".into(),
+                    title: "B站：深度长标题：10分钟搞懂脚本结构".into(),
+                    url: None,
+                    published_at: Some(now),
+                    views: Some(2500),
+                    likes: Some(120),
+                    comments: Some(15),
+                    shares: Some(8),
+                    collects: Some(40),
+                }],
+                list_state,
+                now,
+            );
+            // Reserve entries with triage_state = "inbox" MUST be excluded from calendar reconciliation
+            let rec_inbox = store.state().reconcile_publish_schedules(None);
+            assert!(
+                !rec_inbox.reconciled.contains_key(&sched_id),
+                "inbox reserve schedule must be excluded from reconcile_publish_schedules"
+            );
+
+            // Promote triage_state to "scheduled", then reconcile using the platform-specific variant title for B站
+            store
+                .update_publish_schedule_with_extras(
+                    &sched_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    PublishScheduleUpdateExtras {
+                        triage_state: Some(Some("scheduled")),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap();
+            let rec = store.state().reconcile_publish_schedules(None);
+            let matched = rec
+                .reconciled
+                .get(&sched_id)
+                .and_then(|m| m.get("B站"));
+            assert_eq!(
+                matched.map(|w| w.work_id.as_str()),
+                Some("work_variant_1")
+            );
+
+            // Clear triage_state & origin_type using empty string sentinel
+            let updated = store
+                .update_publish_schedule_with_extras(
+                    &sched_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    PublishScheduleUpdateExtras {
+                        origin_type: Some(Some("")),
+                        triage_state: Some(Some("")),
+                        platform_variants: Some(Some(BTreeMap::new())),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(updated.origin_type, None);
+            assert_eq!(updated.triage_state, None);
+            assert!(updated.platform_variants.as_ref().is_none_or(BTreeMap::is_empty));
+            assert_eq!(updated.hook_archetype.as_deref(), Some("反常识前置"));
+        }
+
+        let reopened = WorkspaceStore::open(dir.path(), true).unwrap();
+        let loaded = reopened
+            .state()
+            .publish_schedules()
+            .into_iter()
+            .find(|s| s.id == sched_id)
+            .unwrap();
+        assert_eq!(loaded.status, PublishScheduleStatus::Scheduled);
+        assert_eq!(loaded.benchmark_clip_range, Some([12.5, 28.0]));
+        assert_eq!(loaded.hook_archetype.as_deref(), Some("反常识前置"));
+    }
+
+    #[test]
+    fn append_work_growth_history_respects_dynamic_golden_window_intervals() {
+        let dir = TempDir::new().unwrap();
+        let mut store = WorkspaceStore::open(dir.path(), true).unwrap();
+        let acc = store
+            .create_account("品牌", "B站", "测试号", Some("https://space.bilibili.com/9"), None, Some("9"))
+            .unwrap();
+
+        let t_pub = Utc::now() - chrono::Duration::minutes(30);
+        let t0 = t_pub + chrono::Duration::minutes(10);
+        let t_5m = t0 + chrono::Duration::minutes(5);
+        let t_16m = t0 + chrono::Duration::minutes(16);
+
+        let make_work = |id: &str, pub_at: DateTime<Utc>, views: i64| FollowerWork {
+            id: id.into(),
+            title: id.into(),
+            url: None,
+            published_at: Some(pub_at),
+            views: Some(views),
+            likes: Some(10),
+            comments: None,
+            shares: None,
+            collects: None,
+        };
+
+        let ls = |id: &str| WorksListState {
+            binding: "9".into(),
+            seen: vec![id.into()],
+            seen_count_hint: Some(1),
+            complete: true,
+            resume: None,
+            retry_after: None,
+        };
+
+        store.state_mut().merge_follower_works(
+            &acc.id,
+            "B站",
+            "9",
+            None,
+            vec![make_work("w_hot", t_pub, 100)],
+            ls("w_hot"),
+            t0,
+        );
+        // Within 10m -> merges sample
+        store.state_mut().merge_follower_works(
+            &acc.id,
+            "B站",
+            "9",
+            None,
+            vec![make_work("w_hot", t_pub, 180)],
+            ls("w_hot"),
+            t_5m,
+        );
+        // Beyond 10m -> keeps separate sample
+        store.state_mut().merge_follower_works(
+            &acc.id,
+            "B站",
+            "9",
+            None,
+            vec![make_work("w_hot", t_pub, 420)],
+            ls("w_hot"),
+            t_16m,
+        );
+
+        let hot_samples = store
+            .state()
+            .raw
+            .get("followerWorkHistory")
+            .and_then(|v| v.get(&acc.id))
+            .and_then(|v| v.get("w_hot"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(hot_samples.len(), 2);
+
+        // 2h..24h window merges within 90m (5400s) and splits beyond 90m
+        let t_pub_old = Utc::now() - chrono::Duration::hours(6);
+        let t_base = t_pub_old + chrono::Duration::hours(3);
+        let t_60m = t_base + chrono::Duration::minutes(60);
+        let t_160m = t_base + chrono::Duration::minutes(160);
+
+        store.state_mut().merge_follower_works(
+            &acc.id,
+            "B站",
+            "9",
+            None,
+            vec![make_work("w_mid", t_pub_old, 1000)],
+            ls("w_mid"),
+            t_base,
+        );
+        store.state_mut().merge_follower_works(
+            &acc.id,
+            "B站",
+            "9",
+            None,
+            vec![make_work("w_mid", t_pub_old, 1300)],
+            ls("w_mid"),
+            t_60m,
+        );
+        store.state_mut().merge_follower_works(
+            &acc.id,
+            "B站",
+            "9",
+            None,
+            vec![make_work("w_mid", t_pub_old, 1700)],
+            ls("w_mid"),
+            t_160m,
+        );
+
+        let mid_samples = store
+            .state()
+            .raw
+            .get("followerWorkHistory")
+            .and_then(|v| v.get(&acc.id))
+            .and_then(|v| v.get("w_mid"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(mid_samples.len(), 2);
+    }
+
+    #[test]
+    fn prioritize_publish_schedule_and_restore_batch_is_atomic_and_preserves_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let mut store = WorkspaceStore::open(dir.path(), true).unwrap();
+
+        // Day 2026-12-03 has: BrandA Scheduled (shifts), BrandA Draft (stays), BrandB Scheduled (stays)
+        let a_sched = store
+            .create_publish_schedule_with_extras(
+                "品牌A 原定档期",
+                "品牌A",
+                vec!["B站".into()],
+                "2026-12-03",
+                Some("已排期"),
+                None,
+                None,
+                None,
+                PublishScheduleCreateExtras {
+                    triage_state: Some("scheduled"),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let a_draft = store
+            .create_publish_schedule_with_extras(
+                "品牌A 待写稿不动",
+                "品牌A",
+                vec!["B站".into()],
+                "2026-12-03",
+                Some("待写稿"),
+                None,
+                None,
+                None,
+                PublishScheduleCreateExtras {
+                    triage_state: Some("evergreen"),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let b_sched = store
+            .create_publish_schedule(
+                "品牌B 跨品牌不动",
+                "品牌B",
+                vec!["B站".into()],
+                "2026-12-03",
+                Some("已排期"),
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        let inbox_hot = store
+            .create_publish_schedule_with_extras(
+                "热点快反插队",
+                "品牌A",
+                vec!["B站".into()],
+                "2026-12-01",
+                Some("待写稿"),
+                None,
+                None,
+                None,
+                PublishScheduleCreateExtras {
+                    triage_state: Some("inbox"),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+
+        let outcome = store
+            .prioritize_publish_schedule(Some(&inbox_hot.id), "2026-12-03", None, now)
+            .unwrap();
+        assert_eq!(outcome.prioritized.scheduled_day, "2026-12-03");
+        assert_eq!(outcome.prioritized.status, PublishScheduleStatus::Scheduled);
+        assert_eq!(outcome.prioritized.triage_state.as_deref(), Some("scheduled"));
+        assert_eq!(outcome.shifted_count, 1);
+
+        let all = store.state().publish_schedules();
+        assert_eq!(all.iter().find(|s| s.id == a_sched.id).unwrap().scheduled_day, "2026-12-04");
+        assert_eq!(all.iter().find(|s| s.id == a_draft.id).unwrap().scheduled_day, "2026-12-03");
+        assert_eq!(all.iter().find(|s| s.id == b_sched.id).unwrap().scheduled_day, "2026-12-03");
+
+        store
+            .restore_publish_schedules_batch(outcome.created_id.as_deref(), &outcome.rollback, now)
+            .unwrap();
+        let restored = store.state().publish_schedules();
+        assert_eq!(restored.iter().find(|s| s.id == a_sched.id).unwrap().scheduled_day, "2026-12-03");
+        let hot_back = restored.iter().find(|s| s.id == inbox_hot.id).unwrap();
+        assert_eq!(hot_back.scheduled_day, "2026-12-01");
+        assert_eq!(hot_back.status, PublishScheduleStatus::Drafting);
+        assert_eq!(hot_back.triage_state.as_deref(), Some("inbox"));
+    }
+
+    #[test]
+    fn benchmark_texts_cold_split_migration_hydration_and_tombstone_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let bv_id = {
+            let mut seed_store = WorkspaceStore::open(dir.path(), true).unwrap();
+            let mut bv = seed_store
+                .add_benchmark_video(
+                    "B站",
+                    "https://www.bilibili.com/video/BV1coldtest",
+                    Some("BV1coldtest"),
+                    "拆解作者",
+                    "长逐字稿视频",
+                    "",
+                    None,
+                    Some(1000),
+                    Some(80),
+                    Some(10),
+                    Some(2),
+                    Some(5),
+                    None,
+                    now,
+                )
+                .unwrap();
+            bv.transcript = "[00:12] 冷存储迁移验证文本".into();
+            bv.ai_breakdown = "AI 五模块结构总结".into();
+            seed_store.state_mut().upsert_benchmark_video(&bv);
+            seed_store.persist("seed_legacy_inline").unwrap();
+            bv.id
+        };
+
+        let mut store = WorkspaceStore::open(dir.path(), false).unwrap();
+        assert_eq!(store.migrate_inline_benchmark_texts().unwrap(), 1);
+
+        // state.json now holds empty inline transcript/aiBreakdown while cold file holds real copy
+        let raw_bv = &store.state().benchmark_videos()[0];
+        assert!(raw_bv.transcript.is_empty());
+        assert!(raw_bv.ai_breakdown.is_empty());
+        let hydrated = store.benchmark_videos_hydrated();
+        assert_eq!(hydrated[0].transcript, "[00:12] 冷存储迁移验证文本");
+        assert_eq!(hydrated[0].ai_breakdown, "AI 五模块结构总结");
+
+        // Orphan cold text cleanup removes unreferenced files while keeping live cold text
+        crate::state::benchmark_texts::write_benchmark_texts(dir.path(), "bv_orphan_99", "stale", "").unwrap();
+        store.cleanup_orphan_benchmark_video_files();
+        assert!(crate::state::benchmark_texts::read_benchmark_texts(dir.path(), &bv_id).unwrap().is_some());
+        assert!(crate::state::benchmark_texts::read_benchmark_texts(dir.path(), "bv_orphan_99").unwrap().is_none());
+
+        // Delete with delete_local_files=false keeps cold text in tombstone safe_files until undo restores
+        let tomb = store.delete_benchmark_video_with_tombstone(&bv_id, false).unwrap();
+        assert!(tomb.safe_files.iter().any(|f| f == &format!("texts:{bv_id}.json")));
+        let restored = store.restore_benchmark_video_tombstone(tomb).unwrap();
+        let hydrated_back = store.hydrate_benchmark_video(restored);
+        assert_eq!(hydrated_back.transcript, "[00:12] 冷存储迁移验证文本");
+
+        // Permanent delete (delete_local_files=true) removes cold text immediately
+        let perm_tomb = store.delete_benchmark_video_with_tombstone(&bv_id, true).unwrap();
+        assert!(perm_tomb.safe_files.is_empty());
+        assert!(crate::state::benchmark_texts::read_benchmark_texts(dir.path(), &bv_id).unwrap().is_none());
     }
 }

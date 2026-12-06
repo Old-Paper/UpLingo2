@@ -204,7 +204,16 @@ test('parseWindowsNetstatPid and win32 listeningCommand inspect TCP port safely'
 
 test('createChromeShim win32 handles quoted spaces, rejects prefix collisions, scrubs secrets, and never runs osascript', async () => {
   const profileDir = 'C:\\Users\\Default User\\AppData\\Roaming\\Inchwise\\sidecar\\profiles\\modian';
+  const desktopEnv = {
+    SystemDrive: 'C:',
+    ALLUSERSPROFILE: 'C:\\ProgramData',
+    PUBLIC: 'C:\\Users\\Public',
+    USERNAME: 'Default User',
+    USERDOMAIN: 'EXAMPLE',
+    COMPUTERNAME: 'DESKTOP',
+  };
   const winEnv = {
+    ...desktopEnv,
     APPDATA: 'C:\\Users\\Default User\\AppData\\Roaming',
     LOCALAPPDATA: 'C:\\Users\\Default User\\AppData\\Local',
     SystemRoot: 'C:\\Windows',
@@ -243,6 +252,7 @@ test('createChromeShim win32 handles quoted spaces, rejects prefix collisions, s
   // 2. Launch + foreground activation on win32 scrubs keys, preserves SystemRoot/LOCALAPPDATA/TEMP, and uses WScript.Shell (not osascript/lsof)
   let fetchCalls = 0;
   let capturedEnv = null;
+  let unreferenced = false;
   const execCalls = [];
   await createChromeShim(
     { brand: '墨点实验室', key: 'modian', chromePort: 9333, userDataDir: profileDir, chromeBin: 'C:\\Chrome\\chrome.exe' },
@@ -252,8 +262,11 @@ test('createChromeShim win32 handles quoted spaces, rejects prefix collisions, s
       fs: quietFs,
       fetch: async () => (fetchCalls++ === 0 ? Promise.reject(new Error('down')) : okFetch()),
       spawn: (_bin, _args, opts) => {
+        assert.equal(opts.detached, true);
+        assert.equal(opts.stdio, 'ignore');
+        assert.equal(opts.windowsHide, false);
         capturedEnv = opts.env;
-        return { unref() {}, on() {} };
+        return { unref() { unreferenced = true; }, on() {} };
       },
       execFileSync: (bin, args, opts) => {
         execCalls.push({ bin, args, opts });
@@ -266,6 +279,8 @@ test('createChromeShim win32 handles quoted spaces, rejects prefix collisions, s
     },
   ).launchChrome({ foreground: true });
 
+  assert.ok(unreferenced);
+  for (const [key, value] of Object.entries(desktopEnv)) assert.equal(capturedEnv[key], value);
   assert.equal(capturedEnv.SystemRoot, 'C:\\Windows');
   assert.equal(capturedEnv.LOCALAPPDATA, winEnv.LOCALAPPDATA);
   assert.equal(capturedEnv.TEMP, winEnv.TEMP);

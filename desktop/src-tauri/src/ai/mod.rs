@@ -5,7 +5,10 @@ pub mod comment_insights_ai;
 pub mod comments;
 
 pub use asr::transcribe_video_file;
-pub use benchmark_study::analyze_benchmark_structure;
+pub use benchmark_study::{
+    analyze_benchmark_structure, analyze_benchmark_structure_with_context,
+    extract_opening_keyframe_strip,
+};
 pub use client::DeepSeekClient;
 pub use comment_insights_ai::{
     parse_ai_comment_insight_response, sanitized_comment_payload, summarize_work_comments_ai,

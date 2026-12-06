@@ -1,5 +1,10 @@
-import { useMemo, useState, type RefObject } from 'react';
-import { openExternalUrl, type WorkGrowthSampleDto } from '../../api';
+import { useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  openExternalUrl,
+  type WorkGrowthSampleDto,
+  type WorkspaceSnapshotDto,
+} from '../../api';
+import { createPreloadableLazy } from '../../hooks/usePreloadableLazy';
 import {
   formatCompactNumber,
   LineArtEmptyState,
@@ -12,6 +17,7 @@ import {
   buildReviewChecklist,
   computeWorkComparison,
   computeWorkGrowthComparison,
+  findCrossPlatformSiblings,
   findPreviousCallout,
   type PeerDotPoint,
   type ReviewWorkItem,
@@ -19,11 +25,17 @@ import {
 import { ReviewCommentsSection } from './ReviewCommentsSection';
 import { ReviewGrowthChart } from './ReviewGrowthChart';
 import { ReviewNoteEditors, type ReviewSaveStatus } from './ReviewNoteEditors';
-import { ReviewVideoStage } from './ReviewVideoStage';
+import { ReviewVideoStage, type ReviewVideoStageHandle } from './ReviewVideoStage';
+
+const reviewShareCardLazy = createPreloadableLazy(() =>
+  import('./ReviewShareCardModal').then((m) => m.ReviewShareCardModal),
+);
+const LazyReviewShareCardModal = reviewShareCardLazy.Component;
 
 export interface ReviewDetailPanelProps {
   work: ReviewWorkItem | null;
   allWorks: ReviewWorkItem[];
+  snapshot?: WorkspaceSnapshotDto | null;
   todayDay: string;
   aiConfigured: boolean;
   growthSamplesByWorkId: Record<string, WorkGrowthSampleDto[]>;
@@ -81,6 +93,7 @@ function computeBeeswarmOffsets(
 export function ReviewDetailPanel({
   work,
   allWorks,
+  snapshot = null,
   todayDay,
   aiConfigured,
   growthSamplesByWorkId,
@@ -100,10 +113,12 @@ export function ReviewDetailPanel({
   improvementsRef,
 }: ReviewDetailPanelProps) {
   const [hoveredPeerId, setHoveredPeerId] = useState<string | null>(null);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const videoStageRef = useRef<ReviewVideoStageHandle | null>(null);
 
   const comparison = useMemo(
-    () => (work ? computeWorkComparison(work, allWorks) : null),
-    [work, allWorks],
+    () => (work ? computeWorkComparison(work, allWorks, todayDay) : null),
+    [work, allWorks, todayDay],
   );
 
   const growth = useMemo(
@@ -117,6 +132,11 @@ export function ReviewDetailPanel({
   const previousCallout = useMemo(
     () => (work ? findPreviousCallout(work, allWorks) : null),
     [work, allWorks],
+  );
+
+  const crossPlatformSiblings = useMemo(
+    () => (work ? findCrossPlatformSiblings(work, allWorks, snapshot) : []),
+    [work, allWorks, snapshot],
   );
 
   if (!work || !comparison || !growth) {
@@ -138,6 +158,10 @@ export function ReviewDetailPanel({
     draftShortcomings,
     draftImprovements,
   );
+
+  const isRampUp48h = comparison.isRampUp48h;
+  const isSmallSample = comparison.sampleTier === 'small';
+  const hasAttachedVideo = Boolean(draftLocalVideoPath && draftLocalVideoPath.trim());
 
   const handleOpenExternal = () => {
     if (!work.url) return;
@@ -194,13 +218,17 @@ export function ReviewDetailPanel({
   const verdictTone: -1 | 0 | 1 = comparison.versus?.tone ?? 0;
   const verdictAccent =
     verdictTone === 1
-      ? 'var(--sketch-positive-green)'
+      ? 'var(--sketch-delta-up)'
       : verdictTone === -1
         ? 'var(--sketch-warning-amber)'
         : 'var(--sketch-brand-blue)';
 
   const medianX =
     comparison.basisMedian !== null ? toStripX(comparison.basisMedian) : null;
+  const p25X =
+    comparison.p25Value !== null ? toStripX(comparison.p25Value) : null;
+  const p75X =
+    comparison.p75Value !== null ? toStripX(comparison.p75Value) : null;
   const lowZoneX =
     comparison.basisMedian !== null
       ? toStripX(Math.max(1, comparison.basisMedian * 0.8))
@@ -274,6 +302,7 @@ export function ReviewDetailPanel({
             : null,
     });
   }
+  const isLikesDenom = comparison.rateDenominatorLabel === '赞';
   if (work.comments !== null) {
     const rate = formatRate(work.comments, denomForRates);
     const medRate =
@@ -284,7 +313,9 @@ export function ReviewDetailPanel({
       key: 'comments',
       label: '评论',
       value: formatCompactNumber(work.comments),
-      subText: rate ? [`评论率 ${rate}`, medRate].filter(Boolean).join(' · ') : null,
+      subText: rate
+        ? [`${isLikesDenom ? '评赞比' : '评论率'} ${rate}`, medRate].filter(Boolean).join(' · ')
+        : null,
     });
   }
   if (work.shares !== null) {
@@ -297,7 +328,9 @@ export function ReviewDetailPanel({
       key: 'shares',
       label: '分享',
       value: formatCompactNumber(work.shares),
-      subText: rate ? [`分享率 ${rate}`, medRate].filter(Boolean).join(' · ') : null,
+      subText: rate
+        ? [`${isLikesDenom ? '转赞比' : '分享率'} ${rate}`, medRate].filter(Boolean).join(' · ')
+        : null,
     });
   }
   if (work.collects !== null) {
@@ -310,7 +343,9 @@ export function ReviewDetailPanel({
       key: 'collects',
       label: '收藏',
       value: formatCompactNumber(work.collects),
-      subText: rate ? [`收藏率 ${rate}`, medRate].filter(Boolean).join(' · ') : null,
+      subText: rate
+        ? [`${isLikesDenom ? '藏赞比' : '收藏率'} ${rate}`, medRate].filter(Boolean).join(' · ')
+        : null,
     });
   }
 
@@ -329,7 +364,7 @@ export function ReviewDetailPanel({
               style={{
                 margin: 0,
                 fontSize: '18px',
-                fontWeight: 700,
+                fontWeight: 600,
                 lineHeight: 1.35,
                 flex: '1 1 280px',
               }}
@@ -338,6 +373,14 @@ export function ReviewDetailPanel({
               {work.title}
             </h2>
             <div className="wb-inline-actions">
+              <SketchButton
+                variant="quiet"
+                size="sm"
+                onClick={() => setShareModalOpen(true)}
+                data-testid="review-share-card-btn"
+              >
+                生成复盘卡
+              </SketchButton>
               {work.url && /^https?:\/\//i.test(work.url) ? (
                 <SketchButton
                   variant="quiet"
@@ -383,9 +426,7 @@ export function ReviewDetailPanel({
               type="button"
               className="wb-check-step"
               data-status={checklist.step2Watch}
-              onClick={() =>
-                document.querySelector<HTMLButtonElement>('[data-testid="review-video-select-btn"]')?.click()
-              }
+              onClick={() => videoStageRef.current?.focusOrPick()}
             >
               <span>{checklist.step2Watch === 'done' ? '✓' : '2'}</span>
               <span>2. 回看成片（可选）</span>
@@ -406,39 +447,127 @@ export function ReviewDetailPanel({
               <span>3. 写下不足和改法</span>
             </button>
           </div>
+
+          {crossPlatformSiblings.length > 0 ? (
+            <div
+              className="wb-sibling-strip"
+              data-testid="review-cross-platform-strip"
+            >
+              <span className="wb-sibling-strip-label">同源跨平台对照</span>
+              <div className="wb-sibling-strip-pills">
+                {crossPlatformSiblings.map((sib) => (
+                  <button
+                    key={sib.workId}
+                    type="button"
+                    className="wb-sibling-pill tabular-nums"
+                    title={`切换查看 ${sib.platform} 同源作品「${sib.title}」`}
+                    onClick={() => onJumpToWorkId(sib.workId)}
+                    data-testid={`review-sibling-${sib.rawWorkId}`}
+                  >
+                    <PlatformLogo platform={sib.platform} size={13} />
+                    <span>{sib.platform}</span>
+                    <span className="wb-sibling-pill-val">
+                      {sib.basisValue !== null
+                        ? `${formatCompactNumber(sib.basisValue)} ${sib.basis === '播放' ? '播' : '赞'}`
+                        : '暂无'}
+                    </span>
+                    {sib.paceLabel ? (
+                      <span
+                        className="wb-sibling-pill-pace"
+                        data-tone={
+                          sib.paceTone === 1 ? 'up' : sib.paceTone === -1 ? 'down' : 'flat'
+                        }
+                      >
+                        {sib.paceLabel}
+                      </span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
         </header>
 
-        {/* Diagnostic Verdict Card (Plan 1: 3-zone beeswarm spectrum + top-layer colored beacon) */}
-        <SketchCard variant="raised" data-testid="review-verdict-card">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div className="wb-toolbar-row">
-              <span
-                className="sketch-badge"
-                style={{
-                  color: verdictAccent,
-                  borderColor: `color-mix(in srgb, ${verdictAccent} 55%, transparent)`,
-                  backgroundColor: `color-mix(in srgb, ${verdictAccent} 12%, transparent)`,
-                }}
-                data-testid="review-verdict-badge"
-              >
-                {comparison.verdictBadge}
-              </span>
-              <span
-                className="tabular-nums"
-                style={{
-                  fontSize: 'var(--text-caption)',
-                  color: hoveredPeer ? 'var(--sketch-ink)' : 'var(--sketch-ink-muted)',
-                }}
-              >
-                {hoveredPeer
-                  ? `「${hoveredPeer.title}」 · ${work.basis} ${formatCompactNumber(hoveredPeer.value)}`
-                  : comparison.peerDots.length > 0
-                    ? `同账号 ${comparison.totalWithOwn} 条可比作品（滑过查看，点击切换）`
-                    : ''}
-              </span>
-            </div>
+        {/* 1 → 2 Co-Screen: Verdict + Metrics (left) paired with Video Stage (right when attached, compact bar above Notes when unattached) */}
+        <div
+          className={hasAttachedVideo ? 'wb-review-coscreen' : 'wb-review-stack'}
+          data-testid="review-coscreen-section"
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+            {/* Diagnostic Verdict Card (Plan 1: 3-zone beeswarm spectrum + top-layer colored beacon) */}
+            <SketchCard variant="raised" data-testid="review-verdict-card">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="wb-toolbar-row">
+                  <div className="wb-inline-actions" style={{ gap: 6 }}>
+                    <span
+                      className="sketch-badge"
+                      style={{
+                        color: verdictAccent,
+                        borderColor: `color-mix(in srgb, ${verdictAccent} 55%, transparent)`,
+                        backgroundColor: `color-mix(in srgb, ${verdictAccent} 12%, transparent)`,
+                      }}
+                      data-testid="review-verdict-badge"
+                    >
+                      {comparison.verdictBadge}
+                    </span>
+                    {isRampUp48h ? (
+                      <span
+                        className="sketch-badge"
+                        style={{
+                          color: 'var(--status-warn)',
+                          borderColor: 'color-mix(in srgb, var(--status-warn) 45%, transparent)',
+                          backgroundColor: 'color-mix(in srgb, var(--status-warn) 10%, transparent)',
+                        }}
+                        data-testid="review-rampup-pill"
+                      >
+                        ⏱ 首日爬坡中（同龄对比）
+                      </span>
+                    ) : null}
+                    {isSmallSample ? (
+                      <span
+                        className="sketch-badge tabular-nums"
+                        style={{
+                          color: 'var(--sketch-ink-muted)',
+                          borderColor: 'var(--sketch-ink-border)',
+                          backgroundColor: 'var(--sketch-subtle-paper)',
+                        }}
+                        data-testid="review-small-sample-pill"
+                      >
+                        同账号第 {comparison.totalWithOwn} 条作品
+                      </span>
+                    ) : null}
+                    {comparison.is30DayHigh ? (
+                      <span
+                        className="sketch-badge"
+                        style={{
+                          color: 'var(--sketch-warning-amber)',
+                          borderColor:
+                            'color-mix(in srgb, var(--sketch-warning-amber) 45%, transparent)',
+                          backgroundColor:
+                            'color-mix(in srgb, var(--sketch-warning-amber) 12%, transparent)',
+                        }}
+                        data-testid="review-30d-high-badge"
+                      >
+                        ★ 近 30 天最佳代表作
+                      </span>
+                    ) : null}
+                  </div>
+                  <span
+                    className="tabular-nums"
+                    style={{
+                      fontSize: 'var(--text-caption)',
+                      color: hoveredPeer ? 'var(--sketch-ink)' : 'var(--sketch-ink-muted)',
+                    }}
+                  >
+                    {hoveredPeer
+                      ? `「${hoveredPeer.title}」 · ${work.basis} ${formatCompactNumber(hoveredPeer.value)}`
+                      : comparison.peerDots.length > 0
+                        ? `同账号 ${comparison.totalWithOwn} 条可比作品（滑过查看，点击切换）`
+                        : ''}
+                  </span>
+                </div>
 
-            <div style={{ fontSize: '14.5px', fontWeight: 700 }} data-testid="review-verdict-headline">
+            <div style={{ fontSize: '14.5px', fontWeight: 600 }} data-testid="review-verdict-headline">
               {comparison.verdictHeadline}
             </div>
             <div style={{ fontSize: 'var(--text-secondary)', color: 'var(--sketch-ink-muted)' }}>
@@ -478,7 +607,7 @@ export function ReviewDetailPanel({
                       y1={trackY}
                       x2={stripWidth - stripPad}
                       y2={trackY}
-                      stroke="color-mix(in srgb, var(--sketch-positive-green) 38%, transparent)"
+                      stroke="color-mix(in srgb, var(--sketch-delta-up) 38%, transparent)"
                       strokeWidth="2.5"
                       strokeLinecap="round"
                     />
@@ -517,6 +646,23 @@ export function ReviewDetailPanel({
                 >
                   {formatCompactNumber(maxPeerVal)}
                 </text>
+
+                {/* P25–P75 interquartile box (shown only when >= 6 comparable works) */}
+                {p25X !== null && p75X !== null && p75X >= p25X ? (
+                  <rect
+                    x={p25X}
+                    y={trackY - 5}
+                    width={Math.max(6, p75X - p25X)}
+                    height={10}
+                    rx={5}
+                    fill="var(--sketch-ink-wash)"
+                    stroke="var(--sketch-ink-faint)"
+                    strokeWidth="0.75"
+                    data-testid="review-p25-p75-box"
+                  >
+                    <title>{`常态区间 P25–P75：${formatCompactNumber(comparison.p25Value!)} ~ ${formatCompactNumber(comparison.p75Value!)}`}</title>
+                  </rect>
+                ) : null}
 
                 {/* Median reference tick */}
                 {medianX !== null && comparison.basisMedian !== null ? (
@@ -557,7 +703,7 @@ export function ReviewDetailPanel({
                     ratio <= 0.8
                       ? 'color-mix(in srgb, var(--sketch-warning-amber) 38%, transparent)'
                       : ratio >= 1.2
-                        ? 'color-mix(in srgb, var(--sketch-positive-green) 42%, transparent)'
+                        ? 'color-mix(in srgb, var(--sketch-delta-up) 42%, transparent)'
                         : 'color-mix(in srgb, var(--sketch-ink) 22%, transparent)';
 
                   return (
@@ -638,7 +784,7 @@ export function ReviewDetailPanel({
                         y={16.5}
                         textAnchor="middle"
                         fontSize="10"
-                        fontWeight="700"
+                        fontWeight="600"
                         fill={verdictAccent}
                       >
                         当前 · {currentShortPlace}
@@ -648,38 +794,119 @@ export function ReviewDetailPanel({
                 })() : null}
               </svg>
             ) : null}
+
+            {comparison.rootCauseHint ? (
+              <div
+                className="wb-root-cause-callout"
+                data-testid="review-root-cause-hint"
+              >
+                <span>{comparison.rootCauseHint}</span>
+                {comparison.is30DayHigh ? (
+                  <SketchButton
+                    variant="inline"
+                    size="sm"
+                    onClick={() =>
+                      handleFillAiImprovement(
+                        `【近 30 天代表作复用】保留这次「${work.title.slice(0, 18)}」的前 3 秒钩子与选题切入，下条继续沿用。`,
+                      )
+                    }
+                    data-testid="review-fill-highlight-template-btn"
+                  >
+                    写入可复用模板
+                  </SketchButton>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </SketchCard>
 
-        {/* Compact Metric Strip */}
-        {metricTiles.length > 0 ? (
-          <div className="wb-metric-grid" data-testid="review-metric-grid">
-            {metricTiles.map((tile) => (
-              <div key={tile.key} className="wb-metric-tile">
-                <span className="wb-metric-label">{tile.label}</span>
-                <span className="wb-metric-value tabular-nums">
-                  {tile.value}
-                  {tile.deltaText ? (
-                    <span
-                      style={{
-                        fontSize: 'var(--text-caption)',
-                        marginLeft: 6,
-                        color: 'var(--sketch-positive-green)',
-                      }}
-                    >
-                      {tile.deltaText}
+            {/* Compact Metric Strip */}
+            {metricTiles.length > 0 ? (
+              <div className="wb-metric-grid" data-testid="review-metric-grid">
+                {metricTiles.map((tile) => (
+                  <div key={tile.key} className="wb-metric-tile">
+                    <span className="wb-metric-label">{tile.label}</span>
+                    <span className="wb-metric-value tabular-nums">
+                      {tile.value}
+                      {tile.deltaText ? (
+                        <span
+                          style={{
+                            fontSize: 'var(--text-caption)',
+                            marginLeft: 6,
+                            color: 'var(--sketch-delta-up)',
+                          }}
+                        >
+                          {tile.deltaText}
+                        </span>
+                      ) : null}
                     </span>
-                  ) : null}
-                </span>
-                {tile.subText ? (
-                  <span className="wb-metric-sub tabular-nums">{tile.subText}</span>
-                ) : null}
+                    {tile.subText ? (
+                      <span className="wb-metric-sub tabular-nums">{tile.subText}</span>
+                    ) : null}
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        ) : null}
+            ) : null}
 
-        {/* Side-by-side Notes elevated right below metrics so user writes while seeing the verdict */}
+            {/* 4-Dimension Rate Diagnostics Strip (shown when sampleTier === 'full' >= 6 works) */}
+            {comparison.rateDiagnostics.length > 0 ? (
+              <div
+                className="wb-rate-diag-strip"
+                data-testid="review-rate-diagnostics"
+              >
+                <div className="wb-rate-diag-head">
+                  <span>互动率病因雷达（以{comparison.rateDenominatorLabel}为分母 · 对比平常中位数）</span>
+                </div>
+                <div className="wb-rate-diag-grid">
+                  {comparison.rateDiagnostics.map((item) => {
+                    const clampedRatio = Math.max(0, Math.min(2, item.ratioToMedian));
+                    const barLeftPct =
+                      clampedRatio >= 1 ? 50 : Math.max(4, clampedRatio * 50);
+                    const barWidthPct = Math.max(4, Math.abs(clampedRatio - 1) * 50);
+                    const toneAttr =
+                      item.tone === 1 ? 'strong' : item.tone === -1 ? 'weak' : 'neutral';
+                    return (
+                      <div
+                        key={item.key}
+                        className="wb-rate-diag-item"
+                        data-tone={toneAttr}
+                      >
+                        <div className="wb-rate-diag-row tabular-nums">
+                          <span className="wb-rate-diag-label">{item.label}</span>
+                          <span className="wb-rate-diag-val">
+                            {(item.currentRate * 100).toFixed(1)}% ·{' '}
+                            {item.ratioToMedian.toFixed(1)}×
+                          </span>
+                        </div>
+                        <div className="wb-rate-diag-track" aria-hidden="true">
+                          <div className="wb-rate-diag-midline" />
+                          <div
+                            className="wb-rate-diag-fill"
+                            data-tone={toneAttr}
+                            style={{
+                              left: `${barLeftPct.toFixed(1)}%`,
+                              width: `${barWidthPct.toFixed(1)}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Step 2: Video Stage (side-by-side when attached, quiet 1-line strip above Notes when unattached) */}
+          <ReviewVideoStage
+            ref={videoStageRef}
+            localVideoPath={draftLocalVideoPath}
+            onAttachPath={onAttachVideoPath}
+            onUnlinkVideo={onUnlinkVideoPath}
+          />
+        </div>
+
+        {/* Step 3: Side-by-side Notes directly below 1 → 2 co-screen */}
         <ReviewNoteEditors
           shortcomings={draftShortcomings}
           improvements={draftImprovements}
@@ -695,21 +922,24 @@ export function ReviewDetailPanel({
           improvementsRef={improvementsRef}
         />
 
-        {/* Compact video stage (1-line slim drop strip until a video is attached) */}
-        <ReviewVideoStage
-          localVideoPath={draftLocalVideoPath}
-          onAttachPath={onAttachVideoPath}
-          onUnlinkVideo={onUnlinkVideoPath}
-        />
-
         {/* Linked Growth Comparison Curve */}
         <ReviewGrowthChart growth={growth} verdictTone={verdictTone} />
 
         {/* Comments & AI Insight */}
         <ReviewCommentsSection
+          key={work.id}
           work={work}
           aiConfigured={aiConfigured}
           onFillImprovement={handleFillAiImprovement}
+        />
+
+        <LazyReviewShareCardModal
+          open={shareModalOpen}
+          onClose={() => setShareModalOpen(false)}
+          work={work}
+          comparison={comparison}
+          shortcomings={draftShortcomings}
+          improvements={draftImprovements}
         />
       </div>
     </section>

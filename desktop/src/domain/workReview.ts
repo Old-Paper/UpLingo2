@@ -5,8 +5,18 @@ import type {
   WorkReviewNoteDto,
   WorkspaceSnapshotDto,
 } from '../api';
-import { formatCompactNumber, normalizePlatformName } from '../components/sketchbook';
-import { addDaysToCivilDay, getLocalTodayDay } from './followerTrends';
+import {
+  NO_PUBLIC_VIEWS_PLATFORMS,
+  formatCompactNumber,
+  normalizePlatformName,
+} from '../components/sketchbook';
+import {
+  addDaysToCivilDay,
+  comparePublishedWorksDesc,
+  extractLocalDateKey,
+  getLocalTodayDay,
+  getSnapshotTrendIndex,
+} from './followerTrends';
 
 export type ReviewBasis = '播放' | '赞';
 export type ReviewPerformanceFilter = 'all' | 'outperform' | 'underperform';
@@ -197,9 +207,8 @@ export function buildReviewWorkItems(
       seen.add(dedupKey);
 
       const { title, caption } = splitWorkTitle(work.title, platform);
-      const dayMatch = work.publishedAt ? /^(\d{4}-\d{2}-\d{2})/.exec(work.publishedAt) : null;
-      const isHiddenPlaysPlatform =
-        platform === '抖音' || platform === '小红书' || platform === '视频号';
+      const publishedDay = extractLocalDateKey(work.publishedAt);
+      const isHiddenPlaysPlatform = NO_PUBLIC_VIEWS_PLATFORMS.has(platform);
       const basis: ReviewBasis =
         (isHiddenPlaysPlatform || work.views === null || work.views === 0) &&
         work.likes !== null
@@ -225,7 +234,7 @@ export function buildReviewWorkItems(
         caption,
         url: work.url,
         publishedAt: work.publishedAt,
-        publishedDay: dayMatch ? dayMatch[1] : null,
+        publishedDay,
         fetchedAt: work.fetchedAt,
         views: work.views,
         likes: work.likes,
@@ -243,28 +252,12 @@ export function buildReviewWorkItems(
     }
   }
 
-  items.sort((a, b) => {
-    const pubA = a.publishedAt ?? '';
-    const pubB = b.publishedAt ?? '';
-    if (pubA && !pubB) return -1;
-    if (!pubA && pubB) return 1;
-    if (pubA !== pubB) return pubB.localeCompare(pubA);
-
-    const fetchA = a.fetchedAt ?? '';
-    const fetchB = b.fetchedAt ?? '';
-    if (fetchA !== fetchB) return fetchB.localeCompare(fetchA);
-
-    if (a.accountId !== b.accountId) return a.accountId.localeCompare(b.accountId);
-    const pageA = a.pageIndex ?? Number.MAX_SAFE_INTEGER;
-    const pageB = b.pageIndex ?? Number.MAX_SAFE_INTEGER;
-    if (pageA !== pageB) return pageA - pageB;
-    return a.rawWorkId.localeCompare(b.rawWorkId);
-  });
-
+  items.sort(comparePublishedWorksDesc);
   return items;
 }
 
 export const MINIMUM_PEERS = 3;
+export const FULL_DIAGNOSTIC_MIN_WORKS = 6;
 
 export interface VersusResult {
   text: string;
@@ -281,6 +274,39 @@ export function computeMedian(values: number[]): number | null {
     return sorted[mid];
   }
   return (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * R-7 linear interpolation quantile on an ascending sorted numeric array.
+ * Guarantees min <= q(0.25) <= q(0.5) <= q(0.75) <= max for any sorted non-empty array.
+ */
+export function computeQuantileFromSorted(
+  sorted: readonly number[],
+  q: number,
+): number | null {
+  const n = sorted.length;
+  if (n === 0) return null;
+  if (n === 1) return sorted[0];
+  const clampedQ = Math.max(0, Math.min(1, q));
+  const pos = (n - 1) * clampedQ;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+export function isWorkRampUp48h(
+  work: Pick<ReviewWorkItem, 'publishedAt' | 'fetchedAt'>,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!work.publishedAt) return false;
+  const pubMs = parseTimestampMs(work.publishedAt);
+  if (pubMs === null) return false;
+  const fetchedMs = parseTimestampMs(work.fetchedAt);
+  const refMs = fetchedMs !== null ? fetchedMs : nowMs;
+  const ageHours = (refMs - pubMs) / 3_600_000;
+  // Tolerate minor clock/timezone skew (up to -12h, e.g. date-only UTC vs local +08:00 fetch)
+  return ageHours >= -12 && ageHours < 48;
 }
 
 export function computeVersus(own: number, median: number): VersusResult {
@@ -327,6 +353,17 @@ export interface PeerDotPoint {
   isCurrent: boolean;
 }
 
+export interface RateDiagnosticItem {
+  key: 'likeRate' | 'commentRate' | 'shareRate' | 'collectRate';
+  label: string;
+  currentRate: number;
+  medianRate: number;
+  ratioToMedian: number;
+  tone: -1 | 0 | 1;
+}
+
+export type ReviewSampleTier = 'none' | 'small' | 'medianOnly' | 'full';
+
 export interface WorkMetricComparison {
   minimumPeers: number;
   peerCount: number;
@@ -344,6 +381,119 @@ export interface WorkMetricComparison {
     shareRate: number | null;
     collectRate: number | null;
   };
+  sampleTier: ReviewSampleTier;
+  p25Value: number | null;
+  p75Value: number | null;
+  isRampUp48h: boolean;
+  is30DayHigh: boolean;
+  rateDenominatorLabel: ReviewBasis;
+  rateDiagnostics: RateDiagnosticItem[];
+  rootCauseHint: string | null;
+}
+
+interface PeerBucket {
+  items: ReviewWorkItem[];
+  sortedValues: number[];
+  /** Maps rawWorkId -> exact index in sortedValues, or -1 if rawWorkId occurs >1 time in bucket */
+  rankByRawWorkId: Map<string, number>;
+}
+
+interface PeerIndexCacheEntry {
+  length: number;
+  first: ReviewWorkItem | undefined;
+  last: ReviewWorkItem | undefined;
+  mid: ReviewWorkItem | undefined;
+  firstVal: number | null | undefined;
+  midVal: number | null | undefined;
+  lastVal: number | null | undefined;
+  buckets: Map<string, PeerBucket>;
+}
+
+const peerIndexCache = new WeakMap<readonly ReviewWorkItem[], PeerIndexCacheEntry>();
+
+function getPeerBucket(
+  allWorks: readonly ReviewWorkItem[],
+  accountId: string,
+  basis: ReviewBasis,
+): PeerBucket | undefined {
+  const len = allWorks.length;
+  const first = allWorks[0];
+  const last = allWorks[len - 1];
+  const mid = allWorks[len >>> 1];
+
+  const cached = peerIndexCache.get(allWorks);
+  let index: Map<string, PeerBucket>;
+  if (
+    cached &&
+    cached.length === len &&
+    cached.first === first &&
+    cached.last === last &&
+    cached.mid === mid &&
+    cached.firstVal === first?.basisValue &&
+    cached.midVal === mid?.basisValue &&
+    cached.lastVal === last?.basisValue
+  ) {
+    index = cached.buckets;
+  } else {
+    index = new Map<string, PeerBucket>();
+    const rawGroups = new Map<string, ReviewWorkItem[]>();
+    for (let i = 0; i < len; i++) {
+      const w = allWorks[i];
+      if (w.basisValue === null || w.basisValue <= 0) continue;
+      const key = `${w.accountId}\0${w.basis}`;
+      let list = rawGroups.get(key);
+      if (!list) {
+        list = [];
+        rawGroups.set(key, list);
+      }
+      list.push(w);
+    }
+    for (const [key, items] of rawGroups.entries()) {
+      const pairs = items
+        .map((w) => ({ rawWorkId: w.rawWorkId, value: w.basisValue as number }))
+        .sort((a, b) => a.value - b.value);
+      const sortedValues = new Array<number>(pairs.length);
+      const rankByRawWorkId = new Map<string, number>();
+      for (let i = 0; i < pairs.length; i++) {
+        sortedValues[i] = pairs[i].value;
+        const prev = rankByRawWorkId.get(pairs[i].rawWorkId);
+        rankByRawWorkId.set(pairs[i].rawWorkId, prev === undefined ? i : -1);
+      }
+      index.set(key, { items, sortedValues, rankByRawWorkId });
+    }
+    peerIndexCache.set(allWorks, {
+      length: len,
+      first,
+      last,
+      mid,
+      firstVal: first?.basisValue,
+      midVal: mid?.basisValue,
+      lastVal: last?.basisValue,
+      buckets: index,
+    });
+  }
+  return index.get(`${accountId}\0${basis}`);
+}
+
+/**
+ * Exact O(1) leave-one-out median on an ascending sorted array, removing element at `excludeRank`.
+ * Proof: The bijection f(j) = j < r ? j : j + 1 maps [0..K-2] order-isomorphically onto [0..K-1] \ {r}.
+ */
+function leaveOneOutMedianFromSorted(
+  sorted: readonly number[],
+  excludeRank: number | undefined,
+): number | null {
+  const k = sorted.length;
+  if (excludeRank === undefined) {
+    if (k < MINIMUM_PEERS) return null;
+    const mid = Math.floor(k / 2);
+    return k % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+  const m = k - 1;
+  if (m < MINIMUM_PEERS) return null;
+  const at = (j: number) => sorted[j < excludeRank ? j : j + 1];
+  const mid = Math.floor(m / 2);
+  return m % 2 === 1 ? at(mid) : (at(mid - 1) + at(mid)) / 2;
 }
 
 export function computeReviewPace(
@@ -351,18 +501,25 @@ export function computeReviewPace(
   allWorks: ReviewWorkItem[],
 ): { label: string; tone: -1 | 0 | 1 } | null {
   if (work.basisValue === null || work.basisValue <= 0) return null;
-  const peerValues = allWorks
-    .filter(
-      (w) =>
-        w.accountId === work.accountId &&
-        w.rawWorkId !== work.rawWorkId &&
-        w.basis === work.basis &&
-        w.basisValue !== null &&
-        w.basisValue > 0,
-    )
-    .map((w) => w.basisValue as number);
-  if (peerValues.length < MINIMUM_PEERS) return null;
-  const median = computeMedian(peerValues);
+  const bucket = getPeerBucket(allWorks, work.accountId, work.basis);
+  if (!bucket) return null;
+
+  const rank = bucket.rankByRawWorkId.get(work.rawWorkId);
+  let median: number | null;
+  if (rank === -1) {
+    // Rare synthetic duplicate rawWorkId fallback: preserve exact exclusion of all matching rawWorkIds
+    const peerValues: number[] = [];
+    for (const w of bucket.items) {
+      if (w.rawWorkId !== work.rawWorkId) {
+        peerValues.push(w.basisValue as number);
+      }
+    }
+    if (peerValues.length < MINIMUM_PEERS) return null;
+    median = computeMedian(peerValues);
+  } else {
+    median = leaveOneOutMedianFromSorted(bucket.sortedValues, rank);
+  }
+
   if (median === null || median <= 0) return null;
   const v = computeVersus(work.basisValue, median);
   if (v.tone === 0) return null;
@@ -372,23 +529,22 @@ export function computeReviewPace(
 export function computeWorkComparison(
   work: ReviewWorkItem,
   allWorks: ReviewWorkItem[],
+  todayDay: string = getLocalTodayDay(),
 ): WorkMetricComparison {
-  const peers = allWorks.filter(
-    (w) =>
-      w.accountId === work.accountId &&
-      w.rawWorkId !== work.rawWorkId &&
-      w.basis === work.basis &&
-      w.basisValue !== null &&
-      w.basisValue > 0,
-  );
-  const peerValues = peers.map((w) => w.basisValue as number);
-  const peerCount = peerValues.length;
+  const bucket = getPeerBucket(allWorks, work.accountId, work.basis);
+  const peers = bucket
+    ? bucket.items.filter((w) => w.rawWorkId !== work.rawWorkId)
+    : [];
+  const peerCount = peers.length;
   const ownVal = work.basisValue;
+  const rampUp48h = isWorkRampUp48h(work);
+  const rateDenominatorLabel: ReviewBasis =
+    work.basis === '赞' || NO_PUBLIC_VIEWS_PLATFORMS.has(work.platform) ? '赞' : '播放';
 
   const rateMedians = (key: 'likes' | 'comments' | 'shares' | 'collects'): number | null => {
     const rates: number[] = [];
     for (const p of peers) {
-      const denom = p.basis === '播放' ? p.views : p.likes;
+      const denom = rateDenominatorLabel === '播放' ? p.views : p.likes;
       const num = p[key];
       if (denom && denom > 0 && num !== null && num >= 0) {
         rates.push(num / denom);
@@ -398,7 +554,7 @@ export function computeWorkComparison(
   };
 
   const medianRates = {
-    likeRate: work.basis === '播放' ? rateMedians('likes') : null,
+    likeRate: rateDenominatorLabel === '播放' ? rateMedians('likes') : null,
     commentRate: rateMedians('comments'),
     shareRate: rateMedians('shares'),
     collectRate: rateMedians('collects'),
@@ -417,6 +573,14 @@ export function computeWorkComparison(
       verdictAdvice: '刷新一次账号作品数据后，这里会自动对比同类作品平常表现。',
       peerDots: [],
       medianRates,
+      sampleTier: 'none',
+      p25Value: null,
+      p75Value: null,
+      isRampUp48h: rampUp48h,
+      is30DayHigh: false,
+      rateDenominatorLabel,
+      rateDiagnostics: [],
+      rootCauseHint: null,
     };
   }
 
@@ -429,15 +593,27 @@ export function computeWorkComparison(
   const rankIdx = sortedDesc.findIndex((w) => w.rawWorkId === work.rawWorkId);
   const rank = rankIdx >= 0 ? rankIdx + 1 : null;
 
-  const peerDots: PeerDotPoint[] = [...allSameBasis]
-    .sort((a, b) => (a.basisValue ?? 0) - (b.basisValue ?? 0))
-    .map((w) => ({
-      workId: w.id,
-      rawWorkId: w.rawWorkId,
-      title: w.title,
-      value: w.basisValue as number,
-      isCurrent: w.rawWorkId === work.rawWorkId,
-    }));
+  const sortedAsc = [...allSameBasis].sort(
+    (a, b) => (a.basisValue ?? 0) - (b.basisValue ?? 0),
+  );
+  const peerDots: PeerDotPoint[] = sortedAsc.map((w) => ({
+    workId: w.id,
+    rawWorkId: w.rawWorkId,
+    title: w.title,
+    value: w.basisValue as number,
+    isCurrent: w.rawWorkId === work.rawWorkId,
+  }));
+
+  const cutoff30 = addDaysToCivilDay(todayDay, -29);
+  const recent30SameBasis = allSameBasis.filter(
+    (w) => w.publishedDay !== null && w.publishedDay >= cutoff30 && w.publishedDay <= todayDay,
+  );
+  const is30DayHigh =
+    recent30SameBasis.length >= 2 &&
+    work.publishedDay !== null &&
+    work.publishedDay >= cutoff30 &&
+    work.publishedDay <= todayDay &&
+    recent30SameBasis.every((w) => (w.basisValue ?? 0) <= ownVal);
 
   if (peerCount < MINIMUM_PEERS) {
     return {
@@ -452,10 +628,22 @@ export function computeWorkComparison(
       verdictAdvice: `至少需要 ${MINIMUM_PEERS} 条同平台历史作品才能算出可靠的中位数基准，继续发满后再看规律。`,
       peerDots,
       medianRates,
+      sampleTier: 'small',
+      p25Value: null,
+      p75Value: null,
+      isRampUp48h: rampUp48h,
+      is30DayHigh,
+      rateDenominatorLabel,
+      rateDiagnostics: [],
+      rootCauseHint: null,
     };
   }
 
-  const basisMedian = computeMedian(peerValues)!;
+  const ownRank = bucket?.rankByRawWorkId.get(work.rawWorkId);
+  const basisMedian =
+    bucket && ownRank !== -1
+      ? leaveOneOutMedianFromSorted(bucket.sortedValues, ownRank)!
+      : computeMedian(peers.map((w) => w.basisValue as number))!;
   const versus = computeVersus(ownVal, basisMedian);
   const ratio = ownVal / basisMedian;
 
@@ -469,16 +657,99 @@ export function computeWorkComparison(
     verdictAdvice = '比平常略好一点，看看是标题还是开头留存拉动了这波表现。';
   } else if (ratio <= 0.8) {
     verdictBadge = '低于平常';
-    verdictAdvice = '明显低于平时中位数。重点回看前 5 秒是否拖沓、封面标题是否让观众摸不着头脑。';
+    verdictAdvice = rampUp48h
+      ? '发布未满 48 小时仍在冷启动爬坡期，建议结合下方同龄增长曲线再下结论。'
+      : '明显低于平时中位数。重点回看前 5 秒是否拖沓、封面标题是否让观众摸不着头脑。';
   } else if (ratio <= 0.95) {
     verdictBadge = '略低于平常';
-    verdictAdvice = '略低于平常中位数，记下一条具体可改的小动作，下条马上验证。';
+    verdictAdvice = rampUp48h
+      ? '发布未满 48 小时仍在爬坡期，持续观察次日自然推荐走势。'
+      : '略低于平常中位数，记下一条具体可改的小动作，下条马上验证。';
   }
 
   const verdictHeadline =
-    versus.tone === 0
+    versus.text === '持平'
       ? `${work.basis}与平常持平，${allSameBasis.length} 条里第 ${rank ?? '-'}`
       : `${work.basis}${versus.text}，${allSameBasis.length} 条里第 ${rank ?? '-'}`;
+
+  // Unified sample tier: < 4 small, 4..5 medianOnly, >= 6 full (P25-P75 + rate diagnostics)
+  const isFullSample = allSameBasis.length >= FULL_DIAGNOSTIC_MIN_WORKS;
+  const sampleTier: ReviewSampleTier = isFullSample ? 'full' : 'medianOnly';
+  const sortedVals = sortedAsc.map((w) => w.basisValue as number);
+  const p25Value = isFullSample ? computeQuantileFromSorted(sortedVals, 0.25) : null;
+  const p75Value = isFullSample ? computeQuantileFromSorted(sortedVals, 0.75) : null;
+
+  const rateDiagnostics: RateDiagnosticItem[] = [];
+  if (isFullSample) {
+    const denom = rateDenominatorLabel === '播放' ? work.views : work.likes;
+    if (denom && denom > 0) {
+      const specs: Array<{
+        key: RateDiagnosticItem['key'];
+        label: string;
+        numerator: number | null;
+        medianRate: number | null;
+      }> =
+        rateDenominatorLabel === '播放'
+          ? [
+              { key: 'likeRate', label: '赞播比', numerator: work.likes, medianRate: medianRates.likeRate },
+              { key: 'commentRate', label: '评论率', numerator: work.comments, medianRate: medianRates.commentRate },
+              { key: 'shareRate', label: '分享率', numerator: work.shares, medianRate: medianRates.shareRate },
+              { key: 'collectRate', label: '收藏率', numerator: work.collects, medianRate: medianRates.collectRate },
+            ]
+          : [
+              { key: 'commentRate', label: '评赞比', numerator: work.comments, medianRate: medianRates.commentRate },
+              { key: 'shareRate', label: '转赞比', numerator: work.shares, medianRate: medianRates.shareRate },
+              { key: 'collectRate', label: '藏赞比', numerator: work.collects, medianRate: medianRates.collectRate },
+            ];
+
+      for (const spec of specs) {
+        if (spec.numerator === null || spec.medianRate === null || spec.medianRate <= 0) {
+          continue;
+        }
+        const currentRate = spec.numerator / denom;
+        const ratioToMedian = currentRate / spec.medianRate;
+        const tone: -1 | 0 | 1 =
+          ratioToMedian >= 1.25 ? 1 : ratioToMedian <= 0.75 ? -1 : 0;
+        rateDiagnostics.push({
+          key: spec.key,
+          label: spec.label,
+          currentRate,
+          medianRate: spec.medianRate,
+          ratioToMedian,
+          tone,
+        });
+      }
+    }
+  }
+
+  let rootCauseHint: string | null = null;
+  if (isFullSample) {
+    const strongDeepRates = rateDiagnostics.filter(
+      (d) => (d.key === 'collectRate' || d.key === 'shareRate') && d.ratioToMedian >= 1.3,
+    );
+    const weakEngagement = rateDiagnostics.filter((d) => d.ratioToMedian <= 0.75);
+
+    if (is30DayHigh && ratio >= 1.2) {
+      rootCauseHint =
+        '近 30 天同账号最佳代表作！建议立刻把这次的前 3 秒钩子和选题切入点沉淀进「下次怎么改」模板。';
+    } else if (!rampUp48h && ratio <= 0.85 && strongDeepRates.length > 0) {
+      const topStrong = [...strongDeepRates].sort((a, b) => b.ratioToMedian - a.ratioToMedian)[0];
+      rootCauseHint =
+        rateDenominatorLabel === '播放'
+          ? `播放偏低但${topStrong.label}达平时 ${topStrong.ratioToMedian.toFixed(1)}×：内容干货扎实，吃亏在封面或前 3 秒钩子没留住泛流量，建议换标题重发或拆切片。`
+          : `点赞偏低但${topStrong.label}达平时 ${topStrong.ratioToMedian.toFixed(1)}×：内容沉淀价值高，吃亏在曝光分发或开头抓力不足。`;
+    } else if (
+      !rampUp48h &&
+      ratio >= 1.3 &&
+      rateDiagnostics.length >= 2 &&
+      weakEngagement.length >= 2
+    ) {
+      rootCauseHint =
+        rateDenominatorLabel === '播放'
+          ? '选题与标题成功破圈，但互动转化偏弱：中后段价值密度或结尾互动引导可再收紧。'
+          : '破圈点赞表现很强，但深层互动（评论/收藏）偏弱：结尾可补一句更具体的讨论引导。';
+    }
+  }
 
   return {
     minimumPeers: MINIMUM_PEERS,
@@ -492,6 +763,14 @@ export function computeWorkComparison(
     verdictAdvice,
     peerDots,
     medianRates,
+    sampleTier,
+    p25Value,
+    p75Value,
+    isRampUp48h: rampUp48h,
+    is30DayHigh,
+    rateDenominatorLabel,
+    rateDiagnostics,
+    rootCauseHint,
   };
 }
 
@@ -557,24 +836,30 @@ function buildWorkCurve(
 }
 
 function interpolateCurveAt(curve: GrowthPoint[], ageHours: number): number | null {
-  if (curve.length === 0) return null;
-  if (ageHours < curve[0].ageHours || ageHours > curve[curve.length - 1].ageHours) {
+  const n = curve.length;
+  if (n === 0) return null;
+  if (ageHours < curve[0].ageHours || ageHours > curve[n - 1].ageHours) {
     return null;
   }
-  for (let i = 0; i < curve.length; i++) {
-    if (Math.abs(curve[i].ageHours - ageHours) < 1e-6) {
-      return curve[i].value;
-    }
-    if (i + 1 < curve.length && curve[i + 1].ageHours >= ageHours) {
-      const a = curve[i];
-      const b = curve[i + 1];
-      const span = b.ageHours - a.ageHours;
-      if (span <= 0) return b.value;
-      const ratio = (ageHours - a.ageHours) / span;
-      return a.value + (b.value - a.value) * ratio;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (curve[mid].ageHours < ageHours) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
     }
   }
-  return null;
+  if (Math.abs(curve[lo].ageHours - ageHours) < 1e-6) {
+    return curve[lo].value;
+  }
+  if (lo === 0) return curve[0].value;
+  const a = curve[lo - 1];
+  const b = curve[lo];
+  const span = b.ageHours - a.ageHours;
+  if (span <= 0) return b.value;
+  return a.value + (b.value - a.value) * ((ageHours - a.ageHours) / span);
 }
 
 function formatAgeLabel(ageHours: number): string {
@@ -698,19 +983,41 @@ export function findPreviousCallout(
   current: ReviewWorkItem,
   allWorks: ReviewWorkItem[],
 ): PreviousReviewCallout | null {
-  const curPub = current.publishedAt ?? '';
-  const candidates = allWorks.filter((w) => {
+  // CE-12 fix: compare exact UTC epoch instants (not lexicographic ISO strings),
+  // exclude undated works when `current` has a valid published timestamp, and pick the
+  // strictly most recent earlier work regardless of `allWorks` array ordering.
+  const curPubMs = parseTimestampMs(current.publishedAt);
+  let target: ReviewWorkItem | null = null;
+  let targetPubMs: number | null = null;
+
+  for (let i = 0; i < allWorks.length; i++) {
+    const w = allWorks[i];
     if (w.accountId !== current.accountId || w.rawWorkId === current.rawWorkId) {
-      return false;
+      continue;
     }
     const imp = w.note?.improvements?.trim();
-    if (!imp) return false;
-    if (curPub && w.publishedAt) {
-      return w.publishedAt < curPub;
+    if (!imp) continue;
+    const wPubMs = parseTimestampMs(w.publishedAt);
+    if (curPubMs !== null) {
+      if (wPubMs === null || wPubMs >= curPubMs) continue;
+      if (
+        target === null ||
+        targetPubMs === null ||
+        wPubMs > targetPubMs ||
+        (wPubMs === targetPubMs && w.rawWorkId > target.rawWorkId)
+      ) {
+        target = w;
+        targetPubMs = wPubMs;
+      }
+    } else if (target === null) {
+      target = w;
+      targetPubMs = wPubMs;
+    } else if (wPubMs !== null && (targetPubMs === null || wPubMs > targetPubMs)) {
+      target = w;
+      targetPubMs = wPubMs;
     }
-    return true;
-  });
-  const target = candidates[0];
+  }
+
   if (!target || !target.note) return null;
   const shortTitle =
     target.title.length > 18 ? `${target.title.slice(0, 18)}…` : target.title;
@@ -906,23 +1213,65 @@ export function computeWeeklyReport(
   );
   const scopedAccountIds = new Set(scopedAccounts.map((a) => a.id));
 
-  const sumFollowerDeltaForRange = (startDay: string, endDay: string): number | null => {
-    const baselineDay = addDaysToCivilDay(startDay, -1);
-    let totalDelta = 0;
-    let counted = 0;
-    for (const accId of scopedAccountIds) {
-      const snaps = (snapshot?.accountSnapshots ?? [])
-        .filter((s) => s.status === 'active' && s.accountId === accId)
-        .sort((a, b) => a.date.localeCompare(b.date));
-      const endSnap = [...snaps].reverse().find((s) => s.date >= startDay && s.date <= endDay);
-      const baseSnap = [...snaps].reverse().find((s) => s.date <= baselineDay);
-      if (endSnap && baseSnap) {
-        totalDelta += endSnap.followers - baseSnap.followers;
-        counted += 1;
+  const weekBaseline = addDaysToCivilDay(weekStart, -1);
+  const prevBaseline = addDaysToCivilDay(prevStart, -1);
+
+  // Reuse cached SnapshotTrendIndex (unbounded future date) + O(log H) binary search per account
+  // turning O(S) full-history scans into O(A * log H) with identical (date, capturedAt, id) tie-breaking.
+  const { sortedHistoryByAccount } = getSnapshotTrendIndex(
+    snapshot?.accountSnapshots,
+    '9999-12-31',
+  );
+
+  const findLatestOnOrBefore = (
+    hist: ReadonlyArray<{ date: string; followers: number }>,
+    upperDay: string,
+  ): { date: string; followers: number } | null => {
+    let lo = 0;
+    let hi = hist.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (hist[mid].date <= upperDay) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
       }
     }
-    return counted > 0 ? totalDelta : null;
+    return ans >= 0 ? hist[ans] : null;
   };
+
+  let curDeltaTotal = 0;
+  let curCounted = 0;
+  let prevDeltaTotal = 0;
+  let prevCounted = 0;
+
+  for (const accId of scopedAccountIds) {
+    const hist = sortedHistoryByAccount.get(accId);
+    if (!hist || hist.length === 0) continue;
+
+    const curEnd = findLatestOnOrBefore(hist, weekEnd);
+    if (curEnd && curEnd.date >= weekStart) {
+      const curBase = findLatestOnOrBefore(hist, weekBaseline);
+      if (curBase) {
+        curDeltaTotal += curEnd.followers - curBase.followers;
+        curCounted += 1;
+      }
+    }
+
+    const prevEndEntry = findLatestOnOrBefore(hist, prevEnd);
+    if (prevEndEntry && prevEndEntry.date >= prevStart) {
+      const prevBase = findLatestOnOrBefore(hist, prevBaseline);
+      if (prevBase) {
+        prevDeltaTotal += prevEndEntry.followers - prevBase.followers;
+        prevCounted += 1;
+      }
+    }
+  }
+
+  const followerDelta = curCounted > 0 ? curDeltaTotal : null;
+  const prevWeekFollowerDelta = prevCounted > 0 ? prevDeltaTotal : null;
 
   const weekWorks = works.filter(
     (w) =>
@@ -964,8 +1313,8 @@ export function computeWeeklyReport(
   return {
     weekStart,
     weekEnd,
-    followerDelta: sumFollowerDeltaForRange(weekStart, weekEnd),
-    prevWeekFollowerDelta: sumFollowerDeltaForRange(prevStart, prevEnd),
+    followerDelta,
+    prevWeekFollowerDelta,
     publishedCount: weekWorks.length,
     reviewedCount,
     topWorks,
@@ -1026,9 +1375,396 @@ export function formatDayGroupTitle(day: string | null, todayDay: string): strin
   return `${year}年${month}月${dateNum}日 ${wd}`;
 }
 
+export interface CrossPlatformSibling {
+  workId: string;
+  rawWorkId: string;
+  platform: string;
+  accountName: string;
+  title: string;
+  basis: ReviewBasis;
+  basisValue: number | null;
+  paceLabel: string | null;
+  paceTone: -1 | 0 | 1 | null;
+  matchSource: 'schedule' | 'title';
+}
+
+function normalizeTitleForSiblingMatch(raw: string): string {
+  return raw
+    .replace(/[#＃][^\s#＃]+/g, '')
+    .toLowerCase()
+    .replace(/[\s\-_—–·.,!?，。！？：:；;「」『』【】()（）\[\]'"“”‘’|/\\]+/g, '')
+    .trim();
+}
+
+function civilDayDiffAbs(a: string | null, b: string | null): number | null {
+  if (!a || !b) return null;
+  const ma = /^(\d{4})-(\d{2})-(\d{2})$/.exec(a);
+  const mb = /^(\d{4})-(\d{2})-(\d{2})$/.exec(b);
+  if (!ma || !mb) return null;
+  const ta = Date.UTC(Number(ma[1]), Number(ma[2]) - 1, Number(ma[3]));
+  const tb = Date.UTC(Number(mb[1]), Number(mb[2]) - 1, Number(mb[3]));
+  return Math.abs(Math.round((ta - tb) / 86_400_000));
+}
+
+function bigramDiceSimilarity(a: string, b: string): number {
+  const ca = Array.from(a);
+  const cb = Array.from(b);
+  if (ca.length < 2 || cb.length < 2) return a === b ? 1 : 0;
+  const counts = new Map<string, number>();
+  for (let i = 0; i < ca.length - 1; i++) {
+    const bg = ca[i] + ca[i + 1];
+    counts.set(bg, (counts.get(bg) ?? 0) + 1);
+  }
+  let shared = 0;
+  for (let i = 0; i < cb.length - 1; i++) {
+    const bg = cb[i] + cb[i + 1];
+    const c = counts.get(bg) ?? 0;
+    if (c > 0) {
+      shared += 1;
+      counts.set(bg, c - 1);
+    }
+  }
+  return (2 * shared) / (ca.length - 1 + (cb.length - 1));
+}
+
+/**
+ * Finds same-brand cross-platform sibling uploads of the same master work:
+ * 1) Directly linked through the same `reconciledSchedules.reconciled[scheduleId]` record;
+ * 2) Same brand on another platform within ±3 days whose normalized title matches strongly.
+ */
+export function findCrossPlatformSiblings(
+  work: ReviewWorkItem,
+  allWorks: ReviewWorkItem[],
+  snapshot: WorkspaceSnapshotDto | null,
+): CrossPlatformSibling[] {
+  const byRawIdAndPlat = new Map<string, ReviewWorkItem>();
+  const byRawId = new Map<string, ReviewWorkItem[]>();
+  for (const w of allWorks) {
+    byRawIdAndPlat.set(`${w.platform}::${w.rawWorkId}`, w);
+    const list = byRawId.get(w.rawWorkId) ?? [];
+    list.push(w);
+    byRawId.set(w.rawWorkId, list);
+  }
+
+  const matched = new Map<string, { item: ReviewWorkItem; source: 'schedule' | 'title' }>();
+
+  // 1. Reconciled schedules match
+  const curBrand = work.brand.trim();
+  const reconciled = snapshot?.reconciledSchedules?.reconciled ?? {};
+  for (const platMap of Object.values(reconciled)) {
+    const entries = Object.entries(platMap ?? {});
+    const containsCurrent = entries.some(
+      ([platKey, v]) =>
+        v.workId === work.rawWorkId &&
+        normalizePlatformName(platKey) === work.platform &&
+        (!v.accountId || v.accountId === work.accountId),
+    );
+    if (!containsCurrent) continue;
+    for (const [platKey, view] of entries) {
+      if (view.workId === work.rawWorkId && (!view.accountId || view.accountId === work.accountId)) {
+        continue;
+      }
+      const normPlat = normalizePlatformName(platKey);
+      const candidate =
+        (view.accountId
+          ? allWorks.find(
+              (w) => w.accountId === view.accountId && w.rawWorkId === view.workId,
+            )
+          : undefined) ??
+        byRawIdAndPlat.get(`${normPlat}::${view.workId}`) ??
+        byRawId.get(view.workId)?.find((w) => w.id !== work.id && w.platform === normPlat);
+      if (
+        candidate &&
+        candidate.id !== work.id &&
+        (!curBrand || candidate.brand.trim() === curBrand) &&
+        !matched.has(candidate.id)
+      ) {
+        matched.set(candidate.id, { item: candidate, source: 'schedule' });
+      }
+    }
+  }
+
+  // 2. Normalized title match on same brand across different platforms within ±3 days
+  const curNorm = normalizeTitleForSiblingMatch(work.title);
+  if (curNorm.length >= 4 && work.brand.trim()) {
+    for (const candidate of allWorks) {
+      if (
+        candidate.id === work.id ||
+        candidate.platform === work.platform ||
+        candidate.brand.trim() !== work.brand.trim() ||
+        matched.has(candidate.id)
+      ) {
+        continue;
+      }
+      const dayDiff = civilDayDiffAbs(work.publishedDay, candidate.publishedDay);
+      if (dayDiff === null || dayDiff > 3) continue;
+      const candNorm = normalizeTitleForSiblingMatch(candidate.title);
+      if (candNorm.length < 4) continue;
+      const minLen = Math.min(curNorm.length, candNorm.length);
+      const exactOrContained =
+        curNorm === candNorm ||
+        (minLen >= 6 && (curNorm.includes(candNorm) || candNorm.includes(curNorm)));
+      if (exactOrContained || bigramDiceSimilarity(curNorm, candNorm) >= 0.72) {
+        matched.set(candidate.id, { item: candidate, source: 'title' });
+      }
+    }
+  }
+
+  return Array.from(matched.values())
+    .map(({ item, source }) => {
+      const pace = computeReviewPace(item, allWorks);
+      return {
+        workId: item.id,
+        rawWorkId: item.rawWorkId,
+        platform: item.platform,
+        accountName: item.accountName,
+        title: item.title,
+        basis: item.basis,
+        basisValue: item.basisValue,
+        paceLabel: pace?.label ?? null,
+        paceTone: pace?.tone ?? null,
+        matchSource: source,
+      };
+    })
+    .sort((a, b) => (b.basisValue ?? -1) - (a.basisValue ?? -1));
+}
+
 export function formatWorkTimeHHmm(iso: string | null): string | null {
   if (!iso) return null;
   const dt = new Date(iso);
   if (Number.isNaN(dt.getTime())) return null;
   return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+}
+
+export interface GoldenRadarItem {
+  accountId: string;
+  workId: string;
+  brand: string;
+  platform: string;
+  title: string;
+  ageHours: number;
+  ageLabel: string;
+  peerCount: number;
+  viewsPercentile: number;
+  engagementPercentile: number | null;
+  pillText: string;
+  quadrantHint: string | null;
+  isHotWinner: boolean;
+}
+
+export interface WinRateSummary {
+  wins: number;
+  total: number;
+  winRate: number;
+}
+
+export interface HookBenchmarkWinRatesResult {
+  hookWinRates: Record<string, WinRateSummary>;
+  benchmarkWinRates: Record<string, WinRateSummary>;
+}
+
+function workEngagementRate(w: {
+  views: number | null;
+  likes: number | null;
+  comments: number | null;
+  shares: number | null;
+  collects: number | null;
+}): number | null {
+  if (w.views === null || !Number.isFinite(w.views) || w.views <= 0) return null;
+  const totalEng =
+    (w.likes ?? 0) + (w.comments ?? 0) + (w.shares ?? 0) + (w.collects ?? 0);
+  return totalEng / w.views;
+}
+
+function percentileBeat(own: number, peerValues: number[]): number {
+  if (peerValues.length === 0) return 0;
+  let beat = 0;
+  for (const v of peerValues) {
+    if (own >= v) beat += 1;
+  }
+  return Math.round((beat / peerValues.length) * 100);
+}
+
+function formatRadarAgeLabel(ageHours: number): string {
+  if (ageHours < 1) {
+    return `${Math.max(1, Math.round(ageHours * 60))}min`;
+  }
+  if (ageHours < 3) {
+    return `${Math.round(ageHours * 60)}min`;
+  }
+  return `${Math.round(ageHours)}h`;
+}
+
+export function computeGoldenRadarItems(
+  snapshot: WorkspaceSnapshotDto | null,
+  brandFilter: string | null = null,
+  nowMs: number = Date.now(),
+): GoldenRadarItem[] {
+  if (!snapshot) return [];
+  const accountById = new Map(snapshot.accounts.map((a) => [a.id, a]));
+  const out: GoldenRadarItem[] = [];
+
+  for (const [accountId, rawWorks] of Object.entries(snapshot.followerWorks ?? {})) {
+    const acc = accountById.get(accountId);
+    if (!acc || !acc.enabled) continue;
+    if (brandFilter && acc.brand.trim() !== brandFilter.trim()) continue;
+    const works = (rawWorks ?? []).filter((w) => {
+      if (!w.publishedAt) return false;
+      const ms = Date.parse(w.publishedAt);
+      return Number.isFinite(ms);
+    });
+    if (works.length < 5) continue;
+
+    const sortedByTime = [...works].sort(
+      (a, b) => Date.parse(b.publishedAt!) - Date.parse(a.publishedAt!),
+    );
+    for (const work of sortedByTime) {
+      const pubMs = Date.parse(work.publishedAt!);
+      const ageHours = (nowMs - pubMs) / 3_600_000;
+      if (ageHours < 0 || ageHours >= 48) continue;
+
+      const ownPrimary =
+        work.views !== null && Number.isFinite(work.views)
+          ? work.views
+          : work.likes !== null && Number.isFinite(work.likes)
+            ? work.likes
+            : null;
+      if (ownPrimary === null) continue;
+
+      const peers = sortedByTime
+        .filter((other) => other.id !== work.id)
+        .slice(0, 10);
+      if (peers.length < 4) continue;
+
+      const peerPrimaries = peers
+        .map((p) => (work.views !== null ? p.views : p.likes))
+        .filter((v): v is number => v !== null && Number.isFinite(v));
+      if (peerPrimaries.length < 4) continue;
+
+      const viewsPercentile = percentileBeat(ownPrimary, peerPrimaries);
+      const ownEng = workEngagementRate(work);
+      const peerEngs = peers
+        .map(workEngagementRate)
+        .filter((v): v is number => v !== null);
+      const engagementPercentile =
+        ownEng !== null && peerEngs.length >= 4
+          ? percentileBeat(ownEng, peerEngs)
+          : null;
+
+      let quadrantHint: string | null = null;
+      if (
+        viewsPercentile <= 25 &&
+        engagementPercentile !== null &&
+        engagementPercentile >= 75
+      ) {
+        quadrantHint = '内容留存佳但包装吃亏，建议黄金窗口切换备选封面/前12字标题';
+      } else if (
+        viewsPercentile >= 75 &&
+        engagementPercentile !== null &&
+        engagementPercentile >= 75
+      ) {
+        quadrantHint = '双高爆发期，建议置顶引导关注并承接评论区高赞追问';
+      } else if (
+        viewsPercentile >= 75 &&
+        engagementPercentile !== null &&
+        engagementPercentile <= 25
+      ) {
+        quadrantHint = '曝光冲高但互动偏弱，可在置顶评论补设互动问题';
+      } else if (
+        viewsPercentile <= 25 &&
+        engagementPercentile !== null &&
+        engagementPercentile <= 25
+      ) {
+        quadrantHint = '点击与互动双低，建议复盘前 3 秒钩子与题材切入角度';
+      }
+
+      const ageLabel = formatRadarAgeLabel(ageHours);
+      const pillText = `新片 ${ageLabel} · 跑赢本号近 ${peerPrimaries.length} 期 P${viewsPercentile}`;
+      out.push({
+        accountId,
+        workId: work.id,
+        brand: acc.brand,
+        platform: normalizePlatformName(acc.platform),
+        title: work.title,
+        ageHours,
+        ageLabel,
+        peerCount: peerPrimaries.length,
+        viewsPercentile,
+        engagementPercentile,
+        pillText,
+        quadrantHint,
+        isHotWinner: viewsPercentile >= 75,
+      });
+    }
+  }
+
+  return out.sort(
+    (a, b) =>
+      b.viewsPercentile - a.viewsPercentile || a.ageHours - b.ageHours,
+  );
+}
+
+export function computeHookAndBenchmarkWinRates(
+  snapshot: WorkspaceSnapshotDto | null,
+  nowMs: number = Date.now(),
+): HookBenchmarkWinRatesResult {
+  const hookWinRates: Record<string, WinRateSummary> = {};
+  const benchmarkWinRates: Record<string, WinRateSummary> = {};
+  if (!snapshot) return { hookWinRates, benchmarkWinRates };
+
+  const reconciled = snapshot.reconciledSchedules?.reconciled ?? {};
+  const accountSortedWorks = new Map<string, Array<{ id: string; metric: number; pubMs: number }>>();
+  for (const [accountId, works] of Object.entries(snapshot.followerWorks ?? {})) {
+    const valid = (works ?? [])
+      .filter((w) => w.publishedAt && Number.isFinite(Date.parse(w.publishedAt)))
+      .map((w) => ({
+        id: w.id,
+        metric: w.views ?? w.likes ?? -1,
+        pubMs: Date.parse(w.publishedAt!),
+      }))
+      .filter((w) => w.metric >= 0)
+      .sort((a, b) => b.pubMs - a.pubMs);
+    accountSortedWorks.set(accountId, valid);
+  }
+
+  const recordOutcome = (
+    target: Record<string, WinRateSummary>,
+    key: string,
+    isWin: boolean,
+  ) => {
+    const prev = target[key] ?? { wins: 0, total: 0, winRate: 0 };
+    const wins = prev.wins + (isWin ? 1 : 0);
+    const total = prev.total + 1;
+    target[key] = { wins, total, winRate: wins / total };
+  };
+
+  for (const sched of snapshot.publishSchedules ?? []) {
+    const arch = sched.hookArchetype?.trim() || '';
+    const benchId = sched.benchmarkVideoId?.trim() || '';
+    if (!arch && !benchId) continue;
+
+    const platMap = reconciled[sched.id];
+    if (!platMap) continue;
+
+    for (const pw of Object.values(platMap)) {
+      if (!pw.publishedAt) continue;
+      const pubMs = Date.parse(pw.publishedAt);
+      if (!Number.isFinite(pubMs) || nowMs - pubMs < 48 * 3_600_000) continue;
+
+      const ownMetric = pw.views ?? pw.likes ?? null;
+      if (ownMetric === null) continue;
+      const peers = (accountSortedWorks.get(pw.accountId) ?? [])
+        .filter((item) => item.id !== pw.workId && item.id !== pw.id)
+        .slice(0, 10)
+        .map((item) => item.metric);
+      if (peers.length < 4) continue;
+
+      const pct = percentileBeat(ownMetric, peers);
+      const isWin = pct >= 75;
+      if (arch) recordOutcome(hookWinRates, arch, isWin);
+      if (benchId) recordOutcome(benchmarkWinRates, benchId, isWin);
+    }
+  }
+
+  return { hookWinRates, benchmarkWinRates };
 }

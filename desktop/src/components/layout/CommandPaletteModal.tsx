@@ -9,15 +9,30 @@ import {
 } from 'react';
 import {
   addBenchmarkVideo,
+  createPublishSchedule,
   downloadBenchmarkVideo,
   parseBenchmarkVideoLink,
+  recordAccountSnapshot,
+  searchWorkspaceCorpus,
+  type AccountDto,
+  type WorkspaceCorpusHitDto,
 } from '../../api';
 import { fallbackBenchmarkTitle } from '../../domain/benchmark';
-import { buildPublishedWorks } from '../../domain/followerTrends';
+import {
+  extractShareUrl,
+  parsePaletteCommand,
+  readRecentPaletteEntries,
+  recordRecentPaletteEntry,
+  type RecentPaletteEntry,
+} from '../../domain/commandParser';
+export { extractShareUrl };
+import { buildPublishedWorks, getLocalTodayDay } from '../../domain/followerTrends';
 import { formatPrimaryShortcut } from '../../domain/shortcuts';
-import { REFRESH_REQUEST_EVENT } from '../../hooks/useDesktopWindowPolish';
+import { REFRESH_REQUEST_EVENT, useModalDialog } from '../../hooks/useDesktopWindowPolish';
 import { useNavigation } from '../../state/navigation';
 import { useUiPreferences } from '../../state/preferences';
+import { useToast } from '../../state/toast';
+import { useSchedulePrefill } from '../../state/workbenchDraft';
 import { useWorkspace } from '../../state/workspace';
 import {
   NavGlyphTile,
@@ -35,6 +50,7 @@ interface PaletteItem {
   platform?: string;
   navTab?: 'today' | 'schedule' | 'review' | 'accounts' | 'benchmarks' | 'settings';
   onSelect: () => void | Promise<void>;
+  onAltSelect?: () => void | Promise<void>;
 }
 
 export interface CommandPaletteModalProps {
@@ -43,9 +59,11 @@ export interface CommandPaletteModalProps {
 }
 
 export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps) {
-  const { snapshot } = useWorkspace();
-  const { navigateTo, openSetupWizard } = useNavigation();
+  const { snapshot, refreshSnapshot } = useWorkspace();
+  const { globalBrand, navigateTo, openSetupWizard } = useNavigation();
   const { preferences, updatePreferences } = useUiPreferences();
+  const { setSchedulePrefill } = useSchedulePrefill();
+  const { showToast } = useToast();
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -56,38 +74,152 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
   const [activeIndex, setActiveIndex] = useState(0);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [recentEntries, setRecentEntries] = useState<RecentPaletteEntry[]>([]);
+  const [corpusHits, setCorpusHits] = useState<WorkspaceCorpusHitDto[]>([]);
+  const corpusSeqRef = useRef(0);
+
+  useModalDialog(dialogRef, open);
 
   useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open) {
-      setQuery('');
-      setActiveIndex(0);
-      setBusyMessage(null);
-      setErrorMessage(null);
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal();
-        } else {
-          dialog.setAttribute('open', '');
-        }
-      }
-      requestAnimationFrame(() => inputRef.current?.focus());
-    } else if (dialog.open) {
-      if (typeof dialog.close === 'function') {
-        dialog.close();
-      } else {
-        dialog.removeAttribute('open');
-      }
-    }
+    if (!open) return;
+    setQuery('');
+    setActiveIndex(0);
+    setBusyMessage(null);
+    setErrorMessage(null);
+    setCorpusHits([]);
+    setRecentEntries(readRecentPaletteEntries());
+    requestAnimationFrame(() => inputRef.current?.focus());
   }, [open]);
 
-  const works = useMemo(() => buildPublishedWorks(snapshot), [snapshot]);
+  const todayDay = getLocalTodayDay();
+  // Avoid sorting all published works when the palette is closed
+  const works = useMemo(() => (open ? buildPublishedWorks(snapshot) : []), [open, snapshot]);
   const accounts = snapshot?.accounts ?? [];
   const benchmarkVideos = snapshot?.benchmarkVideos ?? [];
 
   const trimmedQuery = query.trim();
-  const looksLikeUrl = /^https?:\/\/\S+/i.test(trimmedQuery);
+
+  useEffect(() => {
+    const seq = ++corpusSeqRef.current;
+    if (!open || Array.from(trimmedQuery).length < 2) {
+      setCorpusHits([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void searchWorkspaceCorpus({
+        query: trimmedQuery,
+        brand: globalBrand,
+        limit: 12,
+      })
+        .then((res) => {
+          if (corpusSeqRef.current === seq) {
+            setCorpusHits(res);
+          }
+        })
+        .catch(() => {
+          if (corpusSeqRef.current === seq) {
+            setCorpusHits([]);
+          }
+        });
+    }, 60);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, trimmedQuery, globalBrand]);
+  const extractedUrl = useMemo(() => extractShareUrl(trimmedQuery), [trimmedQuery]);
+  const parsedCommand = useMemo(
+    () => (open ? parsePaletteCommand(trimmedQuery, accounts, todayDay) : null),
+    [open, trimmedQuery, accounts, todayDay],
+  );
+
+  const handleRecordFollowersCommand = useCallback(
+    async (acc: AccountDto, followersRaw: string, previewCount: number) => {
+      setBusyMessage(`正在为「${acc.brand} · ${acc.displayName}」记录今日粉丝快照…`);
+      setErrorMessage(null);
+      try {
+        await recordAccountSnapshot({
+          accountId: acc.id,
+          date: todayDay,
+          followersRaw,
+          source: 'manual',
+        });
+        await refreshSnapshot();
+        recordRecentPaletteEntry({ kind: 'account', id: acc.id });
+        onClose();
+        showToast({
+          kind: 'success',
+          message: `已记录「${acc.brand} · ${normalizePlatformName(acc.platform)}」今日粉丝 ${previewCount.toLocaleString('zh-CN')}`,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(msg);
+        showToast({ kind: 'error', message: `记粉失败：${msg}` });
+      } finally {
+        setBusyMessage(null);
+      }
+    },
+    [todayDay, refreshSnapshot, onClose, showToast],
+  );
+
+  const handleQuickCreateSchedule = useCallback(
+    async (title: string, scheduledDay: string) => {
+      const enabledAccounts = accounts.filter((a) => a.enabled);
+      const defaultBrand = enabledAccounts[0]?.brand || accounts[0]?.brand || '默认频道';
+      const defaultPlat = enabledAccounts[0]
+        ? normalizePlatformName(enabledAccounts[0].platform)
+        : 'B站';
+      setBusyMessage(`正在创建排期「${title}」…`);
+      setErrorMessage(null);
+      try {
+        await createPublishSchedule({
+          title,
+          brand: defaultBrand,
+          platforms: [defaultPlat],
+          scheduledDay,
+          status: '待写稿',
+        });
+        await refreshSnapshot();
+        onClose();
+        showToast({
+          kind: 'success',
+          message: `已排期 ${scheduledDay}：「${title}」`,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(msg);
+        showToast({ kind: 'error', message: `创建排期失败：${msg}` });
+      } finally {
+        setBusyMessage(null);
+      }
+    },
+    [accounts, refreshSnapshot, onClose, showToast],
+  );
+
+  const handleOpenPrefilledScheduleModal = useCallback(
+    (title: string, scheduledDay: string) => {
+      const enabledAccounts = accounts.filter((a) => a.enabled);
+      const defaultBrand = enabledAccounts[0]?.brand || accounts[0]?.brand;
+      const defaultPlat = enabledAccounts[0]
+        ? normalizePlatformName(enabledAccounts[0].platform)
+        : 'B站';
+      setSchedulePrefill({
+        title,
+        brand: defaultBrand,
+        platforms: [defaultPlat],
+        notes: '',
+        benchmarkVideoId: null,
+        scheduledDay,
+      });
+      onClose();
+      navigateTo({ tab: 'schedule' });
+    },
+    [accounts, setSchedulePrefill, onClose, navigateTo],
+  );
+
+  const handleOpenShareCard = useCallback(() => {
+    onClose();
+    navigateTo({ tab: 'today', openShareCard: true });
+  }, [onClose, navigateTo]);
 
   const handleQuickAddBenchmarkUrl = useCallback(
     async (rawUrl: string) => {
@@ -119,19 +251,182 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
   );
 
   const items = useMemo<PaletteItem[]>(() => {
+    if (!open) return [];
     const q = trimmedQuery.toLowerCase();
     const list: PaletteItem[] = [];
 
-    if (looksLikeUrl) {
+    // 1. Parameterized inline commands (记粉 / jf, 排期 / pq, 战报 / 分享)
+    if (parsedCommand) {
+      if (parsedCommand.kind === 'openShareCard') {
+        list.push({
+          id: 'cmd-open-share-card',
+          group: '参数化指令',
+          title: '打开今日创作者增长战报',
+          subtitle: '支持复制文字、复制图片与导出 2x 高清 PNG',
+          shortcut: '↵',
+          navTab: 'today',
+          onSelect: handleOpenShareCard,
+        });
+      } else if (parsedCommand.kind === 'recordFollowers') {
+        if (parsedCommand.incompleteHint) {
+          list.push({
+            id: 'cmd-jf-hint',
+            group: '参数化指令 · 记粉',
+            title: parsedCommand.incompleteHint,
+            subtitle:
+              parsedCommand.candidates.length > 0
+                ? `匹配到 ${parsedCommand.candidates.length} 个启用账号`
+                : '例：记粉 B站 1.28万  或  jf 小红书 8520',
+            navTab: 'accounts',
+            onSelect: () => {
+              inputRef.current?.focus();
+            },
+          });
+        } else if (parsedCommand.previewCount !== null) {
+          // Multi-account disambiguation: ALWAYS list every matching account, never silently write the first
+          const multi = parsedCommand.candidates.length > 1;
+          for (const acc of parsedCommand.candidates) {
+            const plat = normalizePlatformName(acc.platform);
+            list.push({
+              id: `cmd-jf-${acc.id}`,
+              group: multi
+                ? `参数化指令 · 请选择要记粉的账号 (${parsedCommand.candidates.length})`
+                : '参数化指令 · 极速记粉',
+              title: `记录今日粉丝快照：${acc.brand} · ${plat}（${acc.displayName || plat}）→ ${parsedCommand.previewCount.toLocaleString('zh-CN')}`,
+              subtitle: `日期 ${todayDay} · 原始输入「${parsedCommand.followersRaw}」`,
+              shortcut: '↵',
+              platform: plat,
+              onSelect: () =>
+                handleRecordFollowersCommand(
+                  acc,
+                  parsedCommand.followersRaw,
+                  parsedCommand.previewCount!,
+                ),
+            });
+          }
+        }
+        return list;
+      } else if (parsedCommand.kind === 'createSchedule') {
+        if (parsedCommand.incompleteHint) {
+          list.push({
+            id: 'cmd-pq-hint',
+            group: '参数化指令 · 排期',
+            title: parsedCommand.incompleteHint,
+            subtitle: `默认日期：${parsedCommand.dayLabel}`,
+            navTab: 'schedule',
+            onSelect: () => {
+              inputRef.current?.focus();
+            },
+          });
+        } else {
+          list.push({
+            id: 'cmd-pq-direct',
+            group: '参数化指令 · 极速排期',
+            title: `创建排期（${parsedCommand.dayLabel}）：「${parsedCommand.title}」`,
+            subtitle: '↵ 直接创建待写稿排期 · ⌘↵ 打开排期弹窗补充多平台',
+            shortcut: '↵',
+            navTab: 'schedule',
+            onSelect: () =>
+              handleQuickCreateSchedule(parsedCommand.title, parsedCommand.scheduledDay),
+            onAltSelect: () =>
+              handleOpenPrefilledScheduleModal(
+                parsedCommand.title,
+                parsedCommand.scheduledDay,
+              ),
+          });
+          list.push({
+            id: 'cmd-pq-modal',
+            group: '参数化指令 · 极速排期',
+            title: `打开排期弹窗补充多平台：「${parsedCommand.title}」`,
+            subtitle: `预填日期 ${parsedCommand.dayLabel}`,
+            shortcut: '⌘↵',
+            navTab: 'schedule',
+            onSelect: () =>
+              handleOpenPrefilledScheduleModal(
+                parsedCommand.title,
+                parsedCommand.scheduledDay,
+              ),
+          });
+        }
+        return list;
+      }
+    }
+
+    if (extractedUrl) {
       list.push({
         id: 'quick-add-url',
         group: '链接直投',
         title: '解析链接并加入对标拉片台',
-        subtitle: trimmedQuery,
+        subtitle: extractedUrl,
         shortcut: '↵',
         navTab: 'benchmarks',
-        onSelect: () => handleQuickAddBenchmarkUrl(trimmedQuery),
+        onSelect: () => handleQuickAddBenchmarkUrl(extractedUrl),
       });
+    }
+
+    // Validated Recent Items LRU on empty query (skips deleted/stale entries)
+    if (!q && recentEntries.length > 0) {
+      for (const entry of recentEntries) {
+        if (entry.kind === 'work') {
+          const w = works.find((item) => `${item.accountId}::${item.id}` === entry.id || item.id === entry.id);
+          if (!w) continue;
+          list.push({
+            id: `recent-work-${w.accountId}-${w.id}`,
+            group: '最近正在处理',
+            title: w.title,
+            subtitle: `复盘 · ${w.platform} · ${w.accountName}`,
+            platform: w.platform,
+            onSelect: () => {
+              recordRecentPaletteEntry({ kind: 'work', id: `${w.accountId}::${w.id}` });
+              onClose();
+              navigateTo({
+                tab: 'review',
+                selectedAccountId: w.accountId,
+                selectedWorkId: w.id,
+              });
+            },
+          });
+        } else if (entry.kind === 'benchmark') {
+          const v = benchmarkVideos.find((item) => item.id === entry.id);
+          if (!v) continue;
+          const plat = normalizePlatformName(v.platform);
+          list.push({
+            id: `recent-bench-${v.id}`,
+            group: '最近正在处理',
+            title: fallbackBenchmarkTitle(v),
+            subtitle: `拉片 · ${plat}${v.author ? ` · ${v.author}` : ''}`,
+            platform: plat,
+            onSelect: () => {
+              recordRecentPaletteEntry({ kind: 'benchmark', id: v.id });
+              onClose();
+              navigateTo({
+                tab: 'benchmarks',
+                selectedBenchmarkVideoId: v.id,
+              });
+            },
+          });
+        } else if (entry.kind === 'account') {
+          const acc = accounts.find((item) => item.id === entry.id);
+          if (!acc) continue;
+          const plat = normalizePlatformName(acc.platform);
+          list.push({
+            id: `recent-acc-${acc.id}`,
+            group: '最近正在处理',
+            title: `${acc.brand} · ${acc.displayName || plat}`,
+            subtitle: `账号 · ${plat}`,
+            platform: plat,
+            onSelect: () => {
+              recordRecentPaletteEntry({ kind: 'account', id: acc.id });
+              onClose();
+              navigateTo({
+                tab: 'accounts',
+                selectedBrand: acc.brand,
+                selectedAccountId: acc.id,
+              });
+            },
+          });
+        }
+      }
     }
 
     const coreActions: PaletteItem[] = [
@@ -244,6 +539,14 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         },
       },
       {
+        id: 'act-share-card',
+        group: '快捷操作',
+        title: '打开今日创作者增长战报',
+        subtitle: '生成 Bento 战报卡，支持复制文字/图片与导出 PNG',
+        navTab: 'today',
+        onSelect: handleOpenShareCard,
+      },
+      {
         id: 'act-wizard',
         group: '快捷操作',
         title: '打开密钥连接引导向导',
@@ -260,11 +563,13 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
       return fields.some((f) => f && f.toLowerCase().includes(q));
     };
 
-    // Match accounts
-    const matchedAccounts = accounts
-      .filter((acc) => matchesQuery(acc.brand, acc.platform, acc.displayName))
-      .slice(0, q ? 8 : 4);
-    for (const acc of matchedAccounts) {
+    // Match accounts (short-circuit once limit is reached)
+    const accLimit = q ? 8 : 4;
+    let accAdded = 0;
+    for (const acc of accounts) {
+      if (accAdded >= accLimit) break;
+      if (!matchesQuery(acc.brand, acc.platform, acc.displayName)) continue;
+      accAdded += 1;
       const plat = normalizePlatformName(acc.platform);
       list.push({
         id: `acc-${acc.id}`,
@@ -273,6 +578,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         subtitle: plat,
         platform: plat,
         onSelect: () => {
+          recordRecentPaletteEntry({ kind: 'account', id: acc.id });
           onClose();
           navigateTo({
             tab: 'accounts',
@@ -283,11 +589,13 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
       });
     }
 
-    // Match published works
-    const matchedWorks = works
-      .filter((w) => matchesQuery(w.title, w.platform, w.accountName, w.brand))
-      .slice(0, q ? 10 : 5);
-    for (const w of matchedWorks) {
+    // Match published works (short-circuit once limit is reached instead of scanning all N works)
+    const workLimit = q ? 10 : 5;
+    let workAdded = 0;
+    for (const w of works) {
+      if (workAdded >= workLimit) break;
+      if (!matchesQuery(w.title, w.platform, w.accountName, w.brand)) continue;
+      workAdded += 1;
       list.push({
         id: `work-${w.accountId}-${w.id}`,
         group: '作品复盘',
@@ -302,6 +610,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
           .join(' · '),
         platform: w.platform,
         onSelect: () => {
+          recordRecentPaletteEntry({ kind: 'work', id: `${w.accountId}::${w.id}` });
           onClose();
           navigateTo({
             tab: 'review',
@@ -312,13 +621,13 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
       });
     }
 
-    // Match benchmark videos
-    const matchedBenchmarks = benchmarkVideos
-      .filter((v) =>
-        matchesQuery(fallbackBenchmarkTitle(v), v.author, v.platform, v.notes),
-      )
-      .slice(0, q ? 8 : 3);
-    for (const v of matchedBenchmarks) {
+    // Match benchmark videos (short-circuit once limit is reached)
+    const benchLimit = q ? 8 : 3;
+    let benchAdded = 0;
+    for (const v of benchmarkVideos) {
+      if (benchAdded >= benchLimit) break;
+      if (!matchesQuery(fallbackBenchmarkTitle(v), v.author, v.platform, v.notes)) continue;
+      benchAdded += 1;
       const plat = normalizePlatformName(v.platform);
       list.push({
         id: `bench-${v.id}`,
@@ -327,11 +636,46 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
         subtitle: [plat, v.author].filter(Boolean).join(' · '),
         platform: plat,
         onSelect: () => {
+          recordRecentPaletteEntry({ kind: 'benchmark', id: v.id });
           onClose();
           navigateTo({
             tab: 'benchmarks',
             selectedBenchmarkVideoId: v.id,
           });
+        },
+      });
+    }
+
+    for (const hit of corpusHits) {
+      const plat = hit.platform ? normalizePlatformName(hit.platform) : undefined;
+      const shortcutText =
+        typeof hit.timestampSec === 'number' && Number.isFinite(hit.timestampSec)
+          ? `${String(Math.floor(hit.timestampSec / 60)).padStart(2, '0')}:${String(Math.floor(hit.timestampSec % 60)).padStart(2, '0')}`
+          : undefined;
+      list.push({
+        id: hit.id,
+        group: '全库金句 / 评论 / 笔记命中',
+        title: `${hit.title} · ${hit.snippet}`,
+        subtitle: hit.subtitle,
+        shortcut: shortcutText,
+        platform: plat,
+        navTab: hit.targetTab === 'benchmarks' ? 'benchmarks' : 'review',
+        onSelect: () => {
+          onClose();
+          if (hit.targetTab === 'benchmarks' && hit.benchmarkVideoId) {
+            navigateTo({
+              tab: 'benchmarks',
+              selectedBenchmarkVideoId: hit.benchmarkVideoId,
+              selectedBenchmarkTimestampSec: hit.timestampSec ?? null,
+            });
+          } else {
+            navigateTo({
+              tab: 'review',
+              selectedAccountId: hit.accountId ?? undefined,
+              selectedWorkId: hit.workId ?? undefined,
+              reviewFocusSection: hit.focusSection === 'comments' ? 'comments' : null,
+            });
+          }
         },
       });
     }
@@ -346,12 +690,21 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
   }, [
     accounts,
     benchmarkVideos,
+    corpusHits,
+    extractedUrl,
+    handleOpenPrefilledScheduleModal,
+    handleOpenShareCard,
     handleQuickAddBenchmarkUrl,
-    looksLikeUrl,
+    handleQuickCreateSchedule,
+    handleRecordFollowersCommand,
     navigateTo,
     onClose,
+    open,
     openSetupWizard,
+    parsedCommand,
     preferences.themeOverride,
+    recentEntries,
+    todayDay,
     trimmedQuery,
     updatePreferences,
     works,
@@ -383,7 +736,11 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
       e.preventDefault();
       const picked = items[activeIndex];
       if (picked && !busyMessage) {
-        void picked.onSelect();
+        if ((e.metaKey || e.ctrlKey) && picked.onAltSelect) {
+          void picked.onAltSelect();
+        } else {
+          void picked.onSelect();
+        }
       }
     } else if (e.key === 'Escape') {
       e.preventDefault();
@@ -441,7 +798,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
           ref={inputRef}
           type="text"
           className="sketch-palette-input"
-          placeholder="搜索作品、账号、页面，或直接粘贴视频链接加入拉片库…"
+          placeholder="搜索作品/账号，粘贴视频链接，或输入「记粉 B站 1.28万」「排期 明天 选题」…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           aria-label="命令面板搜索"
@@ -475,7 +832,13 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
           </div>
         ) : (
           grouped.map(([groupName, entries]) => (
-            <div key={groupName} className="sketch-palette-group">
+            <div
+              key={groupName}
+              className="sketch-palette-group"
+              data-testid={
+                groupName === '全库金句 / 评论 / 笔记命中' ? 'cmdk-corpus-group' : undefined
+              }
+            >
               <div className="sketch-palette-group-title">{groupName}</div>
               {entries.map(({ item, flatIndex }) => {
                 const selected = flatIndex === activeIndex;
@@ -517,7 +880,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
       </div>
 
       <div className="sketch-palette-footer">
-        <span>↑↓ 选择 · ↵ 执行 · 粘贴抖音/B站/小红书/YouTube 链接直达拉片</span>
+        <span>↑↓ 选择 · ↵ 执行 · 支持「记粉 / jf」「排期 / pq」「战报」与链接直投</span>
         <span className="tabular-nums">{formatPrimaryShortcut('K')}</span>
       </div>
     </dialog>

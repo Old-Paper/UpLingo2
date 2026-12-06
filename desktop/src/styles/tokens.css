@@ -2,22 +2,24 @@
 :root[data-theme='light'] {
   color-scheme: light;
 
-  /* Surface & Ink Tokens (Apple HIG Restrained Editorial Paper) */
-  --sketch-paper: #fbfbfc;
-  --sketch-sidebar-paper: #f3f3f6;
+  /* Surface & Ink Tokens (Warm Editorial Paper 4-Level Hierarchy) */
+  --sketch-paper: #f7f7f9;
+  --sketch-sidebar-paper: #efeff3;
   --sketch-card-paper: #ffffff;
-  --sketch-subtle-paper: #f2f2f5;
-  --sketch-vibrancy-bg: rgba(255, 255, 255, 0.88);
+  --sketch-subtle-paper: rgba(24, 24, 28, 0.038);
+  --sketch-vibrancy-bg: rgba(255, 255, 255, 0.94);
+  --sketch-palette-bg: color-mix(in srgb, var(--sketch-card-paper) 96%, transparent);
+  --sketch-selection-bg: rgba(26, 26, 30, 0.07);
   --sketch-surface-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
   --sketch-ink: #1a1a1e;
   --sketch-ink-muted: #64646d;
-  --sketch-ink-border: rgba(26, 26, 30, 0.095);
+  --sketch-ink-border: rgba(24, 24, 28, 0.08);
   --sketch-ink-strong-border: rgba(26, 26, 30, 0.24);
   --sketch-ink-faint: rgba(26, 26, 30, 0.06);
   --sketch-ink-shadow: rgba(20, 20, 26, 0.07);
   --sketch-ink-wash: rgba(26, 26, 30, 0.045);
   --sketch-ink-strong-wash: rgba(26, 26, 30, 0.085);
-  --sketch-primary-fill: #1a1a1e;
+  --sketch-primary-fill: #298ffa;
   --sketch-primary-text: #ffffff;
   --sketch-hatch-stroke: rgba(26, 26, 30, 0.025);
   --sketch-grid-line: transparent;
@@ -33,29 +35,32 @@
   --accent-accounts: #2f74e0;
   --accent-benchmarks: #df4370;
   --accent-settings: #298ffa;
-  --sketch-positive-green: #15662b;
-  --sketch-negative-red: #a80012;
-  --sketch-warning-amber: #9a4d00;
+  --sketch-positive-green: #16794b;
+  --sketch-negative-red: #d93829;
+  --sketch-warning-amber: #b85c00;
+  --delta-rise: #d93829;
+  --delta-fall: #16794b;
+  --status-warn: #b85c00;
   --sketch-scrollbar-thumb: rgba(26, 26, 29, 0.34);
   --sketch-scrollbar-track: #f4f4f2;
 
   /* Default Delta Scheme: red-up / green-down */
-  --sketch-delta-up: var(--sketch-negative-red);
-  --sketch-delta-down: var(--sketch-positive-green);
+  --sketch-delta-up: var(--delta-rise);
+  --sketch-delta-down: var(--delta-fall);
 
-  /* Platform Chart Colors (Light - zero collision with body ink) */
-  --sketch-platform-bilibili: #298ff5;
-  --sketch-platform-xhs: #ff4d5e;
-  --sketch-platform-douyin: #3b5bdb;
-  --sketch-platform-wechat: #e08200;
+  /* Platform Chart Colors (Light - matches official brand hues) */
+  --sketch-platform-bilibili: #00aeec;
+  --sketch-platform-xhs: #ff2442;
+  --sketch-platform-douyin: #161823;
+  --sketch-platform-wechat: #fa9d3b;
   --sketch-platform-youtube: #e03131;
   --sketch-platform-x: #5856d6;
   --sketch-platform-instagram: #af52de;
-  --sketch-platform-tiktok: #0ca678;
+  --sketch-platform-tiktok: #00b8c4;
 
   /* Typography */
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
-    'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+    'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif;
   --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 
   --text-overview-title: 26px;
@@ -125,25 +130,27 @@
   :root:not([data-theme='light']) {
     color-scheme: dark;
 
-    --sketch-paper: #141417;
-    --sketch-sidebar-paper: #18181c;
-    --sketch-card-paper: #1c1c21;
-    --sketch-subtle-paper: #232329;
-    --sketch-vibrancy-bg: rgba(28, 28, 34, 0.86);
-    --sketch-surface-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.065);
+    --sketch-paper: #121215;
+    --sketch-sidebar-paper: #16161a;
+    --sketch-card-paper: #1b1b20;
+    --sketch-subtle-paper: #222229;
+    --sketch-vibrancy-bg: rgba(27, 27, 32, 0.92);
+    --sketch-palette-bg: color-mix(in srgb, var(--sketch-card-paper) 95%, transparent);
+    --sketch-selection-bg: rgba(255, 255, 255, 0.09);
+    --sketch-surface-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.07);
     --sketch-ink: #f2f2f5;
     --sketch-ink-muted: #9e9ea8;
-    --sketch-ink-border: rgba(255, 255, 255, 0.095);
-    --sketch-ink-strong-border: rgba(255, 255, 255, 0.25);
-    --sketch-ink-faint: rgba(255, 255, 255, 0.065);
+    --sketch-ink-border: rgba(255, 255, 255, 0.065);
+    --sketch-ink-strong-border: rgba(255, 255, 255, 0.22);
+    --sketch-ink-faint: rgba(255, 255, 255, 0.055);
     --sketch-ink-shadow: rgba(0, 0, 0, 0.44);
     --sketch-ink-wash: rgba(255, 255, 255, 0.055);
     --sketch-ink-strong-wash: rgba(255, 255, 255, 0.105);
-    --sketch-primary-fill: #f2f2f5;
-    --sketch-primary-text: #141417;
+    --sketch-primary-fill: #298ffa;
+    --sketch-primary-text: #ffffff;
     --sketch-hatch-stroke: rgba(255, 255, 255, 0.03);
     --sketch-grid-line: transparent;
-    --sketch-backdrop-dot: rgba(235, 235, 230, 0.065);
+    --sketch-backdrop-dot: transparent;
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
     --shadow-toast: 0 16px 40px rgba(0, 0, 0, 0.52), 0 3px 10px rgba(0, 0, 0, 0.28);
     --shadow-popover: 0 20px 48px rgba(0, 0, 0, 0.54), 0 3px 10px rgba(0, 0, 0, 0.30);
@@ -159,17 +166,20 @@
     --accent-accounts: #5aa3ff;
     --accent-benchmarks: #ff6b8a;
     --accent-settings: #4db8ff;
-    --sketch-positive-green: #30d158;
-    --sketch-negative-red: #ff7a73;
+    --sketch-positive-green: #32d583;
+    --sketch-negative-red: #ff695c;
     --sketch-warning-amber: #ff9f0a;
+    --delta-rise: #ff695c;
+    --delta-fall: #32d583;
+    --status-warn: #ff9f0a;
     --sketch-scrollbar-thumb: rgba(241, 240, 235, 0.34);
     --sketch-scrollbar-track: #1d1d22;
 
-    /* Platform Chart Colors (Dark - high contrast, distinct from white ink) */
-    --sketch-platform-bilibili: #4db8ff;
-    --sketch-platform-xhs: #ff6b7a;
-    --sketch-platform-douyin: #748ffc;
-    --sketch-platform-wechat: #ffb340;
+    /* Platform Chart Colors (Dark - high contrast, official brand hues) */
+    --sketch-platform-bilibili: #00aeec;
+    --sketch-platform-xhs: #ff5c72;
+    --sketch-platform-douyin: #f0f0f5;
+    --sketch-platform-wechat: #fa9d3b;
     --sketch-platform-youtube: #ff453a;
     --sketch-platform-x: #9775fa;
     --sketch-platform-instagram: #da77f2;
@@ -181,25 +191,27 @@
 :root:not([data-theme])[data-system-theme='dark'] {
   color-scheme: dark;
 
-  --sketch-paper: #141417;
-  --sketch-sidebar-paper: #18181c;
-  --sketch-card-paper: #1c1c21;
-  --sketch-subtle-paper: #232329;
-  --sketch-vibrancy-bg: rgba(28, 28, 34, 0.86);
-  --sketch-surface-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.065);
+  --sketch-paper: #121215;
+  --sketch-sidebar-paper: #16161a;
+  --sketch-card-paper: #1b1b20;
+  --sketch-subtle-paper: #222229;
+  --sketch-vibrancy-bg: rgba(27, 27, 32, 0.92);
+  --sketch-palette-bg: color-mix(in srgb, var(--sketch-card-paper) 95%, transparent);
+  --sketch-selection-bg: rgba(255, 255, 255, 0.09);
+  --sketch-surface-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.07);
   --sketch-ink: #f2f2f5;
   --sketch-ink-muted: #9e9ea8;
-  --sketch-ink-border: rgba(255, 255, 255, 0.095);
-  --sketch-ink-strong-border: rgba(255, 255, 255, 0.25);
-  --sketch-ink-faint: rgba(255, 255, 255, 0.065);
+  --sketch-ink-border: rgba(255, 255, 255, 0.065);
+  --sketch-ink-strong-border: rgba(255, 255, 255, 0.22);
+  --sketch-ink-faint: rgba(255, 255, 255, 0.055);
   --sketch-ink-shadow: rgba(0, 0, 0, 0.44);
   --sketch-ink-wash: rgba(255, 255, 255, 0.055);
   --sketch-ink-strong-wash: rgba(255, 255, 255, 0.105);
-  --sketch-primary-fill: #f2f2f5;
-  --sketch-primary-text: #141417;
+  --sketch-primary-fill: #298ffa;
+  --sketch-primary-text: #ffffff;
   --sketch-hatch-stroke: rgba(255, 255, 255, 0.03);
   --sketch-grid-line: transparent;
-  --sketch-backdrop-dot: rgba(235, 235, 230, 0.065);
+  --sketch-backdrop-dot: transparent;
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
   --shadow-toast: 0 16px 40px rgba(0, 0, 0, 0.52), 0 3px 10px rgba(0, 0, 0, 0.28);
   --shadow-popover: 0 20px 48px rgba(0, 0, 0, 0.54), 0 3px 10px rgba(0, 0, 0, 0.30);
@@ -215,16 +227,19 @@
   --accent-accounts: #5aa3ff;
   --accent-benchmarks: #ff6b8a;
   --accent-settings: #4db8ff;
-  --sketch-positive-green: #30d158;
-  --sketch-negative-red: #ff7a73;
+  --sketch-positive-green: #32d583;
+  --sketch-negative-red: #ff695c;
   --sketch-warning-amber: #ff9f0a;
+  --delta-rise: #ff695c;
+  --delta-fall: #32d583;
+  --status-warn: #ff9f0a;
   --sketch-scrollbar-thumb: rgba(241, 240, 235, 0.34);
   --sketch-scrollbar-track: #1d1d22;
 
-  --sketch-platform-bilibili: #4db8ff;
-  --sketch-platform-xhs: #ff6b7a;
-  --sketch-platform-douyin: #748ffc;
-  --sketch-platform-wechat: #ffb340;
+  --sketch-platform-bilibili: #00aeec;
+  --sketch-platform-xhs: #ff5c72;
+  --sketch-platform-douyin: #f0f0f5;
+  --sketch-platform-wechat: #fa9d3b;
   --sketch-platform-youtube: #ff453a;
   --sketch-platform-x: #9775fa;
   --sketch-platform-instagram: #da77f2;
@@ -239,21 +254,23 @@
 :root:not([data-theme])[data-system-theme='light'] {
   color-scheme: light;
 
-  --sketch-paper: #fbfbfc;
-  --sketch-sidebar-paper: #f3f3f6;
+  --sketch-paper: #f7f7f9;
+  --sketch-sidebar-paper: #efeff3;
   --sketch-card-paper: #ffffff;
-  --sketch-subtle-paper: #f2f2f5;
-  --sketch-vibrancy-bg: rgba(255, 255, 255, 0.88);
+  --sketch-subtle-paper: rgba(24, 24, 28, 0.038);
+  --sketch-vibrancy-bg: rgba(255, 255, 255, 0.94);
+  --sketch-palette-bg: color-mix(in srgb, var(--sketch-card-paper) 96%, transparent);
+  --sketch-selection-bg: rgba(26, 26, 30, 0.07);
   --sketch-surface-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
   --sketch-ink: #1a1a1e;
   --sketch-ink-muted: #64646d;
-  --sketch-ink-border: rgba(26, 26, 30, 0.095);
+  --sketch-ink-border: rgba(24, 24, 28, 0.08);
   --sketch-ink-strong-border: rgba(26, 26, 30, 0.24);
   --sketch-ink-faint: rgba(26, 26, 30, 0.06);
   --sketch-ink-shadow: rgba(20, 20, 26, 0.07);
   --sketch-ink-wash: rgba(26, 26, 30, 0.045);
   --sketch-ink-strong-wash: rgba(26, 26, 30, 0.085);
-  --sketch-primary-fill: #1a1a1e;
+  --sketch-primary-fill: #298ffa;
   --sketch-primary-text: #ffffff;
   --sketch-hatch-stroke: rgba(26, 26, 30, 0.025);
   --sketch-grid-line: transparent;
@@ -273,18 +290,21 @@
   --accent-accounts: #2f74e0;
   --accent-benchmarks: #df4370;
   --accent-settings: #298ffa;
-  --sketch-positive-green: #15662b;
-  --sketch-negative-red: #a80012;
-  --sketch-warning-amber: #9a4d00;
+  --sketch-positive-green: #16794b;
+  --sketch-negative-red: #d93829;
+  --sketch-warning-amber: #b85c00;
+  --delta-rise: #d93829;
+  --delta-fall: #16794b;
+  --status-warn: #b85c00;
   --sketch-scrollbar-thumb: rgba(26, 26, 29, 0.34);
   --sketch-scrollbar-track: #f4f4f2;
 
-  --sketch-platform-bilibili: #298ff5;
-  --sketch-platform-xhs: #ff4d5e;
-  --sketch-platform-douyin: #3b5bdb;
-  --sketch-platform-wechat: #e08200;
+  --sketch-platform-bilibili: #00aeec;
+  --sketch-platform-xhs: #ff2442;
+  --sketch-platform-douyin: #161823;
+  --sketch-platform-wechat: #fa9d3b;
   --sketch-platform-youtube: #e03131;
   --sketch-platform-x: #5856d6;
   --sketch-platform-instagram: #af52de;
-  --sketch-platform-tiktok: #0ca678;
+  --sketch-platform-tiktok: #00b8c4;
 }
