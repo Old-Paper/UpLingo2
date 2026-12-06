@@ -241,11 +241,17 @@ function escapeHTML(str) {
     .replaceAll("'", '&#39;');
 }
 
-function renderWidgetScript(fileName, baseUrl, token) {
+export function renderWidgetScript(fileName, baseUrl, token) {
   const filePath = path.join(SIDECAR_ROOT, 'widget', fileName);
+  // The replacement MUST be a function: a plain string replacement still expands the
+  // `$&`, `` $` ``, `$'` and `$$` patterns. A hand-edited widgetToken or publicUrl that
+  // contains a dollar sign would then be spliced into the generated Scriptable source
+  // as a fragment of the template itself, so the installed widget silently carried a
+  // mangled token and every request came back 401.
+  const literal = (value) => () => JSON.stringify(String(value));
   return fs.readFileSync(filePath, 'utf8')
-    .replaceAll("'__INCHWISE_URL__'", JSON.stringify(String(baseUrl)))
-    .replaceAll("'__WIDGET_TOKEN__'", JSON.stringify(String(token)));
+    .replaceAll("'__INCHWISE_URL__'", literal(baseUrl))
+    .replaceAll("'__WIDGET_TOKEN__'", literal(token));
 }
 
 function renderWidgetInstallHTML(loaderCode, baseUrl) {
