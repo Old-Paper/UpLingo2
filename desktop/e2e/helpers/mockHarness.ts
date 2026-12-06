@@ -62,6 +62,21 @@ export interface SeedSidecarConfig {
   doctorLines?: string[];
 }
 
+// The mock state is rebuilt from sessionStorage JSON, so it is typed as `any` and
+// `Array.isArray()` narrows to `any[]`; name the two tombstone queues explicitly so
+// their `.filter((item) => ...)` callbacks keep a real element type.
+interface DeletedBenchmarkAccountTombstone {
+  stateId: string;
+  account: BenchmarkAccountDto;
+  snapshots?: unknown;
+  works?: unknown;
+}
+
+interface DeletedBenchmarkVideoTombstone {
+  stateId: string;
+  video: BenchmarkVideoDto;
+}
+
 export interface MockBridgeSeed {
   monidKey?: string | null;
   tikhubKey?: string | null;
@@ -1045,16 +1060,8 @@ export async function installMockBridge(
           lastMessage: null as string | null,
         },
         lastDeletedTombstone: null,
-        deletedBenchmarkAccounts: [] as Array<{
-          stateId: string;
-          account: BenchmarkAccountDto;
-          snapshots?: unknown;
-          works?: unknown;
-        }>,
-        deletedBenchmarkVideos: [] as Array<{
-          stateId: string;
-          video: BenchmarkVideoDto;
-        }>,
+        deletedBenchmarkAccounts: [] as DeletedBenchmarkAccountTombstone[],
+        deletedBenchmarkVideos: [] as DeletedBenchmarkVideoTombstone[],
         backups: [{ fileName: 'state-2026-11-26-090000.json', sizeBytes: 4096 }],
         backupPayloads: {},
         trayVisible: true,
@@ -2146,7 +2153,7 @@ export async function installMockBridge(
               targetItem.updatedAt = now;
             } else if (input.create && typeof input.create === 'object') {
               const c = input.create as Record<string, unknown>;
-              createdId = `sched_${nextSeq()}`;
+              createdId = `sched-e2e-${st.idSeq++}`;
               targetItem = {
                 id: createdId,
                 title: String(c.title ?? '').trim(),
@@ -2265,7 +2272,9 @@ export async function installMockBridge(
             const id = String(args.id ?? '');
             const target = (st.benchmarkAccounts as BenchmarkAccountDto[]).find((b) => b.id === id);
             if (!target) return false;
-            const prevQueue = Array.isArray(st.deletedBenchmarkAccounts) ? st.deletedBenchmarkAccounts : [];
+            const prevQueue: DeletedBenchmarkAccountTombstone[] = Array.isArray(st.deletedBenchmarkAccounts)
+              ? st.deletedBenchmarkAccounts
+              : [];
             st.deletedBenchmarkAccounts = [
               ...prevQueue.filter((item) => item.account.id !== id),
               {
@@ -2284,7 +2293,9 @@ export async function installMockBridge(
             return true;
           }
           case 'undo_remove_benchmark_account': {
-            const queue = Array.isArray(st.deletedBenchmarkAccounts) ? st.deletedBenchmarkAccounts : [];
+            const queue: DeletedBenchmarkAccountTombstone[] = Array.isArray(st.deletedBenchmarkAccounts)
+              ? st.deletedBenchmarkAccounts
+              : [];
             if (queue.length === 0) {
               throw new Error('没有可撤销的对标博主移除操作。');
             }
@@ -2422,7 +2433,9 @@ export async function installMockBridge(
             const videoId = String(args.videoId ?? '');
             const target = (st.benchmarkVideos as BenchmarkVideoDto[]).find((v) => v.id === videoId);
             if (!target) return false;
-            const prevQueue = Array.isArray(st.deletedBenchmarkVideos) ? st.deletedBenchmarkVideos : [];
+            const prevQueue: DeletedBenchmarkVideoTombstone[] = Array.isArray(st.deletedBenchmarkVideos)
+              ? st.deletedBenchmarkVideos
+              : [];
             st.deletedBenchmarkVideos =
               args.deleteLocalFiles === false
                 ? [
@@ -2440,7 +2453,9 @@ export async function installMockBridge(
             return true;
           }
           case 'undo_delete_benchmark_video': {
-            const queue = Array.isArray(st.deletedBenchmarkVideos) ? st.deletedBenchmarkVideos : [];
+            const queue: DeletedBenchmarkVideoTombstone[] = Array.isArray(st.deletedBenchmarkVideos)
+              ? st.deletedBenchmarkVideos
+              : [];
             if (queue.length === 0) {
               throw new Error('没有可撤销的对标视频删除操作。');
             }
@@ -2464,7 +2479,9 @@ export async function installMockBridge(
             return tomb.video;
           }
           case 'finalize_benchmark_video_delete': {
-            const queue = Array.isArray(st.deletedBenchmarkVideos) ? st.deletedBenchmarkVideos : [];
+            const queue: DeletedBenchmarkVideoTombstone[] = Array.isArray(st.deletedBenchmarkVideos)
+              ? st.deletedBenchmarkVideos
+              : [];
             const requested = args.videoId ? String(args.videoId) : null;
             const target = requested
               ? [...queue].reverse().find((item) => item.video.id === requested)
