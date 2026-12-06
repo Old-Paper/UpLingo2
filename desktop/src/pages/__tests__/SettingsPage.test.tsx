@@ -38,7 +38,9 @@ describe('SettingsPage (FI-12c) comprehensive behavior', () => {
     render(<App />);
 
     expect(await screen.findByRole('heading', { level: 1, name: '设置' })).toBeInTheDocument();
-    expect(screen.getByTestId('scheduler-isolated-notice')).toBeInTheDocument();
+    // The heading commits with the page shell, but the scheduler card only renders
+    // once the workspace snapshot has loaded, so this must be awaited too.
+    expect(await screen.findByTestId('scheduler-isolated-notice')).toBeInTheDocument();
 
     fireEvent.change(screen.getByTestId('scheduler-time-input'), {
       target: { value: '10:30' },

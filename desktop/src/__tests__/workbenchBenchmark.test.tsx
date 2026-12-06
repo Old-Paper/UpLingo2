@@ -131,7 +131,14 @@ describe('FI-14c BenchmarkPage, BenchmarkAccountModal & Cross-Page Schedule Pref
     );
 
     // Speed 1.5× (via dropdown) & ±3s seek & ⌘T timecode insertion
-    fireEvent.click(screen.getByTestId('benchmark-speed-trigger'));
+    // The video stage can be remounted by a late state update, so a single click on a
+    // detached trigger would be a no-op. Retry until the popover really opens.
+    await waitFor(() => {
+      if (!screen.queryByTestId('benchmark-speed-1.5')) {
+        fireEvent.click(screen.getByTestId('benchmark-speed-trigger'));
+      }
+      expect(screen.getByTestId('benchmark-speed-1.5')).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByTestId('benchmark-speed-1.5'));
     expect(screen.getByTestId('benchmark-speed-trigger')).toHaveTextContent('1.5×');
     fireEvent.click(screen.getByTestId('benchmark-seek-forward'));
@@ -1262,8 +1269,14 @@ describe('FI-14c BenchmarkPage, BenchmarkAccountModal & Cross-Page Schedule Pref
     expect(afterVideoUndo.find((v) => v.id === 'bv-seq-2')?.playbackUrl).toBe('blob:http://localhost/seq-2.mp4');
 
     // 2. Remove benchmark blogger -> Cmd+Z restores original ID, snapshots, and works cache
-    fireEvent.click(screen.getByTestId('benchmark-tab-bloggers'));
-    expect(await screen.findByTestId('benchmark-blogger-detail')).toBeInTheDocument();
+    // Retry the tab switch: a late state update can replace the page and turn the
+    // first click on a detached tab button into a silent no-op.
+    await waitFor(() => {
+      if (!screen.queryByTestId('benchmark-blogger-detail')) {
+        fireEvent.click(screen.getByTestId('benchmark-tab-bloggers'));
+      }
+      expect(screen.getByTestId('benchmark-blogger-detail')).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByTestId('blogger-remove-btn'));
     fireEvent.click(await screen.findByTestId('blogger-confirm-remove-btn'));
     await waitFor(() => {
