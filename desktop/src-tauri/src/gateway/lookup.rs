@@ -51,6 +51,9 @@ pub struct EndpointResponse {
     pub upstream_code: Option<i64>,
     pub outer_message: Option<String>,
     pub inner_message: Option<String>,
+    /// 网关自己在错误体里给的 request_id（TikHub 的 `detail.request_id`）。客服排查要靠它，
+    /// 所以即使我们把文案换成中文提示，也要把它保留下来。
+    pub request_id: Option<String>,
     pub payload: Option<Value>,
 }
 
@@ -528,10 +531,11 @@ where
         let mut secrets = invoker.secret_terms();
         secrets.push(input.to_string());
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-        let detail = msgs
+        let raw_detail = msgs
             .first()
             .map(|m| redact_sensitive(m, &secret_refs))
             .unwrap_or_else(|| format!("HTTP {}", resp.http_status));
+        let detail = friendly_upstream_failure(&resp, &raw_detail);
         return Err(match resp.http_status {
             401 | 403 => GatewayError::AuthFailed {
                 gateway: source,
@@ -624,6 +628,37 @@ where
         });
     }
     Ok(result)
+}
+
+/// 上游（TikHub / Monid）在某些抓取节点挂掉时会回一个 400，body 里是
+/// `Request failed. Please retry. ...` 这种英文模板。直接把原文丢给用户既看不懂，
+/// 也让人以为是自己填错了参数，所以统一换成中文提示，并保留 `request_id` 供客服排查。
+fn is_retryable_upstream_text(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    lowered.contains("request failed. please retry") || text.contains("请求失败，请重试")
+}
+
+fn friendly_upstream_failure(resp: &EndpointResponse, raw_detail: &str) -> String {
+    // 信封里 `message_zh` 的优先级高于英文 `message`，所以不能只看最终选中的那条文案，
+    // 要把上游给的每条消息都过一遍。
+    let retryable = resp.http_status == 400
+        && (is_retryable_upstream_text(raw_detail)
+            || resp
+                .outer_message
+                .as_deref()
+                .is_some_and(is_retryable_upstream_text)
+            || resp
+                .inner_message
+                .as_deref()
+                .is_some_and(is_retryable_upstream_text));
+    if !retryable {
+        return raw_detail.to_string();
+    }
+    let base = "上游抓取节点临时失败（上游建议重试），请稍后单独重试该账号，或点顶部「用登录账号拉取」通过本地浏览器采集";
+    match resp.request_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        Some(id) => format!("{base}（request_id: {id}）"),
+        None => base.to_string(),
+    }
 }
 
 async fn invoke_data_payload(
@@ -1998,12 +2033,40 @@ pub type EnvelopeFields = (
     Option<i64>,
     Option<String>,
     Option<String>,
+    Option<String>,
     Option<Value>,
 );
 
+/// 从网关错误信封里取 `request_id`（TikHub 放在 `detail.request_id`，也有平铺在顶层的）。
+pub fn extract_request_id(envelope: &Value) -> Option<String> {
+    fn walk(value: &Value, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        let object = value.as_object()?;
+        for key in ["request_id", "requestId"] {
+            if let Some(id) = object
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(id.to_string());
+            }
+        }
+        for key in ["detail", "error"] {
+            if let Some(found) = object.get(key).and_then(|v| walk(v, depth + 1)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(envelope, 0)
+}
+
 pub fn extract_envelope_fields(envelope: &Value, is_homepage_resolve: bool) -> EnvelopeFields {
     let Some(obj) = envelope.as_object() else {
-        return (None, None, None, None, None);
+        return (None, None, None, None, None, None);
     };
     let detail = obj
         .get("detail")
@@ -2033,12 +2096,14 @@ pub fn extract_envelope_fields(envelope: &Value, is_homepage_resolve: bool) -> E
     ];
     let outer_message = text(obj, &msg_keys).or_else(|| detail.and_then(|d| text(d, &msg_keys)));
     let inner_message = upstream_obj.and_then(|u| text(u, &msg_keys));
+    let request_id = extract_request_id(envelope);
     let _ = is_homepage_resolve;
     (
         envelope_code,
         upstream_code,
         outer_message,
         inner_message,
+        request_id,
         payload,
     )
 }

@@ -179,7 +179,7 @@ impl TikHubGateway {
             });
         };
 
-        let (envelope_code, upstream_code, outer_message, inner_message, payload) =
+        let (envelope_code, upstream_code, outer_message, inner_message, request_id, payload) =
             extract_envelope_fields(&envelope, req.is_homepage_resolve);
 
         Ok(EndpointResponse {
@@ -188,6 +188,7 @@ impl TikHubGateway {
             upstream_code,
             outer_message,
             inner_message,
+            request_id,
             payload,
         })
     }
