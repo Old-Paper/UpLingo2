@@ -1131,7 +1131,7 @@ impl WindowsJobPolicy {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn hub_command_is_interactive_login(args: &[String]) -> bool {
     WindowsJobPolicy::for_hub(args.first().map(String::as_str)) == WindowsJobPolicy::ChildOnly
 }

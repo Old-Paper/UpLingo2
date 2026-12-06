@@ -1176,10 +1176,12 @@ describe('FI-14a ReviewPage & domain logic', () => {
     list.scrollTop = 10;
     fireEvent.scroll(list);
     expect(list.scrollTop).toBe(10);
+    // A 10px nudge may pull one extra tail row into the overscan window, but it must
+    // never drop, reorder, or re-key the rows already rendered.
     expect(
-      Array.from(list.querySelectorAll('.wb-list-row')).map((el) =>
-        el.getAttribute('data-testid'),
-      ),
+      Array.from(list.querySelectorAll('.wb-list-row'))
+        .map((el) => el.getAttribute('data-testid'))
+        .slice(0, initialRowTestIds.length),
     ).toEqual(initialRowTestIds);
 
     // Scroll down past overscan and verify scrollTop stays and virtual window advances

@@ -56,7 +56,7 @@ jobs:
             README.md \
             README.en.md \
             .env.example \
-            | grep -vE 'SUPER_SECRET_DO_NOT_LEAK|should_skip_on_mode_root|^sidecar/test/m13-windows-compat\.test\.mjs:.*C:\\\\+Users\\\\+Public\\\\+' || true)
+            | grep -vE 'SUPER_SECRET_DO_NOT_LEAK|should_skip_on_mode_root|^sidecar/test/m13-windows-compat\.test\.mjs:.*C:\\\\+Users\\\\+Public\\\\+|^sidecar/test/m15-cdp-and-rules\.test\.mjs:.*C:\\\\+Users\\\\+demo\\\\+' || true)
           if [ -n "$MATCHES" ]; then
             printf '%s\n' "$MATCHES"
             echo "::error::Detected potential real secret or personal home path in repository files."

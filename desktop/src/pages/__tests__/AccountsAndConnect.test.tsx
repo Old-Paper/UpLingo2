@@ -595,7 +595,7 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
     expect(await screen.findByTestId('pending-count-badge')).toHaveTextContent('待确认 1 条');
     const pendingList = (await origInvoke('list_pending_snapshots')) as Array<{ snapshot: { id: string } }>;
     const pendingId = pendingList[0].snapshot.id;
-    const approveBtn = screen.getByTestId(`approve-pending-${pendingId}`);
+    const approveBtn = await screen.findByTestId(`approve-pending-${pendingId}`);
 
     fireEvent.click(approveBtn);
     fireEvent.click(approveBtn);
