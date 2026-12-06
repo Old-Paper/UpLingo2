@@ -17,123 +17,118 @@ UpLingo2 是 [Moyang1412/inchwise](https://github.com/Moyang1412/inchwise) 的�
 - 本仓库是 shallow clone（历史截至 `2a43bb9`）。需要更早的提交或完整历史时，先 `git fetch --unshallow upstream` 再操作。
 - 开始每次任务先读本指南。Windows 修复在原入口做最小修改，用 `// [FORK-FIX]:` 标注，更新指南并通过验证后作独立的语义化提交。未经用户要求，保持 `macos/` 原生实现。
 - Fork 自定义功能放在 `desktop/src/extensions/<feature-name>/` 和 `desktop/src-tauri/src/extensions/<feature-name>/`，在既有入口用 `// [FORK-EXT]:` 标注挂载点。新增或重构的代码文件最多 300 行。
-- 合并上游的取舍细节见下一节「上游合并规程」，那里的表格是唯一权威来源；本节不再重复。
+- 合并上游的取舍细节见下一节「上游合并规程」，那里的规则是唯一权威来源；本节不再重复。
 
 ## 上游合并规程
 
-用户请求「同步上游」时按下述步骤执行，不跳步、不合并到未验证的状态。
+用户说「同步上游」时按本节执行。
 
-### 步骤 1：先建备份分支
+### 唯一铁律
+
+**本地修改一个字都不能丢。** 上游分支专注 macOS，本分支专注让这些功能在 Windows 上跑起来。两边的改动是叠加关系，不是取舍关系——不存在「上游已经做了，所以删掉本地那份」这种操作。
+
+代码里所有本地修改都用 `// [FORK-FIX]:` 标注，当前基线共 **56 处，分布在 29 个文件**。这是本地改动的唯一权威清单，也是合并时的判据：
+
+```powershell
+git grep -o "\[FORK-FIX\]" -- "desktop/**" "sidecar/**" | Measure-Object | % Count
+git grep -l "\[FORK-FIX\]" -- "desktop/**" "sidecar/**" | Measure-Object | % Count
+```
+
+第一条输出 56（处数），第二条输出 29（文件数）。**合并完成后两个数字都不能减少**，少了就是丢修改，必须查清楚少在哪。
+
+（注意不要用 `Get-ChildItem` 递归统计：`desktop/src-tauri/target/` 下有两份 Sidecar 源码副本，会让数字虚高到 60。）
+
+### 流程
+
+```
+读懂上游这次更新了什么  →  判断哪些是 macOS 专属  →  在 Windows 上找落点复刻  →  验证
+```
+
+合并动作本身很轻，重头戏是理解与复刻。
+
+#### 第 1 步：先建可回滚分支
 
 ```powershell
 git fetch upstream --prune
+git rev-list --count main..upstream/main        # 为 0 就是没更新，直接报告并结束
 git switch -c sync/upstream-<YYYYMMDD> main
-git push -u origin sync/upstream-<YYYYMMDD>
 ```
 
-任何一步判断失误、验证失败，都可以 `git switch main` 后删除该分支退回原状。**没有可回滚分支时不要开始合并。**
+判断错了 `git switch main` 一行退回。**没有这条分支时不要开始动手。**
 
-### 步骤 2：评估范围
+#### 第 2 步：读懂上游做了什么
+
+这一步不要急着 merge，先读。
 
 ```powershell
-git log --oneline main..upstream/main
+git log --oneline --no-merges main..upstream/main
 git diff --stat main...upstream/main
 ```
 
-上游若未推进（`git rev-list --count main..upstream/main` 为 0），直接报告「无更新」并结束，不制造空提交。
+按功能分组读提交信息与 diff，用中文向用户复述：**这次更新加了什么功能、修了什么 bug、动了哪些模块。** 用户确认理解无误后再往下走。
 
-### 步骤 3：按取舍表解决冲突
+判断标准只有一条：**这个改动在 macOS 上成立，在 Windows 上会怎样？**
 
-在 `sync/upstream-<YYYYMMDD>` 分支上执行合并，**冲突一律在该分支内解决**：
+- 纯前端 / 纯 Rust 逻辑 / 数据模型 → 两端通用，直接跟上游
+- 依赖 AppKit、`objc2`、`NSWorkspace`、`.app` 包结构、`~/Library` 路径、`open` 命令、AppleScript、`sips`、`xcrun` → **macOS 专属，需要在 Windows 上复刻**
+- 依赖 Windows API 但上游只在 macOS 分支里调 → 通常上游已经有 Windows 桩，检查桩是不是空实现
+
+#### 第 3 步：合并并复刻
 
 ```powershell
 git merge --no-ff upstream/main
 ```
 
-下表按文件归类。**表内没有的文件走第 4 类默认规则。**
+冲突处理原则，按顺序判断：
 
-**第 1 类 · 必须保留 fork 实现**（上游同名文件一律不动，冲突时取 fork 版本）
+1. **冲突块里有 `[FORK-FIX]` 标注 → 保留本地那份，再把上游的新逻辑叠加上去。** 两边都要，不是二选一。
+2. **没有标注 → 以上游为准。** 上游重写了整块代码时，把本地修复按其原有意图在新代码里重新实现一遍，不要原样贴回旧实现。
+3. **上游新增了 macOS 专属功能 → 不要照搬。** 先在 Windows 上找对应落点：托盘对应任务栏通知区、`NSWorkspace` 对应 `ShellExecuteW`、`.app` 对应 NSIS 安装目录、`~/Library/Application Support` 对应 `%APPDATA%`。找不到落点或方案不明确时，停下来问用户，不要自己编一套。
+4. **上游的 Windows 桩是空的（比如 `#[cfg(windows)] { /* TODO */ }`）→ 这就是本次要补的地方。** 参考上游 macOS 实现的行为，用 Windows API 写出等价逻辑，加 `[FORK-FIX]` 标注。
 
-| 文件 | 保留理由 |
-| --- | --- |
-| [process_tree.rs](desktop/src-tauri/src/process_tree.rs) | Windows 控制台隐藏与 Job Object 回收的唯一执行体 |
-| [tray/win_popup.rs](desktop/src-tauri/src/tray/win_popup.rs) | 通知区图标坐标 + 显示器 DPI 定位 |
-| [tray/win_theme.rs](desktop/src-tauri/src/tray/win_theme.rs) | `AppsUseLightTheme` 实时切换与重复注册修复 |
-| [domain/shortcuts.ts](desktop/src/domain/shortcuts.ts) | 按平台显示 `Ctrl` / `⌘` |
-| [styles/desktopSystemTheme.ts](desktop/src/styles/desktopSystemTheme.ts) | 系统主题订阅 + 回读 |
-| [sidecar/src/login-window.mjs](sidecar/src/login-window.mjs) | 登录窗口租约与探活标记 |
-| [hooks/usePreloadableLazy.ts](desktop/src/hooks/usePreloadableLazy.ts) | 元素类型恒定的两级结构，避免重挂清空草稿 |
-| [tsconfig.e2e.json](desktop/tsconfig.e2e.json) | e2e 类型检查入口 |
-
-**第 2 类 · 冲突时两侧都保留，按「上游新增 + fork 平台适配」合并**
-
-| 文件 | 合并要点 |
-| --- | --- |
-| [sidecar/mod.rs](desktop/src-tauri/src/sidecar/mod.rs)、[commands/sidecar.rs](desktop/src-tauri/src/commands/sidecar.rs) | 进程启动走 `process_tree`，但对外保留上游 `terminate_active_hub_jobs_blocking` 的调用契约；上游 `WindowsJobGuard` / `HubJobRegistry` / `kill_child_tree` 不引入 |
-| [tray/mod.rs](desktop/src-tauri/src/tray/mod.rs) | 采用上游 `decide_main_close_action` 分支，退出统一走单个 `quit_application`：先 `process_tree::terminate_all_jobs` 再退出 |
-| [media/protocol.rs](desktop/src-tauri/src/media/protocol.rs)、[state/persistence.rs](desktop/src-tauri/src/state/persistence.rs)、[state/backups.rs](desktop/src-tauri/src/state/backups.rs)、[credentials/local_file.rs](desktop/src-tauri/src/credentials/local_file.rs) | 保留 fork 的单句柄读取与同目录暂存 + 重试；上游新增的字段/逻辑一并在其外层追加 |
-| [sidecar/src/platform-rules.json](sidecar/src/platform-rules.json)、[platform-rules.mjs](sidecar/src/platform-rules.mjs) | 保留 8 平台 `loginCheck` 与 `sessionCookieHits`；上游新增平台或字段时合并进同一结构 |
-| [chrome-shim.mjs](sidecar/src/chrome-shim.mjs)、[collectors.mjs](sidecar/src/collectors.mjs)、[hub.mjs](sidecar/src/hub.mjs) | 保留显式导航、租约与登录窗口跳过；上游新命令照常接入 |
-| [BenchmarkVideoStage.tsx](desktop/src/components/benchmark/BenchmarkVideoStage.tsx)、[AppShell.tsx](desktop/src/components/layout/AppShell.tsx) | 采用上游交互，保留 fork 的 `TIMESTAMP_SHORTCUT` 与平台快捷键提示 |
-
-**第 3 类 · 通用缺陷修复，可独立回提上游**
-
-这些缺陷**上游同样存在**，与本分支的 Windows 目标无关。合并时保留 fork 修复；上游若已自行修好，取上游实现并删掉本地那份。
-
-| 文件 | 缺陷 |
-| --- | --- |
-| [gateway/parser.rs](desktop/src-tauri/src/gateway/parser.rs) | B站 `pn * ps` / `pn + 1` 的 i64 溢出 |
-| [gateway/cdn.rs](desktop/src-tauri/src/gateway/cdn.rs) | `&raw[7..]` 多字节 panic；6to4 / Teredo SSRF 绕过 |
-| [ai/asr.rs](desktop/src-tauri/src/ai/asr.rs) | `parse_clock_token_secs` 的 u64 溢出 |
-| [ai/comments.rs](desktop/src-tauri/src/ai/comments.rs) | `keywordLimit` 直传 `Vec::with_capacity` |
-| [e2e/helpers/mockHarness.ts](desktop/e2e/helpers/mockHarness.ts) | 调用不存在的 `nextSeq()` |
-
-**第 4 类 · 默认跟上游走**
-
-前端页面与组件、`__tests__` / `e2e` 用例、`vite.config.ts`、`package.json`、`Cargo.toml`、`ci.yml`、`sidecar/test/*.mjs`（`m16` / `m17` 除外，那是 fork 新增用例）——除非上面几类明确点名，一律取上游版本，再补 fork 新增的用例。
-
-### 步骤 4：停下来问用户的三种情况
-
-不要自己猜，暂停并说明具体文件与两侧差异，等用户回答：
-
-1. 上游重构了第 1 类文件的入口（例如移动了 `process_tree` 的调用点或改了函数签名）
-2. 上游删除了第 2 类文件，或把该功能整体搬到新位置
-3. 冲突涉及 `state.json` v2 协议字段、数据目录路径或凭据存储格式——**任何影响老工作区可打开性的改动**
-
-### 步骤 5：验证清单
-
-全部在仓库根目录跑，任一失败即视为合并未完成。
+#### 第 4 步：验证
 
 ```powershell
-# Rust
 cargo test --locked --offline --manifest-path desktop/src-tauri/Cargo.toml
 cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
-# 前端（两条 tsc 都要跑，e2e 不跑等于没检查）
 cd desktop; npx tsc --noEmit; npx tsc --noEmit -p tsconfig.e2e.json; npm test
-
-# Sidecar
 cd ../sidecar; npm test
 ```
 
-- `npm test` 直接裸跑，**不要加 `-- --run`**（重复传参会产生假失败），也不要用 `--reporter=basic`（该 reporter 未安装）。
-- Sidecar 允许 4 项跳过（环境守卫），跳过数变化时说明原因。
-- 涉及托盘、媒体协议或进程树的改动，另按下方「Windows 开发与验证」的实机步骤走一遍。
+- `npm test` 裸跑，**不要加 `-- --run`**（重复传参产生假失败），不要用 `--reporter=basic`（未安装）。
+- Sidecar 允许 4 项跳过（环境守卫），数量变化要说明原因。
+- 再跑一遍上方那两条 `[FORK-FIX]` 计数命令，**56 和 29 都不能减少**。低于基线说明有本地修改在冲突中被吞掉。
+- 涉及托盘、进程树或媒体协议的改动，按下方「Windows 开发与验证」实机走一遍。
 
-### 步骤 6：收尾
-
-验证通过后把合并结果送回 `main` 并推送：
+#### 第 5 步：收尾
 
 ```powershell
 git switch main
-git merge --no-ff sync/upstream-<YYYYMMDD> -m "merge: 合入上游 <基线>..<新提交>"
+git merge --no-ff sync/upstream-<YYYYMMDD>
 git push origin main
 ```
 
-- 合并提交用 `--no-ff`，保留上游历史边界。
-- 同步更新本文件「工作副本与上游」里的基线提交与版本号。
-- 合并完成后删除 `sync/upstream-<YYYYMMDD>` 分支（本地 + 远端）。
-- 若验证中有项目被判定为「预期内的跳过」或「上游已修」，在合并提交信息里写明，不要只留在对话里。
+- 合并提交信息写明：上游新提交范围、本次在 Windows 上复刻了哪几个功能、新增了几处 `[FORK-FIX]`。
+- 更新本文件「工作副本与上游」的基线提交与版本号，把新复刻的功能补进「Windows 修复」表。
+- 删除 `sync/upstream-<YYYYMMDD>` 分支（本地 + 远端）。
+
+### 复刻对照表
+
+上游是 macOS，Windows 上要找等价落点。常见映射：
+
+| macOS 实现 | Windows 等价物 |
+| --- | --- |
+| 菜单栏图标 `NSStatusItem` | 任务栏通知区 `Shell_NotifyIcon` |
+| `NSWorkspace.open` / `open` 命令 | `ShellExecuteW` |
+| `NSWorkspace` 前台激活 | `SetForegroundWindow` + `AllowSetForegroundWindow` |
+| `.app` 包内资源 | NSIS 安装目录 / Tauri resource 目录 |
+| `~/Library/Application Support` | `%APPDATA%` |
+| Keychain | DPAPI |
+| `sips` / `xcrun actool` | ImageMagick / 预生成 `.ico` |
+| AppleScript 自动化 | UI Automation / COM |
+| `NSApplication.terminate` | `quit_application` + 进程树回收 |
+| POSIX 权限位 `0o700` | Windows ACL / 跳过该校验 |
 
 ## Windows 修复
 
@@ -145,6 +140,19 @@ git push origin main
 | 媒体协议 | [协议实现](desktop/src-tauri/src/media/protocol.rs) 用同一文件句柄读取元数据和内容，确保替换期间单个响应的 Range、长度和字节来自同一版本。 |
 | 托盘与主题 | [托盘](desktop/src-tauri/src/tray/mod.rs) 和 [Windows 定位](desktop/src-tauri/src/tray/win_popup.rs) 使用通知区图标的屏幕坐标、所在显示器的 DPI 与工作区，等待 WebView 首帧后显示速览卡。Windows 下左键显示速览卡，右键菜单可打开主窗口或退出积微。托盘启用时，关闭主窗口会隐藏它。托盘和应用通过 [Windows 主题监听](desktop/src-tauri/src/tray/win_theme.rs) 跟随 `AppsUseLightTheme`。 |
 | 快捷键与凭据 | [快捷键](desktop/src/domain/shortcuts.ts) 按平台显示和处理主修饰键。凭据通过 Windows DPAPI 加密，文件与返回状态继续使用已有协议。 |
+
+## 通用缺陷修复
+
+这些缺陷**上游同样存在**，与本分支的 Windows 目标无关，顺手修了。上游哪天自己修好，可以删掉本地那份（这几处不属于「本地修改不能丢」的保护范围，但删之前要确认上游的修法等价）。
+
+| 文件 | 缺陷 |
+| --- | --- |
+| [gateway/parser.rs](desktop/src-tauri/src/gateway/parser.rs) | B站 `pn * ps` / `pn + 1` 的 i64 溢出 |
+| [gateway/cdn.rs](desktop/src-tauri/src/gateway/cdn.rs) | `&raw[7..]` 多字节 panic；6to4 / Teredo SSRF 绕过 |
+| [ai/asr.rs](desktop/src-tauri/src/ai/asr.rs) | `parse_clock_token_secs` 的 u64 溢出 |
+| [ai/comments.rs](desktop/src-tauri/src/ai/comments.rs) | `keywordLimit` 直传 `Vec::with_capacity` |
+| [hooks/usePreloadableLazy.ts](desktop/src/hooks/usePreloadableLazy.ts) | 分块落地后元素类型变化导致 React 重挂、草稿静默清空 |
+| [e2e/helpers/mockHarness.ts](desktop/e2e/helpers/mockHarness.ts) | 调用不存在的 `nextSeq()` |
 
 ## 自定义功能清单
 
