@@ -323,7 +323,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
             id: 'cmd-pq-direct',
             group: '参数化指令 · 极速排期',
             title: `创建排期（${parsedCommand.dayLabel}）：「${parsedCommand.title}」`,
-            subtitle: '↵ 直接创建待写稿排期 · ⌘↵ 打开排期弹窗补充多平台',
+            subtitle: `↵ 直接创建待写稿排期 · ${formatPrimaryShortcut('↵')} 打开排期弹窗补充多平台`,
             shortcut: '↵',
             navTab: 'schedule',
             onSelect: () =>
@@ -339,7 +339,7 @@ export function CommandPaletteModal({ open, onClose }: CommandPaletteModalProps)
             group: '参数化指令 · 极速排期',
             title: `打开排期弹窗补充多平台：「${parsedCommand.title}」`,
             subtitle: `预填日期 ${parsedCommand.dayLabel}`,
-            shortcut: '⌘↵',
+            shortcut: formatPrimaryShortcut('↵'),
             navTab: 'schedule',
             onSelect: () =>
               handleOpenPrefilledScheduleModal(
