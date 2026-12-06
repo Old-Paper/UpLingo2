@@ -1,4 +1,14 @@
-# 积微 · Inchwise Fork 工程指南
+# UpLingo2 · 积微 Inchwise Windows 优化分支说明
+
+## 分支定位
+
+UpLingo2 是 [Moyang1412/inchwise](https://github.com/Moyang1412/inchwise) 的忠实分支，仓库地址为 [Old-Paper/UpLingo2](https://github.com/Old-Paper/UpLingo2)。三条原则：
+
+1. **忠于原版**：页面结构、交互、数据目录与 `state.json` v2 协议沿用原版，品牌与视觉不重做，原版用户的工作区可直接打开。
+2. **自动适配上游更新**：持续跟随上游提交，把只为 macOS 写死或在 Windows 上行为不对的实现改成 Windows 可用、可构建、可发布的版本。Windows 行为不对的地方就是本分支要修的地方。
+3. **补充原版没有的功能**：在不动原版形态的前提下，增加原版尚未提供的 Windows 侧便利能力。
+
+未经用户要求，本分支不改变原版的产品形态。
 
 ## 工作副本与上游
 

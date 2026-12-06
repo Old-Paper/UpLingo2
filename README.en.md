@@ -6,28 +6,38 @@
   </picture>
 </p>
 
-<h1 align="center">Inchwise 1.1 · 积微</h1>
+<h1 align="center">UpLingo2 · Inchwise for Windows</h1>
 
-<p align="center"><b>A local-first, cross-platform (macOS & Windows) creator analytics workbench built with Tauri v2, Rust, and React 19 — track follower growth, review post performance, plan your schedule, and break down benchmark videos in one place.</b></p>
+<p align="center"><b>A Windows-focused branch that stays faithful to the original Inchwise: the same local-first creator data workbench built with Tauri v2 + Rust + React 19, made to feel native on Windows, plus capabilities the original does not have yet.</b></p>
 
 <p align="center">
-  <a href="https://github.com/Moyang1412/inchwise/releases/latest">Download v1.1.2</a> ·
+  <a href="https://github.com/Old-Paper/UpLingo2">UpLingo2 Branch</a> ·
+  <a href="https://github.com/Moyang1412/inchwise/releases/latest">Upstream v1.1.2</a> ·
+  <a href="FORK_GUIDE.md">Branch Notes</a> ·
   <a href="#six-pages--split-studio-workbenches">Six Pages</a> ·
   <a href="#8-platforms--dual-data-gateways">8 Platforms & Gateways</a> ·
   <a href="#byok-onboarding--credential-security">BYOK & Security</a> ·
   <a href="#browser-helper-sidecar">Sidecar</a> ·
   <a href="#local-build--installation">Local Build</a> ·
-  <a href="#github-actions-cicd--releases">CI/CD</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Moyang1412/inchwise/releases/latest"><img alt="Release v1.1.2" src="https://img.shields.io/badge/Release-v1.1.2-111?style=flat-square"></a>
+  <a href="https://github.com/Old-Paper/UpLingo2"><img alt="UpLingo2 Windows branch" src="https://img.shields.io/badge/Branch-UpLingo2-Windows-111?style=flat-square"></a>
+  <a href="https://github.com/Moyang1412/inchwise/releases/latest"><img alt="Upstream Release v1.1.2" src="https://img.shields.io/badge/Upstream-v1.1.2-111?style=flat-square"></a>
   <img alt="Tauri v2 + Rust + React 19" src="https://img.shields.io/badge/Tauri%20v2-Rust%20%2B%20React%2019-111?style=flat-square">
-  <img alt="macOS Universal & Windows x64" src="https://img.shields.io/badge/Platform-macOS%20Universal%20%7C%20Windows%20x64-111?style=flat-square">
+  <img alt="Windows x64 (primary) & macOS Universal (upstream)" src="https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20macOS%20Universal-111?style=flat-square">
   <img alt="Light & Dark Theme" src="https://img.shields.io/badge/Theme-Light%20%2F%20Dark-111?style=flat-square">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-111?style=flat-square"></a>
 </p>
+
+> **This is UpLingo2 — the Windows-optimized branch of the original Inchwise, faithful to it by design.**
+>
+> - **Faithful to the original**: the six pages, interactions, data directory and `state.json` v2 contract stay identical, so existing workspaces open as-is and nothing needs re-learning.
+> - **Follows upstream automatically**: we track upstream releases and turn macOS-only or Windows-unsound implementations into ones that build, run and ship on Windows. Anywhere Windows behaves wrong is exactly what this branch fixes.
+> - **Adds what upstream lacks**: Windows-side conveniences the original does not offer yet, kept behind `desktop/src/extensions/` and `desktop/src-tauri/src/extensions/` with `[FORK-EXT]` mount points.
+>
+> Upstream: [Moyang1412/inchwise](https://github.com/Moyang1412/inchwise)｜This branch: [Old-Paper/UpLingo2](https://github.com/Old-Paper/UpLingo2)
 
 <p align="center">
   <img src="docs/screenshots/today-light.png" alt="Inchwise 1.1 Today page in Light theme" width="100%">
@@ -41,11 +51,11 @@ Inchwise brings multi-account, multi-platform creator metrics into one local-fir
 
 ## Quick Download
 
-Grab the prebuilt installers from [**GitHub Releases**](https://github.com/Moyang1412/inchwise/releases/latest):
+**This branch (UpLingo2) is currently source-build only** — it does not publish installers alongside upstream. If you just want a ready-made dmg / exe / msi, use upstream:
 
-- **macOS (Apple Silicon & Intel)**: Download `Inchwise_1.1.2_universal.dmg` and drag `Inchwise.app` to Applications.
-  - For unsigned builds, allow it via **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/Inchwise.app`.
-- **Windows (x64)**: Download `Inchwise_1.1.2_x64-setup.exe` (NSIS installer) or `Inchwise_1.1.2_x64_en-US.msi` (WiX installer).
+- **Upstream installers**: [**Moyang1412/inchwise Releases**](https://github.com/Moyang1412/inchwise/releases/latest) — `Inchwise_1.1.2_universal.dmg` (macOS), `Inchwise_1.1.2_x64-setup.exe` or `Inchwise_1.1.2_x64_en-US.msi` (Windows x64).
+- **This branch's Windows build**: follow [Windows build](#windows-build-exe-nsis--msi-wix) below; artifacts land in `desktop/src-tauri/target/release/bundle/`.
+- For unsigned macOS builds, allow the app via **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/Inchwise.app`.
 
 ---
 
@@ -312,4 +322,4 @@ cd sidecar && npm test
 
 ## License
 
-This project is open-sourced under the [MIT License](LICENSE).
+This project is open-sourced under the [MIT License](LICENSE). UpLingo2 is the Windows-optimized branch of the original [Moyang1412/inchwise](https://github.com/Moyang1412/inchwise) and is distributed under the same MIT license; the original copyright belongs to its author.
