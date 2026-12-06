@@ -1311,8 +1311,15 @@ pub fn parse_next_works_cursor(platform: Platform, payload: &Value) -> Option<Wo
             let pn = non_bool_i64(info.get("pn"))?;
             let ps = non_bool_i64(info.get("ps"))?;
             let count = non_bool_i64(info.get("count"))?;
-            if ps > 0 && pn * ps < count {
-                map.insert("pn".to_string(), (pn + 1).to_string());
+            // `pn`, `ps` and `count` come straight from the upstream body. A malformed or
+            // hostile page can carry values near i64::MAX, and both `pn * ps` and `pn + 1`
+            // would then overflow: a debug build panics on the multiply, and a release
+            // build wraps to a negative product that satisfies `< count`, handing back a
+            // bogus cursor and re-requesting the same page forever.
+            let seen = pn.checked_mul(ps)?;
+            if ps > 0 && seen < count {
+                let next_pn = pn.checked_add(1)?;
+                map.insert("pn".to_string(), next_pn.to_string());
                 return Some(WorksCursor(map));
             }
             None
@@ -1802,6 +1809,7 @@ pub fn redact_sensitive(message: &str, secrets: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn preserve_large_json_integers_handles_unterminated_escapes_without_panicking() {
@@ -1812,6 +1820,44 @@ mod tests {
 
         let ok = preserve_large_json_integers(r#"{"id":18446744073709551616}"#).unwrap();
         assert_eq!(ok["id"], Value::String("18446744073709551616".to_string()));
+    }
+
+    #[test]
+    fn parse_next_works_cursor_rejects_overflowing_bilibili_page_numbers() {
+        // `pn`, `ps` and `count` are read from the upstream body without any bounds, so a
+        // broken or hostile page can carry values near i64::MAX. Before the checked
+        // arithmetic this either panicked (debug: multiply overflow) or wrapped into a
+        // negative product that compared `< count`, producing a cursor that asked for the
+        // same page forever.
+        let huge = json!({
+            "data": {
+                "list": { "vlist": [] },
+                "page": { "pn": i64::MAX / 2, "ps": 4, "count": 1000 }
+            }
+        });
+        assert_eq!(parse_next_works_cursor(Platform::Bilibili, &huge), None);
+
+        let last_page = json!({
+            "data": {
+                "list": { "vlist": [] },
+                "page": { "pn": i64::MAX, "ps": 1, "count": i64::MAX }
+            }
+        });
+        assert_eq!(
+            parse_next_works_cursor(Platform::Bilibili, &last_page),
+            None
+        );
+
+        // A normal page still advances.
+        let normal = json!({
+            "data": {
+                "list": { "vlist": [] },
+                "page": { "pn": 2, "ps": 50, "count": 400 }
+            }
+        });
+        let cursor = parse_next_works_cursor(Platform::Bilibili, &normal)
+            .expect("normal page must advance the cursor");
+        assert_eq!(cursor.0.get("pn").map(String::as_str), Some("3"));
     }
 
     #[test]
