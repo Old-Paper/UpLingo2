@@ -6,28 +6,38 @@
   </picture>
 </p>
 
-<h1 align="center">积微 · Inchwise 1.1</h1>
+<h1 align="center">UpLingo2 · 积微 Inchwise Windows 优化分支</h1>
 
-<p align="center"><b>跨平台（macOS & Windows）本地优先创作者数据工作台：基于 Tauri v2 + Rust + React 19，在一处看清全平台粉丝增长、作品复盘、发布排期与对标拆解。</b></p>
+<p align="center"><b>忠于原版积微的 Windows 优化分支：基于 Tauri v2 + Rust + React 19 的本地优先创作者数据工作台，在 Windows 上做得和 macOS 一样顺手，并补上原版还没有的能力。</b></p>
 
 <p align="center">
-  <a href="https://github.com/Moyang1412/inchwise/releases/latest">下载 v1.1.2 正式版</a> ·
+  <a href="https://github.com/Old-Paper/UpLingo2">UpLingo2 · Windows 优化分支</a> ·
+  <a href="https://github.com/Moyang1412/inchwise/releases/latest">原版 v1.1.2 正式版</a> ·
+  <a href="FORK_GUIDE.md">分支说明</a> ·
   <a href="#六大页面与分栏工作室">六大页面</a> ·
   <a href="#全-8-平台与双数据网关">8 平台与双网关</a> ·
   <a href="#byok-引导与凭据安全">BYOK 凭据</a> ·
   <a href="#浏览器助手sidecar">Sidecar</a> ·
   <a href="#本地构建与安装">本地构建</a> ·
-  <a href="#github-actions-cicd-与发版">CI/CD</a> ·
   <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Moyang1412/inchwise/releases/latest"><img alt="Release v1.1.2" src="https://img.shields.io/badge/Release-v1.1.2-111?style=flat-square"></a>
+  <a href="https://github.com/Old-Paper/UpLingo2"><img alt="UpLingo2 Windows 分支" src="https://img.shields.io/badge/Branch-UpLingo2-Windows%20%E4%BC%98%E5%8C%96-111?style=flat-square"></a>
+  <a href="https://github.com/Moyang1412/inchwise/releases/latest"><img alt="Upstream Release v1.1.2" src="https://img.shields.io/badge/Upstream-v1.1.2-111?style=flat-square"></a>
   <img alt="Tauri v2 + Rust + React 19" src="https://img.shields.io/badge/Tauri%20v2-Rust%20%2B%20React%2019-111?style=flat-square">
-  <img alt="macOS Universal & Windows x64" src="https://img.shields.io/badge/Platform-macOS%20Universal%20%7C%20Windows%20x64-111?style=flat-square">
+  <img alt="Windows x64 (primary) & macOS Universal (upstream)" src="https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20macOS%20Universal-111?style=flat-square">
   <img alt="Sketchbook Light & Dark" src="https://img.shields.io/badge/Theme-Light%20%2F%20Dark-111?style=flat-square">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-111?style=flat-square"></a>
 </p>
+
+> **这是 UpLingo2 —— 忠于原版积微（Inchwise）的 Windows 优化分支。**
+>
+> - **忠于原版**：界面、六大页面、数据协议（`state.json` v2）与核心工作流和原版积微保持一致，不改造产品形态，老工作区可直接打开。
+> - **会持续跟进上游**：自动适配原版的版本更新，把 macOS 专属或未兼顾 Windows 的实现改成 Windows 可用、可构建、可发布的版本，Windows 行为不对的地方就是本分支要修的地方。
+> - **会补原版没有的功能**：在兼容原版的前提下，补充原版尚未提供的 Windows 侧便利能力（清单见 [FORK_GUIDE.md](FORK_GUIDE.md)）。
+>
+> 上游原版：[Moyang1412/inchwise](https://github.com/Moyang1412/inchwise)｜本分支：[Old-Paper/UpLingo2](https://github.com/Old-Paper/UpLingo2)
 
 <p align="center">
   <img src="docs/screenshots/today-light.png" alt="积微 Inchwise 1.1「今天」页面（浅色模式）" width="100%">
@@ -35,17 +45,25 @@
 
 积微（Inchwise）面向同时在国内外多平台创作的个人与团队，将分散在各平台后台的粉丝趋势、作品表现、评论反馈、月度排期与对标拉片统一沉淀在本机。**1.1 正式版（v1.1.2 · UI 2.0）**基于 **Tauri v2 + Rust + TypeScript / React 19** 打造，提供 macOS（Universal 通用包）与 Windows（`.exe` / `.msi`）双端一致的原生级分栏工作台，带来 4 层中性深浅色视觉体系、**非阻塞冷启动与一键隔离演示模式（Demo Mode）**、**诚实增长曲线（Honest Growth Chart）与创作者增长/复盘 Bento 分享卡**、**全窗放大拉片剧场模式**（含分段时间码口播转写、视频封面与单击静音悬浮音量胶囊）以及**自然语言 `⌘K` 快捷指令**，内置 **Monid + TikHub 双数据网关**、**自带密钥（BYOK）引导**与**跨平台 Chrome / Edge Sidecar 浏览器免密同步**，并完整兼容历史 `state.json` v2 数据协议。
 
+**UpLingo2 分支在上面这套原版能力之上，只做三件事：**
+
+| 分支定位 | 具体含义 | 你能看到的结果 |
+| --- | --- | --- |
+| **忠实于原版** | 不另起一套产品。页面结构、交互、数据目录与 `state.json` v2 协议沿用原版，品牌与视觉不重做。 | 用原版积累的工作区可直接打开，原版用户不需要重新学习。 |
+| **自动适配 Windows 版本更新** | 持续跟随上游提交。凡是只为 macOS 写死、或在 Windows 上行为不对（构建、托盘、进程回收、文件替换、媒体协议、快捷键提示等）的地方，本分支改成 Windows 可用、可构建、可发布的实现。 | 上游发新版后，本分支同步跟进并保持 Windows 上能跑通；Windows 上的原生体验与 macOS 对齐。 |
+| **补充原版没有的功能** | 在不动原版形态的前提下，增加原版尚未提供的 Windows 便利能力；统一放在 `desktop/src/extensions/` 与 `desktop/src-tauri/src/extensions/`，用 `[FORK-EXT]` 标注挂载点。 | 原版能用到的照旧能用，另外多出 Windows 侧的增益功能。 |
+
 > 下文截图中的品牌、账号、作品与数值均为脱敏演示数据；实际运行时全部工作区数据仅保存在本机（macOS `~/Library/Application Support/Inchwise/`，Windows `%APPDATA%\Inchwise\`），仅在你主动发起数据采集或 AI 分析时向你自己配置的 API 网关发送对应请求。
 
 ---
 
 ## 快速安装
 
-前往 [**GitHub Releases**](https://github.com/Moyang1412/inchwise/releases/latest) 直接下载对应平台安装包：
+**本分支（UpLingo2）目前以源码构建为主**，暂不随原版发布安装包；如果你只想要开箱即用的 dmg / exe / msi，请去原版下载：
 
-- **macOS（Apple Silicon & Intel）**：下载 `Inchwise_1.1.2_universal.dmg`，拖入「应用程序」即可使用。
-  - 若当前为未公证构建，首次打开时如遇系统提示，可在「系统设置 → 隐私与安全性」中点击「仍要打开」，或在终端执行 `xattr -cr /Applications/Inchwise.app`。
-- **Windows（x64）**：下载 `Inchwise_1.1.2_x64-setup.exe`（NSIS 安装包）或 `Inchwise_1.1.2_x64_en-US.msi`（WiX 安装包）。
+- **想用原版安装包**：前往 [**Moyang1412/inchwise Releases**](https://github.com/Moyang1412/inchwise/releases/latest) 下载 `Inchwise_1.1.2_universal.dmg`（macOS）、`Inchwise_1.1.2_x64-setup.exe` 或 `Inchwise_1.1.2_x64_en-US.msi`（Windows x64）。
+- **想用本分支的 Windows 优化版**：按下方 [Windows 构建](#windows-构建exe-nsis--msi-wix) 一节自行构建，产物为 `desktop/src-tauri/target/release/bundle/` 下的 `.exe` / `.msi`。
+- 未公证的 macOS 构建首次打开如遇提示，可在「系统设置 → 隐私与安全性」中点击「仍要打开」，或在终端执行 `xattr -cr /Applications/Inchwise.app`。
 
 ---
 
@@ -312,4 +330,4 @@ cd sidecar && npm test
 
 ## 开源协议
 
-本项目采用 [MIT License](LICENSE) 开源。
+本项目采用 [MIT License](LICENSE) 开源。UpLingo2 是忠于原版 [Moyang1412/inchwise](https://github.com/Moyang1412/inchwise) 的 Windows 优化分支，同样以 MIT 协议分发；原版版权归原作者所有。
