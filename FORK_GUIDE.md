@@ -11,10 +11,10 @@
 
 | 领域 | 修改与入口 |
 | --- | --- |
-| 外部工具与 Sidecar | [进程树](desktop/src-tauri/src/process_tree.rs) 为 Windows 工具隐藏控制台，在首次执行前绑定 Job Object。环境检查、FFmpeg、yt-dlp 和 [Sidecar](desktop/src-tauri/src/sidecar/mod.rs) 复用该入口。登录浏览器由应用继续管理，Widget 停止时清理其子进程。 |
+| 外部工具与 Sidecar | [进程树](desktop/src-tauri/src/process_tree.rs) 为 Windows 工具隐藏控制台，在首次执行前绑定 Job Object。环境检查、FFmpeg、yt-dlp 和 [Sidecar](desktop/src-tauri/src/sidecar/mod.rs) 复用该入口。交互式 `login` 的 Node 保留在 Job 中，专用浏览器可独立运行。采集、下载和 Widget 的进程树在停止或退出时回收。 |
 | 工作区文件替换 | [状态持久化](desktop/src-tauri/src/state/persistence.rs)、[备份](desktop/src-tauri/src/state/backups.rs) 和 [凭据](desktop/src-tauri/src/credentials/local_file.rs) 同目录暂存并同步写入，短时间重试 Windows 共享冲突。持续占用时保留此前可读文件并返回错误。 |
 | 媒体协议 | [协议实现](desktop/src-tauri/src/media/protocol.rs) 用同一文件句柄读取元数据和内容，确保替换期间单个响应的 Range、长度和字节来自同一版本。 |
-| 托盘与主题 | [托盘](desktop/src-tauri/src/tray/mod.rs) 和 [Windows 定位](desktop/src-tauri/src/tray/win_popup.rs) 使用通知区图标的屏幕坐标、所在显示器的 DPI 与工作区，等待 WebView 首帧准备后呈现。托盘和应用通过 [Windows 主题监听](desktop/src-tauri/src/tray/win_theme.rs) 跟随 `AppsUseLightTheme`。 |
+| 托盘与主题 | [托盘](desktop/src-tauri/src/tray/mod.rs) 和 [Windows 定位](desktop/src-tauri/src/tray/win_popup.rs) 使用通知区图标的屏幕坐标、所在显示器的 DPI 与工作区，等待 WebView 首帧后显示速览卡。Windows 下左键显示速览卡，右键菜单可打开主窗口或退出积微。托盘启用时，关闭主窗口会隐藏它。托盘和应用通过 [Windows 主题监听](desktop/src-tauri/src/tray/win_theme.rs) 跟随 `AppsUseLightTheme`。 |
 | 快捷键与凭据 | [快捷键](desktop/src/domain/shortcuts.ts) 按平台显示和处理主修饰键。凭据通过 Windows DPAPI 加密，文件与返回状态继续使用已有协议。 |
 
 ## 自定义功能清单
@@ -29,6 +29,23 @@
 - 独占打开文件的外部程序可阻止原子替换。重试结束仍被占用时，关闭占用者再发起新的写入。继续保持 `%APPDATA%\Inchwise\state.json` v2 兼容，新特性优先用独立存储或带默认值的可选字段。
 - 生产 Windows 凭据使用当前用户 DPAPI。在缺少当前用户 DPAPI 会话的非交互测试中，隔离工作区可以使用应用原有的机器范围封装兼容分支。验证加密时同时检查磁盘、返回值和捕获的应用输出。
 - 托盘混合 DPI 验收需要连接多台显示器。观察各显示器上的通知区图标、弹窗尺寸与工作区边界，并切换焦点和 Windows 应用主题验证收起与图标更新。
+
+### 隔离启动
+
+在仓库根目录打开 PowerShell。首次运行先执行 `npm.cmd --prefix desktop ci`，然后启动。
+
+```powershell
+$env:INCHWISE_ROOT = Join-Path $env:TEMP ('inchwise-win-' + [guid]::NewGuid().ToString('N')); $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $env:INCHWISE_ROOT 'webview2'; npm.cmd --prefix desktop run tauri -- dev --no-watch
+```
+
+1. 在「账号」手动添加并启用一个测试平台账号，再从浏览器助手打开该品牌的登录页。等操作返回后确认专用 Chrome 或 Edge 仍能交互。使用测试账号扫码可以继续验证登录保留。
+2. 点主窗口的 ×，确认窗口隐藏。左键点击通知区图标打开速览卡，右键选择「打开主窗口」，确认主窗口恢复并获焦、速览卡收起。主窗口最小化后重复右键恢复。
+3. 启动本地 Widget 网关，再从托盘选择「退出积微」。确认积微进程、该实例的 Widget Node 进程和托盘图标消失，登录浏览器仍可使用。重新启动后，也可关闭「系统托盘图标」设置，用主窗口的 × 验证直接退出。
+
+### Windows 登录与托盘回归验证
+
+- 本轮 `cargo check --locked --offline`、`cargo test --locked --offline --quiet` 和桌面端 `npm.cmd run build` 通过。Rust 共 125 项，新增用例验证交互式 `login` 的子进程可在 Node 失败退出后存活，采集命令的子进程会被回收。桌面端 `npm.cmd test` 共 94 项通过，有既有的 jsdom 媒体和 React `act(...)` 提示。
+- 隔离开发实例已在 Windows 上启动。实测主窗口的 × 将窗口隐藏，左键点击通知区图标打开速览卡。右键菜单的交互、带活跃 Widget 的退出及真实扫码按上方步骤验收。
 
 ### 第一阶段验证记录
 

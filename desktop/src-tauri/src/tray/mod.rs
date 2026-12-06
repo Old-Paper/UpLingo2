@@ -21,6 +21,9 @@ pub const EVENT_TRAY_OPENED: &str = "tray://opened";
 pub const EVENT_TRAY_CLOSED: &str = "tray://closed";
 pub const TRAY_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 
+#[cfg(target_os = "windows")]
+static EXITING: AtomicBool = AtomicBool::new(false);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrayNavigateAccountPayload {
@@ -150,7 +153,8 @@ pub fn wake_and_focus_main_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
     let main_win = app
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or_else(|| "main window is not available".to_string())?;
-    if main_win.is_minimized().unwrap_or(false) {
+    // [FORK-FIX]: Restore the Windows window before showing it and taking focus.
+    if cfg!(target_os = "windows") || main_win.is_minimized().unwrap_or(false) {
         main_win.unminimize().map_err(|e| e.to_string())?;
     }
     main_win.show().map_err(|e| e.to_string())?;
@@ -160,6 +164,18 @@ pub fn wake_and_focus_main_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), 
         let _ = tray_win.hide();
     }
     Ok(())
+}
+
+// [FORK-FIX]: Mark explicit exit before stopping the Widget and active tool processes.
+#[cfg(target_os = "windows")]
+fn exit_on_windows<R: Runtime>(app: &AppHandle<R>) {
+    if EXITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    app.state::<crate::sidecar::ManagedSidecarState>()
+        .stop_widget_server_blocking();
+    crate::process_tree::terminate_all_jobs();
+    app.exit(0);
 }
 
 pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -179,6 +195,25 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
     #[cfg(target_os = "macos")]
     let builder = builder.icon_as_template(true);
+
+    // [FORK-FIX]: Windows uses a native right-click menu and keeps the left-click card.
+    #[cfg(target_os = "windows")]
+    let builder = {
+        const OPEN: &str = "tray-open-main";
+        const EXIT: &str = "tray-exit";
+        let menu = tauri::menu::MenuBuilder::new(app)
+            .text(OPEN, "打开主窗口")
+            .separator()
+            .text(EXIT, "退出积微")
+            .build()?;
+        builder.menu(&menu).on_menu_event(|app, event| match event.id().as_ref() {
+            OPEN => {
+                let _ = wake_and_focus_main_window(app);
+            }
+            EXIT => exit_on_windows(app),
+            _ => {}
+        })
+    };
 
     builder
         .on_tray_icon_event(|tray, event| {
@@ -302,6 +337,23 @@ pub fn handle_tray_window_event<R: Runtime>(window: &Window<R>, event: &WindowEv
                     let _ = window.set_fullscreen(false);
                 }
                 MainCloseAction::KeepOpen => {}
+            }
+        }
+        return;
+    }
+
+    // [FORK-FIX]: Keep the Windows main window reopenable while the tray is enabled.
+    #[cfg(target_os = "windows")]
+    if window.label() == MAIN_WINDOW_LABEL {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            if !EXITING.load(Ordering::Acquire) {
+                api.prevent_close();
+                let app = window.app_handle();
+                if app.state::<ManagedTrayState>().visible.load(Ordering::Acquire) {
+                    let _ = window.hide();
+                } else {
+                    exit_on_windows(app);
+                }
             }
         }
         return;

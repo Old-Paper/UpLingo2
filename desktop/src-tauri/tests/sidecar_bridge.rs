@@ -775,6 +775,67 @@ setInterval(() => {}, 1000);
     assert!(state.widget_runtime_info().await.is_none());
 }
 
+// [FORK-FIX]: Login descendants survive a Node failure, while collection descendants are reaped.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_login_child_outlives_hub_failure_but_collection_child_does_not() {
+    use inchwise_desktop_lib::sidecar::run_hub_command;
+    use std::time::Duration;
+
+    let _env_guard = ENV_LOCK.lock().await;
+    let NodeLocateOutcome::Found { path: node, .. } = locate_node(None) else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let paths = SidecarPaths::resolve(&make_isolated_config(tmp.path()).paths, tmp.path());
+    let cli = tmp.path().join("unused-cli.exe");
+    fs::write(
+        src.join("hub.mjs"),
+        r#"
+import { spawn } from 'node:child_process';
+const child = spawn(process.execPath, ['-e', `
+  const fs = require('node:fs');
+  const deadline = Date.now() + 5000;
+  const timer = setInterval(() => {
+    if (fs.existsSync('continue')) {
+      fs.writeFileSync(process.argv[1] + '.alive', '');
+      clearInterval(timer);
+    } else if (Date.now() > deadline) {
+      clearInterval(timer);
+    }
+  }, 20);
+`, process.argv[2]], { detached: true, stdio: 'ignore', windowsHide: true });
+child.unref();
+if (!child.pid) throw new Error('mock browser failed to spawn');
+console.log('spawned child');
+process.exitCode = 1;
+"#,
+    )
+    .unwrap();
+
+    for command in ["login", "collect"] {
+        let result = run_hub_command(
+            &node, tmp.path(), &paths, &cli, &[command.into()], Duration::from_secs(5), "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.stdout, "spawned child");
+    }
+    fs::write(tmp.path().join("continue"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tmp.path().join("login.alive").is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("login child must run after the hub command ends");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!tmp.path().join("collect.alive").exists());
+}
+
 #[test]
 fn stop_widget_server_blocking_from_plain_os_thread_terminates_widget() {
     let _guard = ENV_LOCK.blocking_lock();

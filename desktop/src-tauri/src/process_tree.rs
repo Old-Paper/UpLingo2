@@ -26,11 +26,22 @@ pub(crate) fn spawn(cmd: &mut Command) -> io::Result<(Child, ProcessTree)> {
     }
     #[cfg(windows)]
     {
-        let (child, job) = windows::spawn_suspended(cmd)?;
-        Ok((Child::new(child)?, ProcessTree { job: Some(job) }))
+        spawn_windows(cmd, false)
     }
     #[cfg(not(windows))]
     Ok((cmd.kill_on_drop(true).spawn()?, ProcessTree::default()))
+}
+
+// [FORK-FIX]: Keep Node in a Job while allowing its interactive browser to outlive it.
+#[cfg(windows)]
+pub(crate) fn spawn_interactive(cmd: &mut Command) -> io::Result<(Child, ProcessTree)> {
+    spawn_windows(cmd, true)
+}
+
+#[cfg(windows)]
+fn spawn_windows(cmd: &mut Command, silent_breakaway: bool) -> io::Result<(Child, ProcessTree)> {
+    let (child, job) = windows::spawn_suspended(cmd, silent_breakaway)?;
+    Ok((Child::new(child)?, ProcessTree { job: Some(job) }))
 }
 
 impl ProcessTree {
@@ -58,22 +69,10 @@ impl ProcessTree {
         self.finish();
         let _ = child.kill().await;
     }
-
-    #[cfg(windows)]
-    pub(crate) fn keep_login_browser(&mut self) {
-        if let (Ok(mut jobs), Some(job)) = (windows::LOGIN_JOBS.lock(), self.job.take()) {
-            if let Some(jobs) = jobs.as_mut() {
-                jobs.retain(windows::Job::has_processes);
-                if job.has_processes() {
-                    jobs.push(job);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(windows)]
-pub(crate) use windows::{close_login_jobs, run_probe};
+pub(crate) use windows::{run_probe, terminate_all_jobs};
 
 #[cfg(windows)]
 mod windows {
@@ -81,7 +80,7 @@ mod windows {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Output, Stdio};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex, Weak};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -92,33 +91,36 @@ mod windows {
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     };
     use windows_sys::Win32::System::Threading::{
         OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
     };
 
-    pub(super) struct Job(OwnedHandle);
+    pub(super) struct Job(Arc<OwnedHandle>);
 
-    // Login windows intentionally outlive their Node command. None means the app is exiting.
-    pub(super) static LOGIN_JOBS: Mutex<Option<Vec<Job>>> = Mutex::new(Some(Vec::new()));
+    // [FORK-FIX]: Shutdown can stop active tools without extending their Job lifetimes.
+    static ACTIVE_JOBS: Mutex<Option<Vec<Weak<OwnedHandle>>>> = Mutex::new(Some(Vec::new()));
 
-    pub(crate) fn close_login_jobs() {
-        if let Ok(mut jobs) = LOGIN_JOBS.lock() {
-            let active = jobs.take();
-            drop(jobs);
-            drop(active);
+    pub(crate) fn terminate_all_jobs() {
+        let jobs = ACTIVE_JOBS.lock().unwrap().take();
+        for handle in jobs.into_iter().flatten().filter_map(|job| job.upgrade()) {
+            unsafe { TerminateJobObject(handle.as_raw_handle(), 1) };
         }
     }
 
     impl Job {
-        pub(super) fn new() -> io::Result<Self> {
+        fn new(silent_breakaway: bool) -> io::Result<Self> {
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+            let job = Self(Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) }));
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if silent_breakaway {
+                limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            }
             if unsafe {
                 SetInformationJobObject(
                     job.0.as_raw_handle(),
@@ -202,15 +204,22 @@ mod windows {
         Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
     }
 
-    pub(super) fn spawn_suspended(cmd: &mut Command) -> io::Result<(std::process::Child, Job)> {
+    pub(super) fn spawn_suspended(
+        cmd: &mut Command,
+        silent_breakaway: bool,
+    ) -> io::Result<(std::process::Child, Job)> {
+        let mut active = ACTIVE_JOBS.lock().unwrap();
+        let jobs = active.as_mut().ok_or_else(|| io::Error::other("application is exiting"))?;
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let job = Job::new()?;
+        let job = Job::new(silent_breakaway)?;
         let mut child = cmd.spawn()?;
         if let Err(error) = job.attach_and_resume(child.as_raw_handle(), child.id()) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
         }
+        jobs.retain(|job| job.strong_count() > 0);
+        jobs.push(Arc::downgrade(&job.0));
         Ok((child, job))
     }
 
@@ -265,7 +274,7 @@ mod windows {
         let mut stderr = tempfile::tempfile()?;
         cmd.stdout(Stdio::from(stdout.try_clone()?))
             .stderr(Stdio::from(stderr.try_clone()?));
-        let (mut child, job) = spawn_suspended(&mut cmd)?;
+        let (mut child, job) = spawn_suspended(&mut cmd, false)?;
         let deadline = Instant::now() + timeout;
         let status = loop {
             if let Some(status) = child.try_wait()? {

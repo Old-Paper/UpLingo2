@@ -632,8 +632,9 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 let sidecar_state = app_handle.state::<sidecar::ManagedSidecarState>();
                 sidecar_state.stop_widget_server_blocking();
+                // [FORK-FIX]: Cover Windows exits initiated outside the tray menu as well.
                 #[cfg(windows)]
-                process_tree::close_login_jobs();
+                process_tree::terminate_all_jobs();
             }
             _ => {}
         });

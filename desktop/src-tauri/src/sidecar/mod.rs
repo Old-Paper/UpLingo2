@@ -1159,7 +1159,18 @@ pub async fn run_hub_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let (mut child, mut tree) = process_tree::spawn(&mut cmd)
+    // [FORK-FIX]: Only interactive login lets the browser leave Node's Windows Job.
+    #[cfg(windows)]
+    let is_login = args.first().is_some_and(|arg| arg == "login");
+    #[cfg(windows)]
+    let spawn = if is_login {
+        process_tree::spawn_interactive
+    } else {
+        process_tree::spawn
+    };
+    #[cfg(not(windows))]
+    let spawn = process_tree::spawn;
+    let (mut child, mut tree) = spawn(&mut cmd)
         .map_err(|e| format!("启动浏览器助手失败：{e}"))?;
 
     let stdout_pipe = child.stdout.take();
@@ -1198,33 +1209,32 @@ pub async fn run_hub_command(
         }
     }
 
-    // [FORK-FIX]: the interactive browser has ignored stdio and stays open for login.
+    tree.finish();
+    // [FORK-FIX]: Bound pipe draining for login in case an external child inherits a writer.
     #[cfg(windows)]
     let mut stdout_task = stdout_task;
     #[cfg(windows)]
     let mut stderr_task = stderr_task;
     #[cfg(windows)]
-    let early_output = if exit_code == 0 && args.first().is_some_and(|arg| arg == "login") {
+    let login_output = if is_login {
         let drains = async { tokio::join!(&mut stdout_task, &mut stderr_task) };
         match tokio::time::timeout(Duration::from_secs(1), drains).await {
-            Ok((out, err)) => {
-                tree.keep_login_browser();
-                Some((out.unwrap_or_default(), err.unwrap_or_default()))
-            }
+            Ok((out, err)) => Some((out.unwrap_or_default(), err.unwrap_or_default())),
             Err(_) => {
                 stdout_task.abort();
                 stderr_task.abort();
-                tree.finish();
-                return Err("浏览器助手退出后未关闭输出流，已停止".into());
+                if !timed_out {
+                    return Err("浏览器助手退出后未关闭输出流".into());
+                }
+                Some((String::new(), String::new()))
             }
         }
     } else {
         None
     };
     #[cfg(not(windows))]
-    let early_output: Option<(String, String)> = None;
-    tree.finish();
-    let (raw_out, raw_err) = match early_output {
+    let login_output: Option<(String, String)> = None;
+    let (raw_out, raw_err) = match login_output {
         Some(output) => output,
         None => (stdout_task.await.unwrap_or_default(), stderr_task.await.unwrap_or_default()),
     };
