@@ -271,10 +271,12 @@ export class ChromeDriver {
             : null;
           const state = await this.evaluate(t.id, `(() => {
             const text = (document.body && document.body.innerText) || '';
+            const sel = ${JSON.stringify(check.loggedInSelector || '')};
             return {
               href: String(location.href || ''),
               text: text.slice(0, 4000),
-              hasLoggedInMark: Boolean(document.querySelector(${JSON.stringify(check.loggedInSelector || '')} || 'body')),
+              // No selector means the platform declared no marker: that is "no evidence", not "signed in".
+              hasLoggedInMark: sel ? Boolean(document.querySelector(sel)) : false,
             };
           })()`).catch(() => null);
           if (!state) continue;

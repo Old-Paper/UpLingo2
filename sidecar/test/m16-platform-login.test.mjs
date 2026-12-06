@@ -132,6 +132,19 @@ test('checkPlatformLogin never throws: a broken page read becomes a readable fai
   assert.match(res.reason, /没有登录|读不到/);
 });
 
+test('a platform with no logged-in marker is never called signed in just because the page has a body', async () => {
+  // The page reports `hasLoggedInMark: false` — exactly what the injected expression now yields when the platform
+  // declared no selector. Previously the selector defaulted to 'body', which always exists, so every such platform
+  // read as signed in and its signed-out scrape looked like "structure changed".
+  const drv = makeDriver({
+    cookies: [],
+    page: { href: 'https://studio.youtube.com/', text: '登录 以查看您的频道', hasLoggedInMark: false },
+  });
+  const res = await drv.checkPlatformLogin('youtube');
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /没有登录/);
+});
+
 test('checkLogin now runs a native check for every shipped platform instead of skipping them', async () => {
   const drv = makeDriver({
     cookies: [cookie('SESSDATA', '.bilibili.com'), cookie('auth_token', '.x.com')],

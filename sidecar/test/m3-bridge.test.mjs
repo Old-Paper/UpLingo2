@@ -15,6 +15,20 @@ test('parseMetricNumber and resolveFollowerSeries handle localized numbers and b
   assert.equal(parseMetricNumber('1.2万'), 12000);
   assert.equal(parseMetricNumber('6,017'), 6017);
   assert.equal(parseMetricNumber('5.3K'), 5300);
+  // A placeholder a half-rendered page leaves behind is "no value", never NaN: NaN survives `!= null`, so it used to
+  // be written into a follower snapshot as if it were a count.
+  assert.equal(parseMetricNumber('.'), null);
+  assert.equal(parseMetricNumber('..'), null);
+  assert.equal(parseMetricNumber('.5'), null);
+  assert.equal(parseMetricNumber('万'), null);
+  assert.equal(parseMetricNumber(''), null);
+  assert.equal(parseMetricNumber('abc'), null);
+  assert.equal(parseMetricNumber(Number.NaN), null);
+  assert.equal(parseMetricNumber(Number.POSITIVE_INFINITY), null);
+  assert.equal(parseMetricNumber('Infinity'), null);
+  // Zero is a real count and must survive.
+  assert.equal(parseMetricNumber(0), 0);
+  assert.equal(parseMetricNumber('0'), 0);
 
   const series = resolveFollowerSeries(
     {
