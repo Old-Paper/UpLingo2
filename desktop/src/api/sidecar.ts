@@ -29,6 +29,8 @@ export interface SidecarPlatformHealthDto {
   platform: string;
   slug: string;
   loggedIn: boolean;
+  /** Not checked (no rules, no browser): neither signed in nor signed out. */
+  skipped?: boolean;
   detail: string;
 }
 

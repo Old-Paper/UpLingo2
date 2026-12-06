@@ -50,6 +50,9 @@ pub struct SidecarPlatformHealthDto {
     pub platform: String,
     pub slug: String,
     pub logged_in: bool,
+    /// The platform could not be checked (no rules, no browser). Neither signed in nor signed out: recording it as
+    /// signed out would show an "expired login" dot for a platform nothing was learnt about.
+    pub skipped: bool,
     pub detail: String,
 }
 
@@ -192,20 +195,28 @@ pub fn parse_doctor_platform_states(output: &str) -> Vec<SidecarPlatformHealthDt
             continue;
         };
         let rhs_trim = rhs.trim();
-        let (logged_in, detail) = if let Some(rest) = rhs_trim.strip_prefix('✅') {
+        let (logged_in, skipped, detail) = if let Some(rest) = rhs_trim.strip_prefix('✅') {
             let d = rest.trim();
-            (true, if d.is_empty() { "已登录".to_string() } else { d.to_string() })
+            (true, false, if d.is_empty() { "已登录".to_string() } else { d.to_string() })
         } else if let Some(rest) = rhs_trim.strip_prefix('❌') {
             let d = rest.trim();
-            (false, if d.is_empty() { "未登录".to_string() } else { d.to_string() })
+            (false, false, if d.is_empty() { "未登录".to_string() } else { d.to_string() })
+        } else if let Some(rest) = rhs_trim.strip_prefix('⚠') {
+            // "\u{26a0}\u{fe0f}" and a bare "\u{26a0}" both mean the same thing: not checked, not a failure. The emoji
+            // presentation selector has to go too, or it ends up inside the detail text.
+            let d = rest.trim_start_matches('\u{fe0f}').trim();
+            (false, true, if d.is_empty() { "暂不支持体检".to_string() } else { d.to_string() })
         } else if rhs_trim.contains('✅') {
-            (true, rhs_trim.replace('✅', "").trim().to_string())
+            (true, false, rhs_trim.replace('✅', "").trim().to_string())
         } else if rhs_trim.contains('❌') {
-            (false, rhs_trim.replace('❌', "").trim().to_string())
+            (false, false, rhs_trim.replace('❌', "").trim().to_string())
+        } else if rhs_trim.contains('⚠') {
+            let d = rhs_trim.replace('⚠', "").replace('\u{fe0f}', "").trim().to_string();
+            (false, true, d)
         } else if rhs_trim.starts_with("已登录") {
-            (true, rhs_trim.to_string())
+            (true, false, rhs_trim.to_string())
         } else if rhs_trim.starts_with("未登录") || rhs_trim.starts_with("登录检查失败") {
-            (false, rhs_trim.to_string())
+            (false, false, rhs_trim.to_string())
         } else {
             continue;
         };
@@ -213,6 +224,7 @@ pub fn parse_doctor_platform_states(output: &str) -> Vec<SidecarPlatformHealthDt
             platform: platform.to_string(),
             slug: slug.to_string(),
             logged_in,
+            skipped,
             detail,
         });
     }
@@ -970,6 +982,8 @@ B站：✅ 已登录
 小红书：❌ Cookie 已过期，请重新扫码
 视频号：✅ 已登录
 YouTube: ❌ 未登录
+X：⚠️ 该平台还没有配置登录检测规则
+Instagram：⚠️ 暂不支持体检
 未知行：忽略
 ";
         let states = parse_doctor_platform_states(sample);
@@ -980,25 +994,43 @@ YouTube: ❌ 未登录
                     platform: "B站".to_string(),
                     slug: "bilibili".to_string(),
                     logged_in: true,
+                    skipped: false,
                     detail: "已登录".to_string(),
                 },
                 SidecarPlatformHealthDto {
                     platform: "小红书".to_string(),
                     slug: "xhs".to_string(),
                     logged_in: false,
+                    skipped: false,
                     detail: "Cookie 已过期，请重新扫码".to_string(),
                 },
                 SidecarPlatformHealthDto {
                     platform: "视频号".to_string(),
                     slug: "channels".to_string(),
                     logged_in: true,
+                    skipped: false,
                     detail: "已登录".to_string(),
                 },
                 SidecarPlatformHealthDto {
                     platform: "YouTube".to_string(),
                     slug: "youtube".to_string(),
                     logged_in: false,
+                    skipped: false,
                     detail: "未登录".to_string(),
+                },
+                SidecarPlatformHealthDto {
+                    platform: "X".to_string(),
+                    slug: "x".to_string(),
+                    logged_in: false,
+                    skipped: true,
+                    detail: "该平台还没有配置登录检测规则".to_string(),
+                },
+                SidecarPlatformHealthDto {
+                    platform: "Instagram".to_string(),
+                    slug: "instagram".to_string(),
+                    logged_in: false,
+                    skipped: true,
+                    detail: "暂不支持体检".to_string(),
                 },
             ]
         );
