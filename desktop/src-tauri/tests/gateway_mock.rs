@@ -1111,6 +1111,93 @@ async fn tikhub_all_32_business_routes_plus_diagnostics_and_query_encoding() {
 }
 
 #[tokio::test]
+async fn tikhub_account_lookup_surfaces_friendly_upstream_failure_with_request_id() {
+    // 用户实际遇到的场景：在「添加账号 → 查找主页」里输入小红书昵称，
+    // TikHub 的抓取节点临时失败，回了 400 + 英文模板。以前这条路径会把
+    // `Request failed. Please retry. ...` 原文直接抛给用户，看着像自己填错了。
+    let server = start_mock_server(|req, _| match req.path.as_str() {
+        "/api/v1/xiaohongshu/app_v2/search_users" => MockReply::json(
+            400,
+            &json!({
+                "detail": {
+                    "code": 400,
+                    "request_id": "6babc896-6dc5-49c5-82d4-3246ffc43a44",
+                    "message": "Request failed. Please retry. Check the docs below to verify your parameters.",
+                    "message_zh": "请求失败，请重试。请查看下方文档核对参数。"
+                }
+            }),
+        ),
+        _ => MockReply::json(404, &json!({})),
+    })
+    .await;
+
+    let gw = TikHubGateway::with_base_url(
+        SecretString::new("tikhub_lookup_key".to_string()),
+        &server.base_url,
+        None,
+    )
+    .unwrap();
+
+    let err = gw
+        .resolve_account(Platform::Xiaohongshu, "纸巾Paper 小红书")
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status_code(), Some(400));
+    let text = err.to_string();
+    assert!(
+        text.contains("上游抓取节点临时失败（上游建议重试）"),
+        "expected friendly wording, got: {text}"
+    );
+    assert!(
+        text.contains("request_id: 6babc896-6dc5-49c5-82d4-3246ffc43a44"),
+        "expected request_id preserved, got: {text}"
+    );
+    assert!(!text.contains("Please retry"), "raw english leaked: {text}");
+    assert!(!text.contains("tikhub_lookup_key"), "secret leaked: {text}");
+
+    // 搜索关键词路径同样要给出中文提示。
+    let search_err = gw
+        .search_users(Platform::Xiaohongshu, "纸巾Paper", None)
+        .await
+        .unwrap_err();
+    assert!(search_err
+        .to_string()
+        .contains("上游抓取节点临时失败（上游建议重试）"));
+}
+
+#[tokio::test]
+async fn tikhub_account_lookup_keeps_other_400_details_verbatim() {
+    // 只有「上游建议重试」的 400 才改写文案；其它 400（例如参数确实不对）
+    // 必须保留上游给的具体说明，否则用户无从修正输入。
+    let server = start_mock_server(|req, _| match req.path.as_str() {
+        "/api/v1/xiaohongshu/app_v2/search_users" => MockReply::json(
+            400,
+            &json!({"detail": {"code": 400, "message_zh": "keyword 不能包含特殊字符"}}),
+        ),
+        _ => MockReply::json(404, &json!({})),
+    })
+    .await;
+
+    let gw = TikHubGateway::with_base_url(
+        SecretString::new("tikhub_lookup_key".to_string()),
+        &server.base_url,
+        None,
+    )
+    .unwrap();
+
+    let err = gw
+        .resolve_account(Platform::Xiaohongshu, "纸巾Paper 小红书")
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("keyword 不能包含特殊字符"),
+        "specific upstream detail must survive, got: {text}"
+    );
+    assert!(!text.contains("上游抓取节点临时失败"), "got: {text}");
+}
+
+#[tokio::test]
 async fn tikhub_rejects_redirects_and_upstream_base_response_errors_and_redacts_secrets() {
     let server = start_mock_server(|req, _| match req.path.as_str() {
         "/api/v1/douyin/web/fetch_one_video_by_share_url" => MockReply::json(

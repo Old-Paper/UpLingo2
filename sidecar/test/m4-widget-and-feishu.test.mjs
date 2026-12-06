@@ -10,10 +10,28 @@ import { createNotifier, formatCohortCardText, formatDailyTelemetryText, toFeish
 import {
   defaultTunnelFilePath,
   detectLanHost,
+  renderWidgetScript,
   startTunnelIfConfigured,
   startWidgetServer,
   timingSafeTokenEqual,
 } from '../src/widget-server.mjs';
+
+test('renderWidgetScript keeps $ patterns in the token and base URL literal', () => {
+  // A hand-edited config.json can hold a token or publicUrl containing a dollar sign.
+  // String.prototype.replaceAll still expands `$&`, `` $` ``, `$'` and `$$` inside a
+  // plain string replacement, which spliced fragments of the template into the token
+  // and made every request from the installed widget fail with 401.
+  const token = "abc$&def$`ghi$'jkl$0mno";
+  const baseUrl = 'http://192.168.1.9:8787/$&/x';
+  const out = renderWidgetScript('inchwise-widget.js', baseUrl, token);
+
+  assert.ok(out.includes(`const TOKEN = ${JSON.stringify(token)};`), out.slice(0, 200));
+  assert.ok(out.includes(`const BASE_URL = ${JSON.stringify(baseUrl)};`), out.slice(0, 200));
+  assert.ok(!out.includes('__WIDGET_TOKEN__'));
+  assert.ok(!out.includes('__INCHWISE_URL__'));
+  // The rest of the template is untouched.
+  assert.match(out, /Script\.complete\(\)/);
+});
 
 test('Feishu cards cover awaiting_user, login-expired, schedule-mismatch, pending-queued, and cohort-review', () => {
   const cAwait = toFeishuCard('👉 评论区网络\n视频号：待你点发布（已核对定时）', { brand: '墨点实验室' });
@@ -54,6 +72,11 @@ test('timingSafeTokenEqual handles unequal lengths cleanly', () => {
 });
 
 test('Read-only Widget HTTP server enforces token auth, rejects writes, serves dual-brand active data & sips thumbnail', async (t) => {
+  // [FORK-FIX]: This fixture uses the Swift CLI's --seed-extended-accounts flag and sips.
+  if (process.platform === 'win32') {
+    t.skip('The extended-accounts and sips fixture requires macOS');
+    return;
+  }
   const cfg = loadConfig();
   if (!isExecutableFile(cfg.inchwiseBin)) {
     t.skip('Build Inchwise or set INCHWISE_BIN to run the native widget integration');

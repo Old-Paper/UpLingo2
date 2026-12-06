@@ -259,8 +259,16 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
     render(<App />);
     await screen.findByTestId('account-detail-header');
 
-    // Delete active account (accB) via overflow menu
-    fireEvent.click(screen.getByTestId('account-more-menu-btn'));
+    // Delete active account (accB) via overflow menu.
+    // The accounts page is lazily loaded, so the tree can be replaced by a remount
+    // right after a query resolves. Clicking a detached node silently does nothing,
+    // so retry the open until the menu actually exists instead of asserting once.
+    await waitFor(() => {
+      if (!screen.queryByTestId('account-delete-btn')) {
+        fireEvent.click(screen.getByTestId('account-more-menu-btn'));
+      }
+      expect(screen.getByTestId('account-delete-btn')).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByTestId('account-delete-btn'));
     fireEvent.click(screen.getByTestId('account-confirm-delete-btn'));
 
@@ -344,12 +352,22 @@ describe('AccountsPage & AccountConnectModal (FI-12b) comprehensive behavior', (
     window.__INCHWISE_MOCK_BRIDGE__ = bridge;
     render(<App />);
 
-    // Snapshot history is cleanly collapsed by default -> expand to inspect pagination
-    const historySection = await screen.findByTestId('snapshot-history-section');
+    // Snapshot history is cleanly collapsed by default -> expand to inspect pagination.
+    // The accounts page is lazily loaded, so a late snapshot update can remount the
+    // tree; re-query the section each time instead of holding a detached node.
+    await screen.findByTestId('snapshot-history-section');
     fireEvent.click(screen.getByTestId('snapshots-disclosure-toggle'));
-    expect(within(historySection).getAllByRole('row')).toHaveLength(15); // 1 header + 14 rows
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId('snapshot-history-section')).getAllByRole('row'),
+      ).toHaveLength(15); // 1 header + 14 rows
+    });
     fireEvent.click(screen.getByTestId('snapshots-toggle-all-btn'));
-    expect(within(historySection).getAllByRole('row')).toHaveLength(17);
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId('snapshot-history-section')).getAllByRole('row'),
+      ).toHaveLength(17);
+    });
 
     // Work cover error fallback
     const workImg = screen.getByAltText('账号作品裂图兜底');

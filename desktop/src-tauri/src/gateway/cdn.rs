@@ -87,6 +87,18 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
     clean == domain || clean.ends_with(&format!(".{domain}"))
 }
 
+/// Case-insensitive ASCII prefix strip that never splits a UTF-8 character.
+/// `str::get(..prefix.len())` returns `None` instead of panicking when the byte
+/// index falls inside a multi-byte character.
+fn strip_ascii_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        value.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
 pub fn is_allowed_cdn_host(host: &str) -> bool {
     ALLOWED_IMAGE_CDN_DOMAINS
         .iter()
@@ -101,8 +113,10 @@ pub fn https_upgrade_url(raw: &str) -> Option<Url> {
     }
     let secured = if raw.starts_with("//") {
         format!("https:{raw}")
-    } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
-        format!("https://{}", &raw[7..])
+    } else if let Some(rest) = strip_ascii_prefix_ci(raw, "http://") {
+        // `raw[..7]` would panic when byte 7 lands inside a multi-byte character
+        // (e.g. `"http:中"`), and this input comes straight from upstream JSON.
+        format!("https://{rest}")
     } else {
         raw.to_string()
     };
@@ -431,4 +445,48 @@ pub fn extract_video_stream_urls(platform: Platform, root_data: &Value) -> Vec<U
     urls.into_iter()
         .filter(|u| seen.insert(u.as_str().to_string()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_upgrade_url_never_panics_on_multibyte_boundary() {
+        // `"http:"` is 5 bytes, so byte index 7 lands inside the 3-byte `中`.
+        // The old `raw[..7]` sliced a non-char boundary and aborted the process;
+        // upstream JSON controls this string, so a malformed CDN URL must only
+        // yield `None`.
+        assert!(https_upgrade_url("http:中").is_none());
+        assert!(https_upgrade_url("http:中文").is_none());
+        assert!(https_upgrade_url("ht中p://example.com/a.jpg").is_none());
+        assert!(https_upgrade_url("中中中中中中中中").is_none());
+        assert!(https_upgrade_url("http:/").is_none());
+    }
+
+    #[test]
+    fn https_upgrade_url_still_upgrades_plain_http_and_protocol_relative() {
+        let upgraded = https_upgrade_url("http://hdslb.com/a.jpg").expect("http must upgrade");
+        assert_eq!(upgraded.scheme(), "https");
+        assert_eq!(upgraded.as_str(), "https://hdslb.com/a.jpg");
+
+        let upper = https_upgrade_url("HTTP://hdslb.com/a.jpg").expect("case-insensitive prefix");
+        assert_eq!(upper.as_str(), "https://hdslb.com/a.jpg");
+
+        let relative = https_upgrade_url("//hdslb.com/a.jpg").expect("protocol-relative");
+        assert_eq!(relative.as_str(), "https://hdslb.com/a.jpg");
+
+        // Already https, but non-default port and userinfo stay rejected.
+        assert!(https_upgrade_url("https://hdslb.com:8443/a.jpg").is_none());
+        assert!(https_upgrade_url("https://user:pass@hdslb.com/a.jpg").is_none());
+    }
+
+    #[test]
+    fn strip_ascii_prefix_ci_is_byte_index_safe() {
+        assert_eq!(strip_ascii_prefix_ci("http://x", "http://"), Some("x"));
+        assert_eq!(strip_ascii_prefix_ci("HtTp://x", "http://"), Some("x"));
+        assert_eq!(strip_ascii_prefix_ci("http:中", "http://"), None);
+        assert_eq!(strip_ascii_prefix_ci("中", "http://"), None);
+        assert_eq!(strip_ascii_prefix_ci("https://x", "http://"), None);
+    }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   hideTrayCard,
+  invokeIpc,
   isTauriRuntime,
   listenIpc,
   openAccountFromTray,
@@ -8,7 +9,6 @@ import {
   refreshAllAccounts,
   showMainWindow,
   subscribeRefreshProgress,
-  subscribeSystemThemeChanged,
   type GatewayRefreshProgressEvent,
 } from '../api';
 import { sidecarCollect } from '../api/sidecar';
@@ -34,16 +34,14 @@ import {
   useUiPreferences,
 } from '../state/preferences';
 import { useWorkspace } from '../state/workspace';
-import {
-  applyBackendSystemTheme,
-  setThemeOverride,
-  subscribeSystemTheme,
-} from '../styles/theme';
+import { isWindowsDesktopRuntime, startDesktopSystemThemeSync } from '../styles/desktopSystemTheme';
+import { setThemeOverride, subscribeSystemTheme } from '../styles/theme';
 import { TraySparkline } from './TraySparkline';
 
 export function TrayApp() {
   const { snapshot, loading, refreshSnapshot } = useWorkspace();
   const { preferences, reloadPreferences } = useUiPreferences();
+  const windowsDesktop = isWindowsDesktopRuntime();
 
   const [selectedBrand, setSelectedBrand] = useState<string | null>(null);
   const [todayDay, setTodayDay] = useState<string>(() => getLocalTodayDay());
@@ -108,6 +106,7 @@ export function TrayApp() {
     };
 
     const onFocus = () => {
+      if (windowsDesktop) return;
       if (isTauriRuntime()) {
         if (!isPresentedRef.current) {
           triggerOpen(true);
@@ -118,10 +117,13 @@ export function TrayApp() {
         scheduleSmoothSync(0);
       }
     };
+    // [FORK-FIX]: Let the native Windows focus event own dismissal. A DOM blur
+    // can occur without the WebView2 controller losing focus.
     const onBlur = () => {
-      triggerClose();
+      if (!windowsDesktop) triggerClose();
     };
     const onVisibilityChange = () => {
+      if (windowsDesktop) return;
       if (document.visibilityState === 'visible') {
         scheduleSmoothSync(isTauriRuntime() ? 180 : 0);
       } else {
@@ -142,43 +144,25 @@ export function TrayApp() {
       const latest = readUiPreferences();
       setThemeOverride(latest.themeOverride);
     });
+    const backendTheme = startDesktopSystemThemeSync();
     let cancelled = false;
-    let stopBackendTheme: (() => void) | undefined;
-    let stopTrayOpened: (() => void) | undefined;
-    let stopTrayClosed: (() => void) | undefined;
-
-    void subscribeSystemThemeChanged((payload) => {
-      applyBackendSystemTheme(payload.theme);
-      const latest = readUiPreferences();
-      if (latest.themeOverride === 'system') {
-        setThemeOverride('system');
-      }
-    }).then((unlisten) => {
-      if (cancelled) {
-        unlisten();
-      } else {
-        stopBackendTheme = unlisten;
-      }
-    });
+    const stopTrayListeners: (() => void)[] = [];
+    const rememberUnlisten = (unlisten: () => void) => {
+      if (cancelled) unlisten();
+      else stopTrayListeners.push(unlisten);
+    };
 
     if (isTauriRuntime()) {
-      void listenIpc<void>('tray://opened', () => {
-        if (mountedRef.current) {
-          triggerOpen(true);
-        }
-      }).then((unlisten) => {
-        if (cancelled) unlisten();
-        else stopTrayOpened = unlisten;
-      });
+      const opened = listenIpc<void>('tray://opened', () => {
+        if (!cancelled) triggerOpen(true);
+      }).then(rememberUnlisten);
+      const closed = listenIpc<void>('tray://closed', () => {
+        if (!cancelled) triggerClose();
+      }).then(rememberUnlisten);
 
-      void listenIpc<void>('tray://closed', () => {
-        if (mountedRef.current) {
-          triggerClose();
-        }
-      }).then((unlisten) => {
-        if (cancelled) unlisten();
-        else stopTrayClosed = unlisten;
-      });
+      void Promise.all([opened, closed, backendTheme.ready]).then(async () => {
+        if (windowsDesktop && !cancelled) await invokeIpc<void>('tray_card_ready');
+      }).catch((error: unknown) => console.error('Could not initialize the tray card', error));
     }
 
     return () => {
@@ -193,11 +177,10 @@ export function TrayApp() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown);
       stopSystemTheme();
-      stopBackendTheme?.();
-      stopTrayOpened?.();
-      stopTrayClosed?.();
+      backendTheme.stop();
+      stopTrayListeners.forEach((stop) => stop());
     };
-  }, [scheduleSmoothSync]);
+  }, [scheduleSmoothSync, windowsDesktop]);
 
   const trend = useMemo(
     () =>
@@ -437,6 +420,10 @@ export function TrayApp() {
           ? '加载中…'
           : formatUpdateTimeLabel(latestCapturedAt, todayDay);
 
+  // [FORK-FIX]: Keep the rendered Windows card ready while the native window is
+  // hidden. Opening from opacity zero would expose the WebView's backing surface.
+  const presentation = isTrayPresented ? 'open' : 'closed';
+
   const displayPlatformSeries = useMemo(() => {
     if (trend.platformSeries.length <= 5) return trend.platformSeries;
     return [...trend.platformSeries].sort(
@@ -444,11 +431,12 @@ export function TrayApp() {
     );
   }, [trend.platformSeries]);
 
+
   return (
-    <div className="tray-viewport" data-testid="tray-card-root">
+    <div className={windowsDesktop ? 'tray-viewport tray-viewport--windows' : 'tray-viewport'} data-testid="tray-card-root">
       <div
-        key={isTrayPresented ? `open-${openSeq}` : 'closed'}
-        className={isTrayPresented ? 'tray-shell tray-shell--open' : 'tray-shell tray-shell--closed'}
+        key={windowsDesktop ? undefined : isTrayPresented ? `open-${openSeq}` : presentation}
+        className={`tray-shell tray-shell--${windowsDesktop ? 'windows' : presentation}`}
       >
         <div className="tray-dot-band" aria-hidden="true" />
         <div className="tray-content">

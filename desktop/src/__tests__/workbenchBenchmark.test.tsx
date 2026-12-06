@@ -131,7 +131,14 @@ describe('FI-14c BenchmarkPage, BenchmarkAccountModal & Cross-Page Schedule Pref
     );
 
     // Speed 1.5× (via dropdown) & ±3s seek & ⌘T timecode insertion
-    fireEvent.click(screen.getByTestId('benchmark-speed-trigger'));
+    // The video stage can be remounted by a late state update, so a single click on a
+    // detached trigger would be a no-op. Retry until the popover really opens.
+    await waitFor(() => {
+      if (!screen.queryByTestId('benchmark-speed-1.5')) {
+        fireEvent.click(screen.getByTestId('benchmark-speed-trigger'));
+      }
+      expect(screen.getByTestId('benchmark-speed-1.5')).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByTestId('benchmark-speed-1.5'));
     expect(screen.getByTestId('benchmark-speed-trigger')).toHaveTextContent('1.5×');
     fireEvent.click(screen.getByTestId('benchmark-seek-forward'));
@@ -521,6 +528,53 @@ describe('FI-14c BenchmarkPage, BenchmarkAccountModal & Cross-Page Schedule Pref
     const dlBtns = await screen.findAllByText('下载拉片');
     fireEvent.click(dlBtns[0]);
     expect(await screen.findByTestId('benchmark-video-detail')).toBeInTheDocument();
+  });
+
+  it('refuses to invent a placeholder link when a blogger work has no resolvable URL', async () => {
+    const { bridge } = await setupBenchmarkWorkspace();
+    const blogger = (await bridge.invoke('add_benchmark_account', {
+      input: {
+        platform: 'B站',
+        binding: '98765001',
+        name: '无链接博主',
+        url: 'https://space.bilibili.com/98765001',
+      },
+    })) as { id: string };
+    bridge.seedBenchmarkWorks(blogger.id, {
+      fetchedAt: '2026-12-01T09:00:00Z',
+      works: [
+        {
+          id: 'work-without-url',
+          title: '没有原链接的作品',
+          url: null,
+          publishedAt: '2026-11-20T10:00:00Z',
+          fetchedAt: '2026-12-01T09:00:00Z',
+          views: 12000,
+          likes: 300,
+          comments: 12,
+          shares: 4,
+          collects: 30,
+          previousValues: null,
+          pageIndex: 0,
+          coverUrl: null,
+        },
+      ],
+    });
+
+    render(<App />);
+    expect(await screen.findByTestId('benchmark-page')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('benchmark-tab-bloggers'));
+    fireEvent.click(await screen.findByTestId(`benchmark-blogger-row-${blogger.id}`));
+
+    const downloadBtn = await screen.findByTestId('blogger-download-study-work-without-url');
+    fireEvent.click(downloadBtn);
+
+    // The entry must not be created with a fabricated `https://example.com/...` source URL: the
+    // backend link parser rejects any host it does not recognise, so such an entry could never be
+    // downloaded and would just sit in 拉片库 as a permanent failure.
+    expect(await screen.findByTestId('blogger-error')).toHaveTextContent('没有可用的原链接');
+    expect(bridge.buildWorkspaceSnapshot().benchmarkVideos).toHaveLength(0);
+    expect(screen.getByTestId('blogger-download-study-work-without-url')).toBeInTheDocument();
   });
 
   it('aborts quick-add video switch on failed notes flush, resets filter retry latch on clear, and preserves active blob URL when replace fails', async () => {
@@ -1262,8 +1316,14 @@ describe('FI-14c BenchmarkPage, BenchmarkAccountModal & Cross-Page Schedule Pref
     expect(afterVideoUndo.find((v) => v.id === 'bv-seq-2')?.playbackUrl).toBe('blob:http://localhost/seq-2.mp4');
 
     // 2. Remove benchmark blogger -> Cmd+Z restores original ID, snapshots, and works cache
-    fireEvent.click(screen.getByTestId('benchmark-tab-bloggers'));
-    expect(await screen.findByTestId('benchmark-blogger-detail')).toBeInTheDocument();
+    // Retry the tab switch: a late state update can replace the page and turn the
+    // first click on a detached tab button into a silent no-op.
+    await waitFor(() => {
+      if (!screen.queryByTestId('benchmark-blogger-detail')) {
+        fireEvent.click(screen.getByTestId('benchmark-tab-bloggers'));
+      }
+      expect(screen.getByTestId('benchmark-blogger-detail')).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByTestId('blogger-remove-btn'));
     fireEvent.click(await screen.findByTestId('blogger-confirm-remove-btn'));
     await waitFor(() => {

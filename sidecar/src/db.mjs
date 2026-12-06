@@ -59,6 +59,15 @@ export function openSidecarDB(dbPathArg) {
     recentLogs: (eid, n = 40) => db.prepare('SELECT * FROM logs WHERE episode_id=? ORDER BY id DESC LIMIT ?').all(eid, n).reverse(),
     getMeta: (k) => (db.prepare('SELECT value FROM meta WHERE key=?').get(k) || {}).value,
     setMeta: (k, v) => db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)),
+    /// A login run leaves the browser open so the user can sign in. Background runs (collect / comments) must not
+    /// close it meanwhile, or the page the user is looking at vanishes mid-sign-in and the next run opens its own.
+    setLoginKeepAlive: (key, untilMs) => db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(`chrome:login:${key}`, String(untilMs)),
+    loginKeepAliveActive: (key, nowMs = Date.now()) => {
+      const row = db.prepare('SELECT value FROM meta WHERE key=?').get(`chrome:login:${key}`) || {};
+      const until = Number(row.value);
+      return Number.isFinite(until) && until > nowMs;
+    },
     /// One statement, so two processes can't both see the brand's Chrome free and both take it.
     acquireLease(brandKey, owner, ttlMs = 15 * 60000) {
       const tNow = new Date();

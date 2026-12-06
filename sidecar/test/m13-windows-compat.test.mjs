@@ -748,3 +748,96 @@ test('loadConfig and ensureBrandProfile tolerate UTF-8 BOM in config.json (Power
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a broken config.json names the file instead of surfacing a bare JSON syntax error', () => {
+  // A hand-edited or half-written config used to fail with `Unexpected token } in JSON at
+  // position 812`, which says nothing about which file to open.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inchwise-m13-badjson-'));
+  try {
+    const cfgPath = path.join(dir, 'config.json');
+    fs.writeFileSync(cfgPath, '{ "defaultBrand": "纸巾Paper", ', 'utf8');
+    assert.throws(
+      () => loadConfig(cfgPath, { supportRoot: path.join(dir, 'support') }),
+      (err) => {
+        assert.match(err.message, /配置文件不是合法的 JSON/);
+        assert.ok(err.message.includes(cfgPath), 'the message must name the offending file');
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a malformed CDP frame never wedges the connection: later frames still resolve', async () => {
+  // A non-JSON frame used to throw out of `ws.onmessage`. The listener stayed dead, every
+  // in-flight `waiting` promise hung until its 180s timeout, and the sidecar looked frozen.
+  const profileDir = 'C:\\Users\\Default User\\AppData\\Roaming\\Inchwise\\sidecar\\profiles\\modian';
+  const winEnv = {
+    SystemRoot: 'C:\\Windows',
+    LOCALAPPDATA: 'C:\\Users\\Default User\\AppData\\Local',
+    TEMP: 'C:\\Users\\Default User\\AppData\\Local\\Temp',
+  };
+  const quietFs = { mkdirSync() {}, chmodSync() {}, existsSync: () => true };
+  const okFetch = async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9333/x' }) });
+
+  let sock = null;
+  const commands = [];
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 1;
+      sock = this;
+      // The shim awaits `onopen`; resolve on the next tick like a real socket would.
+      queueMicrotask(() => this.onopen && this.onopen());
+    }
+    send(payload) {
+      const msg = JSON.parse(payload);
+      commands.push(msg);
+      // Answer every command, but first push a frame that is not JSON at all.
+      queueMicrotask(() => {
+        this.onmessage({ data: 'not json at all <<<' });
+        const replies = {
+          'Target.createTarget': { targetId: `target-${msg.id}` },
+          'Target.attachToTarget': { sessionId: `session-${msg.id}` },
+          'Page.navigate': msg.params.url === 'https://unavailable.invalid/' ? { errorText: 'net::ERR_NAME_NOT_RESOLVED' } : {},
+        };
+        const result = replies[msg.method] || { ok: true, echoed: msg.method };
+        this.onmessage({ data: JSON.stringify({ id: msg.id, result }) });
+      });
+    }
+    close() {}
+  }
+
+  const shim = createChromeShim(
+    { brand: '墨点实验室', key: 'modian', chromePort: 9333, userDataDir: profileDir, chromeBin: 'C:\\Chrome\\chrome.exe' },
+    {
+      platform: 'win32',
+      env: winEnv,
+      fetch: okFetch,
+      fs: quietFs,
+      WebSocket: FakeWebSocket,
+      // Chrome is already running on this port with our own profile.
+      processCommand: () => `chrome.exe --user-data-dir="${profileDir}" --remote-debugging-port=9333`,
+    },
+  );
+
+  const info = await shim.chrome.tabs.get(1).catch((err) => ({ error: String(err) }));
+  // Tab 1 was never created, so the shim rejects locally without touching the socket.
+  assert.ok(info && info.error, 'unknown tab ids are rejected before any CDP round trip');
+
+  const created = await shim.chrome.tabs.create({ url: 'about:blank' });
+  assert.equal(typeof created.id, 'number');
+  assert.ok(sock, 'the shim connected through the injected WebSocket');
+
+  // A live round trip proves the listener survived the malformed frame above.
+  const echoed = await shim.chrome.debugger.sendCommand({ tabId: created.id }, 'Page.enable', {});
+  assert.deepEqual(echoed, { ok: true, echoed: 'Page.enable' });
+
+  await assert.rejects(shim.chrome.tabs.create({ url: 'https://unavailable.invalid/' }), /ERR_NAME_NOT_RESOLVED/);
+  assert.equal(commands.at(-3).method, 'Page.enable');
+  assert.equal(commands.at(-2).method, 'Page.navigate');
+  const failedTarget = commands.findLast((msg) => msg.method === 'Target.createTarget');
+  assert.deepEqual(commands.at(-1).params, { targetId: `target-${failedTarget.id}` });
+  assert.equal(commands.at(-1).method, 'Target.closeTarget');
+  shim.closeConnection();
+});

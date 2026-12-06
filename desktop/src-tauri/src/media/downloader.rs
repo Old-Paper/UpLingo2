@@ -1,3 +1,4 @@
+use crate::process_tree::{self, Command};
 use super::image_cache::detect_and_validate_raster_image;
 use super::{
     atomic_move_file_sync, atomic_write_bytes_sync, ensure_controlled_subdir_0700_sync,
@@ -470,6 +471,26 @@ pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if is_ipv4_mapped || is_ipv4_compatible || is_ipv4_translated || is_nat64_well_known {
         let embedded = Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
         return is_blocked_ipv4(embedded);
+    }
+
+    // 6to4 (2002::/16) carries the IPv4 destination in bytes 2..6, and Teredo
+    // (2001:0::/32) carries the IPv4 server in bytes 4..8 plus the obfuscated
+    // (XOR 0xFF) client in bytes 12..16. Both are reachable over the public IPv6
+    // internet and tunnel straight to the embedded IPv4, so a host literal such as
+    // `2002:a9fe:a9fe::` would otherwise slip past the checks above and reach
+    // 169.254.169.254.
+    if bytes[0] == 0x20 && bytes[1] == 0x02 {
+        return is_blocked_ipv4(Ipv4Addr::new(bytes[2], bytes[3], bytes[4], bytes[5]));
+    }
+    if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 {
+        let server = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+        let client = Ipv4Addr::new(
+            !bytes[12],
+            !bytes[13],
+            !bytes[14],
+            !bytes[15],
+        );
+        return is_blocked_ipv4(server) || is_blocked_ipv4(client);
     }
 
     false
@@ -1846,27 +1867,19 @@ async fn run_ytdlp_with_process_tree_kill(
     cancel: &DownloadCancelToken,
     progress: &Arc<dyn Fn(BenchmarkDownloadProgress) + Send + Sync>,
 ) -> Result<CommandOutcome, MediaError> {
-    #[cfg(windows)]
-    use crate::sidecar::{WindowsJobGuard, WindowsJobPolicy};
-
-    let mut cmd = tokio::process::Command::new(executable);
+    let mut cmd = Command::new(executable);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
 
-    crate::sidecar::configure_subprocess_platform(&mut cmd);
-
-    let mut child = cmd.spawn().map_err(|err| {
+    // [FORK-FIX]: stop yt-dlp and its FFmpeg descendants together.
+    let (mut child, mut tree) = process_tree::spawn(&mut cmd).map_err(|err| {
         MediaError::ExternalTool(format!(
             "failed to launch '{}': {err}",
             executable.display()
         ))
     })?;
-
-    #[cfg(windows)]
-    let job_guard = WindowsJobGuard::create_and_assign(&child, WindowsJobPolicy::KillOnClose);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1924,19 +1937,13 @@ async fn run_ytdlp_with_process_tree_kill(
 
     let status = tokio::select! {
         _ = cancel.cancelled() => {
-            #[cfg(windows)]
-            crate::sidecar::kill_child_tree(&mut child, false, job_guard.as_ref()).await;
-            #[cfg(not(windows))]
-            crate::sidecar::kill_child_tree(&mut child, false).await;
+            tree.kill(&mut child, false).await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             return Err(MediaError::Cancelled);
         }
         _ = &mut sleep_timeout => {
-            #[cfg(windows)]
-            crate::sidecar::kill_child_tree(&mut child, false, job_guard.as_ref()).await;
-            #[cfg(not(windows))]
-            crate::sidecar::kill_child_tree(&mut child, false).await;
+            tree.kill(&mut child, false).await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             return Err(MediaError::Timeout("下载超时，请检查网络后重试。".into()));
@@ -1946,6 +1953,7 @@ async fn run_ytdlp_with_process_tree_kill(
         }
     };
 
+    tree.finish();
     let _ = stdout_task.await;
     let stderr_tail = stderr_task.await.unwrap_or_default();
 
@@ -1972,6 +1980,30 @@ mod tests {
         assert!(is_blocked_ip("198.18.1.1".parse().unwrap()));
         assert!(is_blocked_host("198.18.1.1"));
         assert!(is_blocked_ip("::ffff:198.18.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv6_tunnel_forms_cannot_smuggle_blocked_ipv4() {
+        // 6to4 (2002::/16) embeds the IPv4 destination in bytes 2..6.
+        assert!(is_blocked_ip("2002:a9fe:a9fe::".parse().unwrap())); // 169.254.169.254
+        assert!(is_blocked_ip("2002:7f00:1::".parse().unwrap())); // 127.0.0.1
+        assert!(is_blocked_ip("2002:0a00:1::".parse().unwrap())); // 10.0.0.1
+        // Teredo (2001:0::/32): server in bytes 4..8, obfuscated client in 12..16.
+        assert!(is_blocked_ip(
+            "2001:0:a9fe:a9fe:ffff:ffff:ff00:fe01".parse().unwrap()
+        ));
+        assert!(is_blocked_ip(
+            "2001:0:0808:0808:ffff:ffff:ff00:fe01".parse().unwrap()
+        ));
+        // Public addresses in the same forms must still be allowed.
+        assert!(!is_blocked_ip("2002:0808:0808::".parse().unwrap())); // 8.8.8.8
+        assert!(!is_blocked_ip(
+            "2001:0:0808:0808:ffff:ffff:f7f7:f7f7".parse().unwrap()
+        )); // server 8.8.8.8, client 8.8.8.8 (obfuscated 0xf7f7f7f7)
+        assert!(!is_blocked_ip("2606:4700:4700::1111".parse().unwrap()));
+        // And the host-literal path used by `is_safe_cdn_url` rejects them too.
+        assert!(is_blocked_host("2002:a9fe:a9fe::"));
+        assert!(is_blocked_host("[2002:a9fe:a9fe::]"));
     }
 
     #[tokio::test]

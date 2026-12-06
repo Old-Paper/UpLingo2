@@ -1,7 +1,7 @@
 pub mod cli;
 
 use crate::commands::environment::{
-    discover_browser_install, discover_node_candidates, is_node_version_supported,
+    discover_node_candidates, is_node_version_supported,
     parse_semver_tuple, run_cli_with_timeout,
 };
 use crate::AppPaths;
@@ -12,11 +12,12 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use crate::process_tree::{self, Child, Command, ProcessTree};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,14 +134,22 @@ struct WidgetProcessHandle {
     port: u16,
     base_url: String,
     config_path: PathBuf,
-    #[cfg(windows)]
-    job: Option<WindowsJobGuard>,
-    _drain_task: tokio::task::JoinHandle<()>,
+    tree: ProcessTree,
+    drain_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WidgetProcessHandle {
+    fn drop(&mut self) {
+        self.drain_task.abort();
+    }
 }
 
 pub struct ManagedSidecarState {
     widget: Arc<AsyncMutex<Option<WidgetProcessHandle>>>,
     last_message: Mutex<Option<String>>,
+    widget_stop: Notify,
+    widget_generation: AtomicU64,
+    exiting: AtomicBool,
 }
 
 impl Default for ManagedSidecarState {
@@ -154,6 +163,9 @@ impl ManagedSidecarState {
         Self {
             widget: Arc::new(AsyncMutex::new(None)),
             last_message: Mutex::new(None),
+            widget_stop: Notify::new(),
+            widget_generation: AtomicU64::new(0),
+            exiting: AtomicBool::new(false),
         }
     }
 
@@ -195,9 +207,21 @@ impl ManagedSidecarState {
         cfg: &EnsureConfigOutcome,
         inchwise_bin: &Path,
     ) -> Result<(u16, String), String> {
-        if let Some((port, base_url, _)) = self.widget_runtime_info().await {
-            return Ok((port, base_url));
+        // [FORK-FIX]: serialize startup and cancel it before stopping or exiting.
+        let stop = self.widget_stop.notified();
+        let generation = self.widget_generation.load(Ordering::Acquire);
+        let is_stopping = || self.exiting.load(Ordering::Acquire)
+            || self.widget_generation.load(Ordering::Acquire) != generation;
+        let mut guard = self.widget.lock().await;
+        if is_stopping() {
+            return Err("Widget startup canceled".into());
         }
+        if let Some(handle) = guard.as_mut() {
+            if matches!(handle.child.try_wait(), Ok(None)) {
+                return Ok((handle.port, handle.base_url.clone()));
+            }
+        }
+        *guard = None;
 
         let script = sidecar_dir.join("src").join("widget-server.mjs");
         if !script.is_file() {
@@ -212,17 +236,11 @@ impl ManagedSidecarState {
             .envs(env_pairs)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
 
-        configure_subprocess_platform(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
+        // [FORK-FIX]: the widget and its helpers stop as one process tree.
+        let (mut child, mut tree) = process_tree::spawn(&mut cmd)
             .map_err(|e| format!("启动小组件网关失败：{e}"))?;
-
-        #[cfg(windows)]
-        let job = WindowsJobGuard::create_and_assign(&child, WindowsJobPolicy::KillOnClose);
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -233,7 +251,7 @@ impl ManagedSidecarState {
         let token_for_drain = cfg.widget_token.clone();
         let tx_out = Arc::clone(&ready_tx);
         let lines_out = Arc::clone(&recent_lines);
-        let stdout_task = tokio::spawn(async move {
+        let stdout_task = async move {
             if let Some(out) = stdout {
                 let mut reader = BufReader::new(out).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
@@ -252,11 +270,11 @@ impl ManagedSidecarState {
                     }
                 }
             }
-        });
+        };
 
         let token_for_err = cfg.widget_token.clone();
         let lines_err = Arc::clone(&recent_lines);
-        let stderr_task = tokio::spawn(async move {
+        let stderr_task = async move {
             if let Some(err) = stderr {
                 let mut reader = BufReader::new(err).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
@@ -272,19 +290,23 @@ impl ManagedSidecarState {
                     }
                 }
             }
-        });
+        };
 
         let drain_task = tokio::spawn(async move {
-            let _ = tokio::join!(stdout_task, stderr_task);
+            tokio::join!(stdout_task, stderr_task);
         });
 
         let deadline = tokio::time::sleep(Duration::from_secs(8));
         tokio::pin!(deadline);
-        tokio::pin!(ready_rx);
+        tokio::pin!(ready_rx, stop);
 
         let mut wait_err: Option<String> = None;
         loop {
             tokio::select! {
+                _ = &mut stop => {
+                    wait_err = Some("Widget startup canceled".into());
+                    break;
+                }
                 res = &mut ready_rx => {
                     match res {
                         Ok(Ok(())) => break,
@@ -326,11 +348,14 @@ impl ManagedSidecarState {
             }
         }
 
+        if is_stopping() {
+            wait_err = Some("Widget startup canceled".into());
+        }
+        if wait_err.is_none() && !matches!(child.try_wait(), Ok(None)) {
+            wait_err = Some("Widget stopped before startup completed".into());
+        }
         if let Some(err) = wait_err {
-            #[cfg(windows)]
-            kill_child_tree(&mut child, true, job.as_ref()).await;
-            #[cfg(not(windows))]
-            kill_child_tree(&mut child, true).await;
+            tree.kill(&mut child, true).await;
             drain_task.abort();
             let clean_err = redact_token(&err, &cfg.widget_token);
             self.set_last_message(&clean_err);
@@ -341,36 +366,35 @@ impl ManagedSidecarState {
         let msg = format!("iPhone 只读小组件网关运行中：{base_url}");
         self.set_last_message(&msg);
 
-        let mut guard = self.widget.lock().await;
         *guard = Some(WidgetProcessHandle {
             child,
             port: cfg.port,
             base_url: base_url.clone(),
             config_path: cfg.config_path.clone(),
-            #[cfg(windows)]
-            job,
-            _drain_task: drain_task,
+            tree,
+            drain_task,
         });
         Ok((cfg.port, base_url))
     }
 
     async fn stop_widget_handle(widget: &AsyncMutex<Option<WidgetProcessHandle>>) -> bool {
-        let handle = {
-            let mut guard = widget.lock().await;
-            guard.take()
-        };
-        let Some(mut h) = handle else {
+        let mut guard = widget.lock().await;
+        let Some(mut h) = guard.take() else {
             return false;
         };
-        #[cfg(windows)]
-        kill_child_tree(&mut h.child, true, h.job.as_ref()).await;
-        #[cfg(not(windows))]
-        kill_child_tree(&mut h.child, true).await;
-        h._drain_task.abort();
+        h.tree.kill(&mut h.child, true).await;
+        h.drain_task.abort();
+        drop(h);
         true
     }
 
+    fn cancel_widget_start(&self) {
+        self.widget_generation.fetch_add(1, Ordering::AcqRel);
+        self.widget_stop.notify_waiters();
+    }
+
     pub async fn stop_widget_server(&self) -> bool {
+        self.cancel_widget_start();
         let stopped = Self::stop_widget_handle(&self.widget).await;
         if stopped {
             self.set_last_message("已停止 iPhone 小组件只读网关");
@@ -379,6 +403,8 @@ impl ManagedSidecarState {
     }
 
     pub fn stop_widget_server_blocking(&self) {
+        self.exiting.store(true, Ordering::Release);
+        self.cancel_widget_start();
         if tokio::runtime::Handle::try_current().is_ok() {
             let widget = Arc::clone(&self.widget);
             let stopped = std::thread::spawn(move || {
@@ -589,11 +615,19 @@ fn probe_unix_login_shell_node() -> Option<PathBuf> {
     Some(PathBuf::from(line))
 }
 
+#[cfg(not(windows))]
 pub fn probe_browser_ready() -> (bool, Option<String>) {
-    match discover_browser_install() {
+    match crate::commands::environment::discover_browser_install() {
         Some((name, _path, _ver)) => (true, Some(name)),
         None => (false, None),
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_browser_probe_paths(app_paths: &AppPaths, resource_dir: Option<&Path>) -> (PathBuf, PathBuf) {
+    let dir = resolve_sidecar_dir(resource_dir).unwrap_or_else(|_| app_paths.root_dir.join("sidecar"));
+    let config = SidecarPaths::resolve(app_paths, &dir).config_path;
+    (config, dir)
 }
 
 fn generate_widget_token() -> String {
@@ -1077,6 +1111,31 @@ fn is_noisy_node_warning(line: &str) -> bool {
     line.contains("ExperimentalWarning: SQLite") || line.contains("node --trace-warnings")
 }
 
+/// [FORK-FIX]: Only `login` needs a browser that outlives Node; every other hub command
+/// must stay inside a Job that is terminated as one tree.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum WindowsJobPolicy {
+    ChildOnly,
+    TerminateTreeOnTimeout,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsJobPolicy {
+    fn for_hub(command: Option<&str>) -> Self {
+        if command == Some("login") {
+            Self::ChildOnly
+        } else {
+            Self::TerminateTreeOnTimeout
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn hub_command_is_interactive_login(args: &[String]) -> bool {
+    WindowsJobPolicy::for_hub(args.first().map(String::as_str)) == WindowsJobPolicy::ChildOnly
+}
+
 pub async fn run_hub_command(
     node_bin: &Path,
     sidecar_dir: &Path,
@@ -1100,19 +1159,21 @@ pub async fn run_hub_command(
         .envs(env_pairs)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
 
-    configure_subprocess_platform(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
+    // [FORK-FIX]: Only interactive login lets the browser leave Node's Windows Job.
+    #[cfg(windows)]
+    let is_login = hub_command_is_interactive_login(args);
+    #[cfg(windows)]
+    let spawn = if is_login {
+        process_tree::spawn_interactive
+    } else {
+        process_tree::spawn
+    };
+    #[cfg(not(windows))]
+    let spawn = process_tree::spawn;
+    let (mut child, mut tree) = spawn(&mut cmd)
         .map_err(|e| format!("启动浏览器助手失败：{e}"))?;
-
-    #[cfg(windows)]
-    let policy = WindowsJobPolicy::for_hub(args.first().map(String::as_str));
-    #[cfg(windows)]
-    let mut job = WindowsJobGuard::create_and_assign(&child, policy).map(ActiveHubJobLease::register);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1141,33 +1202,44 @@ pub async fn run_hub_command(
     tokio::select! {
         _ = &mut sleep_fut => {
             timed_out = true;
-            #[cfg(windows)]
-            if policy == WindowsJobPolicy::ChildOnly {
-                // taskkill /T would also terminate the detached login browser.
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            } else {
-                if let Some(lease) = job.as_mut() {
-                    lease.terminate_now();
-                }
-                kill_child_tree(&mut child, true, None).await;
-            }
-            #[cfg(not(windows))]
-            kill_child_tree(&mut child, true).await;
+            tree.kill(&mut child, true).await;
             exit_code = 124;
         }
         wait_res = child.wait() => {
-            #[cfg(windows)]
-            if let Some(lease) = job.as_mut() {
-                lease.disarm();
-            }
             let status = wait_res.map_err(|e| format!("等待浏览器助手退出失败：{e}"))?;
             exit_code = status.code().unwrap_or(1);
         }
     }
 
-    let raw_out = stdout_task.await.unwrap_or_default();
-    let raw_err = stderr_task.await.unwrap_or_default();
+    tree.finish();
+    // [FORK-FIX]: Bound pipe draining for login in case an external child inherits a writer.
+    #[cfg(windows)]
+    let mut stdout_task = stdout_task;
+    #[cfg(windows)]
+    let mut stderr_task = stderr_task;
+    #[cfg(windows)]
+    let login_output = if is_login {
+        let drains = async { tokio::join!(&mut stdout_task, &mut stderr_task) };
+        match tokio::time::timeout(Duration::from_secs(1), drains).await {
+            Ok((out, err)) => Some((out.unwrap_or_default(), err.unwrap_or_default())),
+            Err(_) => {
+                stdout_task.abort();
+                stderr_task.abort();
+                if !timed_out {
+                    return Err("浏览器助手退出后未关闭输出流".into());
+                }
+                Some((String::new(), String::new()))
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let login_output: Option<(String, String)> = None;
+    let (raw_out, raw_err) = match login_output {
+        Some(output) => output,
+        None => (stdout_task.await.unwrap_or_default(), stderr_task.await.unwrap_or_default()),
+    };
 
     let clean_out = redact_token(raw_out.trim(), widget_token);
     let clean_err_lines: Vec<String> = raw_err
@@ -1225,12 +1297,26 @@ pub fn parse_collect_report(output: &str) -> Option<CollectReportSummary> {
             .or_else(|| result.get("brand"))
             .and_then(|v| v.as_str())
             .unwrap_or(key.as_str());
+        if let Some(error) = result.get("error").and_then(|v| v.as_str()) {
+            problems.push(format!("{brand}：{error}"));
+            continue;
+        }
         if result.get("noAccounts").and_then(|v| v.as_bool()) == Some(true) {
             problems.push(format!("{brand}：积微里还没有这个品牌的平台账号，没有打开浏览器"));
             continue;
         }
         if let Some(skipped) = result.get("skipped").and_then(|v| v.as_str()) {
-            problems.push(format!("{brand}：{skipped}"));
+            // The sidecar explains the skip in its own words when it can (`note`); fall back to the code.
+            let note = result
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (skipped, note) {
+                (_, Some(text)) => problems.push(text.to_string()),
+                ("login_window", None) => problems.push(format!("{brand}：正在登录，这次没有采集")),
+                _ => problems.push(format!("{brand}：{skipped}")),
+            }
             continue;
         }
         let Some(followers) = result.get("followers").and_then(|v| v.as_object()) else {
@@ -1269,10 +1355,9 @@ pub fn parse_collect_report(output: &str) -> Option<CollectReportSummary> {
                 };
                 problems.push(format!("{brand} · {name}：{text}"));
             } else if let Some(error) = item.get("error").and_then(|v| v.as_str()) {
-                let prefix: String = error.chars().take(60).collect();
-                problems.push(format!("{brand} · {name}：没取到（{prefix}）"));
+                problems.push(format!("{brand} · {name}：没取到（{error}）"));
             } else {
-                problems.push(format!("{brand} · {name}：没取到，可能没登录"));
+                problems.push(format!("{brand} · {name}：没有读到粉丝数据"));
             }
         }
     }
@@ -1453,309 +1538,41 @@ pub fn build_install_url_with_base(base_url: &str, widget_token: &str) -> String
     format!("{}/widget?t={encoded}", base_url.trim_end_matches('/'))
 }
 
+// [FORK-FIX]: Windows job handling lives in `crate::process_tree`, which owns each
+// child before its first instruction; keep only the URL helper and the exit hook here.
 pub fn build_install_url(port: u16, widget_token: &str) -> String {
     let host = local_lan_host();
     build_install_url_with_base(&format!("http://{host}:{port}"), widget_token)
 }
 
-pub(crate) fn configure_subprocess_platform(cmd: &mut Command) {
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-}
-
-#[cfg(any(windows, test))]
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(crate) enum WindowsJobPolicy {
-    ChildOnly,
-    TerminateTreeOnTimeout,
-    KillOnClose,
-}
-
-#[cfg(any(windows, test))]
-impl WindowsJobPolicy {
-    fn for_hub(command: Option<&str>) -> Self {
-        if command == Some("login") {
-            Self::ChildOnly
-        } else {
-            Self::TerminateTreeOnTimeout
-        }
-    }
-
-    fn kill_on_close(self) -> Option<bool> {
-        match self {
-            Self::ChildOnly => None,
-            Self::TerminateTreeOnTimeout => Some(false),
-            Self::KillOnClose => Some(true),
-        }
-    }
-}
-
-#[cfg(windows)]
-pub(crate) struct WindowsJobGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-#[cfg(windows)]
-unsafe impl Send for WindowsJobGuard {}
-#[cfg(windows)]
-unsafe impl Sync for WindowsJobGuard {}
-
-#[cfg(windows)]
-impl WindowsJobGuard {
-    pub(crate) fn create_and_assign(child: &Child, policy: WindowsJobPolicy) -> Option<Self> {
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-
-        let kill_on_close = policy.kill_on_close()?;
-        let raw_proc = child.raw_handle()?;
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        let guard = Self { handle: job };
-        if kill_on_close {
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if unsafe {
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const info).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            } == 0 {
-                return None;
-            }
-        }
-        if unsafe { AssignProcessToJobObject(job, raw_proc) } == 0 {
-            return None;
-        }
-        Some(guard)
-    }
-
-    pub(crate) fn terminate(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe {
-            TerminateJobObject(self.handle, 1);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WindowsJobGuard {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        unsafe {
-            CloseHandle(self.handle);
-        }
-    }
-}
-
-#[cfg(any(windows, test))]
-trait TerminatableJob: Send + Sync {
-    fn terminate_job(&self);
-}
-
-#[cfg(any(windows, test))]
-struct HubJobRegistry<T: TerminatableJob> {
-    next_id: std::sync::atomic::AtomicU64,
-    jobs: Mutex<std::collections::HashMap<u64, Arc<T>>>,
-}
-
-#[cfg(any(windows, test))]
-impl<T: TerminatableJob> HubJobRegistry<T> {
-    fn new() -> Self {
-        Self {
-            next_id: std::sync::atomic::AtomicU64::new(1),
-            jobs: Mutex::new(std::collections::HashMap::new()),
-        }
-    }
-
-    fn register(self: &Arc<Self>, job: T) -> HubJobLease<T> {
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let shared = Arc::new(job);
-        self.jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id, Arc::clone(&shared));
-        HubJobLease {
-            id,
-            registry: Arc::clone(self),
-            job: shared,
-            disarmed: false,
-        }
-    }
-
-    fn terminate_all(&self) {
-        let jobs: Vec<Arc<T>> = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain()
-            .map(|(_, job)| job)
-            .collect();
-        for job in jobs {
-            job.terminate_job();
-        }
-    }
-
-    #[cfg(test)]
-    fn active_count(&self) -> usize {
-        self.jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
-    }
-}
-
-#[cfg(any(windows, test))]
-struct HubJobLease<T: TerminatableJob> {
-    id: u64,
-    registry: Arc<HubJobRegistry<T>>,
-    job: Arc<T>,
-    disarmed: bool,
-}
-
-#[cfg(any(windows, test))]
-impl<T: TerminatableJob> HubJobLease<T> {
-    fn disarm(&mut self) {
-        self.disarmed = true;
-        self.registry
-            .jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.id);
-    }
-
-    /// Atomically claims ownership from the registry and terminates the job at most once,
-    /// preventing double-termination against concurrent `terminate_all()` or future cancellation.
-    fn terminate_now(&mut self) {
-        self.disarmed = true;
-        let removed = self
-            .registry
-            .jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.id);
-        if removed.is_some() {
-            self.job.terminate_job();
-        }
-    }
-}
-
-#[cfg(any(windows, test))]
-impl<T: TerminatableJob> Drop for HubJobLease<T> {
-    fn drop(&mut self) {
-        let removed = self
-            .registry
-            .jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.id);
-        if !self.disarmed && removed.is_some() {
-            self.job.terminate_job();
-        }
-    }
-}
-
-#[cfg(windows)]
-impl TerminatableJob for WindowsJobGuard {
-    fn terminate_job(&self) {
-        self.terminate();
-    }
-}
-
-#[cfg(windows)]
-static ACTIVE_HUB_JOBS: std::sync::OnceLock<Arc<HubJobRegistry<WindowsJobGuard>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(windows)]
-type ActiveHubJobLease = HubJobLease<WindowsJobGuard>;
-
-#[cfg(windows)]
-impl HubJobLease<WindowsJobGuard> {
-    fn register(job: WindowsJobGuard) -> Self {
-        let reg = ACTIVE_HUB_JOBS.get_or_init(|| Arc::new(HubJobRegistry::new()));
-        reg.register(job)
-    }
-}
-
-/// Terminates any in-flight non-login Windows sidecar hub Job Objects when the desktop app exits,
-/// preventing orphaned Node/Chrome processes while leaving user-launched `login` browsers intact.
+/// Terminates any in-flight Windows tool process trees when the desktop app exits,
+/// leaving user-launched `login` browsers intact (they break away from their Job).
 pub fn terminate_active_hub_jobs_blocking() {
     #[cfg(windows)]
-    if let Some(reg) = ACTIVE_HUB_JOBS.get() {
-        reg.terminate_all();
-    }
-}
-
-pub(crate) async fn kill_child_tree(
-    child: &mut Child,
-    graceful_sigterm: bool,
-    #[cfg(windows)] job: Option<&WindowsJobGuard>,
-) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id() {
-            if let Ok(pgid) = libc::pid_t::try_from(pid) {
-                if pgid > 0 {
-                    if graceful_sigterm {
-                        unsafe {
-                            libc::kill(-pgid, libc::SIGTERM);
-                        }
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                    }
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                }
-            }
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-
-    #[cfg(windows)]
-    {
-        let _ = graceful_sigterm;
-        if let Some(j) = job {
-            j.terminate();
-        }
-        if let Some(pid) = child.id() {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
+    crate::process_tree::terminate_all_jobs();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_windows_verbatim, WindowsJobPolicy};
+    use super::{parse_collect_report, strip_windows_verbatim, WindowsJobPolicy};
     use std::path::{Path, PathBuf};
+
+    /// A collect run that stands down for a live 登录 window must reach the user in the sidecar's own words, not as
+    /// a bare machine code like `login_window`.
+    #[test]
+    fn parse_collect_report_surfaces_the_login_window_note_verbatim() {
+        let note = "「纸巾Paper」正在登录，这次没有采集，免得把登录页顶掉";
+        let output = format!(
+            r#"{{"纸巾Paper":{{"brand":"纸巾Paper","accountBrand":"纸巾Paper","platforms":["bilibili","youtube"],"skipped":"login_window","note":"{note}","followers":{{}}}}}}"#
+        );
+        let report = parse_collect_report(&output).expect("report parses");
+        assert_eq!(report.problems, vec![note.to_string()]);
+
+        // Without a note the code still reads as a sentence rather than leaking the raw token.
+        let bare = r#"{"莫扬Moyang":{"brand":"莫扬Moyang","accountBrand":"莫扬Moyang","skipped":"login_window","followers":{}}}"#;
+        let bare_report = parse_collect_report(bare).expect("report parses");
+        assert_eq!(bare_report.problems, vec!["莫扬Moyang：正在登录，这次没有采集".to_string()]);
+    }
 
     #[test]
     fn strip_windows_verbatim_strips_drive_and_unc_prefixes() {
@@ -1775,21 +1592,18 @@ mod tests {
 
     #[test]
     fn windows_job_lifetime_matches_sidecar_command() {
-        assert_eq!(WindowsJobPolicy::KillOnClose.kill_on_close(), Some(true));
         let login = WindowsJobPolicy::for_hub(Some("login"));
         assert_eq!(login, WindowsJobPolicy::ChildOnly);
-        assert_eq!(login.kill_on_close(), None);
         for command in ["doctor", "collect", "comments"] {
             let policy = WindowsJobPolicy::for_hub(Some(command));
             assert_eq!(policy, WindowsJobPolicy::TerminateTreeOnTimeout);
-            assert_eq!(policy.kill_on_close(), Some(false));
         }
     }
 
     #[test]
-    fn prop_windows_job_policy_never_kills_on_close_for_any_hub_command() {
-        // Property (Bug 4 / v1.0.1): NO hub.mjs invocation may ever get KillOnClose,
-        // and `login` MUST get ChildOnly (None) so detached Chrome/Edge survives exit.
+    fn prop_windows_job_policy_never_detaches_any_other_hub_command() {
+        // Property (Bug 4 / v1.0.1): only `login` may detach, so every other hub.mjs
+        // invocation keeps its browser and helpers inside one terminable Job.
         let mut seed: u64 = 0x51de_cafe_0004;
         let next_u64 = |s: &mut u64| {
             *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1800,9 +1614,7 @@ mod tests {
         };
         let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789-_";
         assert_eq!(WindowsJobPolicy::for_hub(None), WindowsJobPolicy::TerminateTreeOnTimeout);
-        assert_eq!(WindowsJobPolicy::for_hub(None).kill_on_close(), Some(false));
         assert_eq!(WindowsJobPolicy::for_hub(Some("login")), WindowsJobPolicy::ChildOnly);
-        assert_eq!(WindowsJobPolicy::for_hub(Some("login")).kill_on_close(), None);
 
         for _ in 0..500 {
             let len = (next_u64(&mut seed) % 16) as usize;
@@ -1811,134 +1623,11 @@ mod tests {
                 cmd.push(alphabet[(next_u64(&mut seed) as usize) % alphabet.len()] as char);
             }
             let policy = WindowsJobPolicy::for_hub(Some(&cmd));
-            assert_ne!(
-                policy,
-                WindowsJobPolicy::KillOnClose,
-                "hub command '{cmd}' must never use KillOnClose"
-            );
             if cmd == "login" {
                 assert_eq!(policy, WindowsJobPolicy::ChildOnly);
-                assert_eq!(policy.kill_on_close(), None);
             } else {
                 assert_eq!(policy, WindowsJobPolicy::TerminateTreeOnTimeout);
-                assert_eq!(policy.kill_on_close(), Some(false));
             }
-        }
-    }
-
-    #[test]
-    fn prop_hub_job_registry_disarm_drop_and_exit_cleanup_state_machine() {
-        use super::{HubJobRegistry, TerminatableJob};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        struct MockJob {
-            terminated: Arc<AtomicUsize>,
-        }
-        impl TerminatableJob for MockJob {
-            fn terminate_job(&self) {
-                self.terminated.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let reg = Arc::new(HubJobRegistry::<MockJob>::new());
-        let mut seed: u64 = 0x51de_b004_9999;
-        let next_u64 = |s: &mut u64| {
-            *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = *s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
-
-        // 1. Disarmed (normal-exit) leases are deregistered and NEVER terminated
-        let mut disarmed_counters = Vec::new();
-        for _ in 0..80 {
-            let c = Arc::new(AtomicUsize::new(0));
-            let mut lease = reg.register(MockJob {
-                terminated: Arc::clone(&c),
-            });
-            lease.disarm();
-            drop(lease);
-            disarmed_counters.push(c);
-        }
-        assert_eq!(reg.active_count(), 0);
-        for c in &disarmed_counters {
-            assert_eq!(c.load(Ordering::SeqCst), 0);
-        }
-
-        // 2. Randomized mix of normal-exit (disarmed), timeout-terminated (terminate_now),
-        //    cancelled-early (dropped armed), and still-in-flight leases terminated on app exit
-        let mut inflight = Vec::new();
-        let mut inflight_counters = Vec::new();
-        for _ in 0..160 {
-            let c = Arc::new(AtomicUsize::new(0));
-            let mut lease = reg.register(MockJob {
-                terminated: Arc::clone(&c),
-            });
-            match next_u64(&mut seed) % 4 {
-                0 => {
-                    // Normal completion -> disarm
-                    lease.disarm();
-                    drop(lease);
-                    assert_eq!(c.load(Ordering::SeqCst), 0);
-                }
-                1 => {
-                    // Explicit timeout kill via terminate_now() -> terminates once even if called repeatedly or dropped
-                    lease.terminate_now();
-                    lease.terminate_now();
-                    drop(lease);
-                    assert_eq!(c.load(Ordering::SeqCst), 1);
-                }
-                2 => {
-                    // Future cancelled / dropped while armed -> MUST terminate once on Drop
-                    drop(lease);
-                    assert_eq!(c.load(Ordering::SeqCst), 1);
-                }
-                _ => {
-                    // Still in-flight when app exits
-                    inflight.push(lease);
-                    inflight_counters.push(c);
-                }
-            }
-        }
-        assert_eq!(reg.active_count(), inflight.len());
-        // App exit cleanup terminates every remaining in-flight non-login hub job ONCE
-        reg.terminate_all();
-        assert_eq!(reg.active_count(), 0);
-        // Repeated exit cleanup is idempotent
-        reg.terminate_all();
-        for c in &inflight_counters {
-            assert_eq!(
-                c.load(Ordering::SeqCst),
-                1,
-                "every in-flight non-login hub job must be terminated exactly once on app exit"
-            );
-        }
-        // Dropping leases STILL ARMED, calling terminate_now(), or calling disarm()
-        // after terminate_all() must NEVER trigger double-termination!
-        for (idx, mut lease) in inflight.into_iter().enumerate() {
-            match idx % 3 {
-                0 => drop(lease), // Abrupt runtime shutdown: drop armed lease without disarm()
-                1 => {
-                    lease.terminate_now();
-                    drop(lease);
-                }
-                _ => {
-                    lease.disarm();
-                    drop(lease);
-                }
-            }
-        }
-        for c in &inflight_counters {
-            assert_eq!(
-                c.load(Ordering::SeqCst),
-                1,
-                "dropping armed or disarmed leases after terminate_all() must not double-terminate"
-            );
-        }
-        for c in &disarmed_counters {
-            assert_eq!(c.load(Ordering::SeqCst), 0);
         }
     }
 }

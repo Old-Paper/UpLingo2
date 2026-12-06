@@ -84,11 +84,11 @@ export function subscribeSystemTheme(listener: (theme: 'light' | 'dark') => void
   }
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
   const onChange = (event: MediaQueryListEvent) => {
-    backendSystemThemeHint = null;
-    if (typeof document !== 'undefined') {
-      document.documentElement.removeAttribute('data-system-theme');
+    // [FORK-FIX]: Windows supplies AppsUseLightTheme through the native bridge.
+    // A WebView media query can disagree with the user's Windows app setting.
+    if (backendSystemThemeHint === null) {
+      listener(event.matches ? 'dark' : 'light');
     }
-    listener(event.matches ? 'dark' : 'light');
   };
   mq.addEventListener('change', onChange);
   return () => {

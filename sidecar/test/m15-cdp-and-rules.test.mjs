@@ -271,10 +271,13 @@ test('defaultSidecarDbPath and openSidecarDB default to unified OS Application S
 
     const expectedPath = path.join(tmpSupport, 'Inchwise', 'sidecar', 'data', 'hub.db');
     assert.equal(fs.existsSync(expectedPath), true);
-    const dirMode = fs.statSync(path.dirname(expectedPath)).mode & 0o777;
-    const dbMode = fs.statSync(expectedPath).mode & 0o777;
-    assert.equal(dirMode, 0o700);
-    assert.equal(dbMode, 0o600);
+    // [FORK-FIX]: Windows has no POSIX permission bits, so stat() cannot report 0o700/0o600.
+    if (process.platform !== 'win32') {
+      const dirMode = fs.statSync(path.dirname(expectedPath)).mode & 0o777;
+      const dbMode = fs.statSync(expectedPath).mode & 0o777;
+      assert.equal(dirMode, 0o700);
+      assert.equal(dbMode, 0o600);
+    }
   } finally {
     if (prevSupport === undefined) delete process.env.INCHWISE_SUPPORT;
     else process.env.INCHWISE_SUPPORT = prevSupport;

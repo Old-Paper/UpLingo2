@@ -107,6 +107,9 @@ export function recordDoctorPlatformStates(
 
   const current = readSidecarHealthMap(nowMs);
   for (const state of states) {
+    // "Not checked" is not "signed out": recording it would show an expired-login dot for a platform the run never
+    // looked at, and overwrite a real answer from an earlier run.
+    if (state.skipped) continue;
     const label = normalizePlatformName(state.platform || sidecarSlugToLabel(state.slug));
     const slug = state.slug || platformToSidecarSlug(label) || '';
     const key = makeSidecarHealthKey(cleanBrand, label);

@@ -923,30 +923,43 @@ fn extract_utf8_snippet(text: &str, lower_match_byte_hint: usize) -> String {
     out
 }
 
+/// Upper bound for a clock token, in seconds (100 hours).
+///
+/// Transcripts and notes are free-form text that may contain any bracketed
+/// digits, so the arithmetic below must not overflow: `hrs * 3600` wraps
+/// silently in release builds (and panics in debug) for large `u64` inputs.
+/// Anything past this bound is not a real timestamp anyway.
+const MAX_CLOCK_TOKEN_SECS: u64 = 100 * 3600;
+
 fn parse_clock_token_secs(raw: &str) -> Option<f64> {
     let parts: Vec<&str> = raw.trim().split(':').collect();
-    match parts.len() {
+    let total = match parts.len() {
         2 => {
             let mins: u64 = parts[0].parse().ok()?;
             let secs: u64 = parts[1].parse().ok()?;
-            if secs < 60 {
-                Some((mins * 60 + secs) as f64)
-            } else {
-                None
+            if secs >= 60 {
+                return None;
             }
+            mins.checked_mul(60)?.checked_add(secs)?
         }
         3 => {
             let hrs: u64 = parts[0].parse().ok()?;
             let mins: u64 = parts[1].parse().ok()?;
             let secs: u64 = parts[2].parse().ok()?;
-            if mins < 60 && secs < 60 {
-                Some((hrs * 3600 + mins * 60 + secs) as f64)
-            } else {
-                None
+            if mins >= 60 || secs >= 60 {
+                return None;
             }
+            hrs
+                .checked_mul(3600)?
+                .checked_add(mins.checked_mul(60)?)?
+                .checked_add(secs)?
         }
-        _ => None,
+        _ => return None,
+    };
+    if total > MAX_CLOCK_TOKEN_SECS {
+        return None;
     }
+    Some(total as f64)
 }
 
 fn extract_nearest_timestamp_secs(text: &str, lower_match_hint: usize) -> Option<f64> {
@@ -1376,5 +1389,26 @@ mod tests {
         // Review note hit & UTF-8 Chinese snippet boundary safety
         let review_hits = search_workspace_corpus_in_store(&store, "视觉对比", None, Some(20));
         assert!(review_hits.iter().any(|h| h.kind == "reviewNote" && !h.snippet.is_empty()));
+    }
+
+    #[test]
+    fn parse_clock_token_never_overflows_on_huge_digits() {
+        // Free-form transcripts can contain arbitrary bracketed digits. These used to
+        // overflow `u64` (silent wrap in release, panic in debug).
+        assert_eq!(parse_clock_token_secs("18446744073709551:00:00"), None);
+        assert_eq!(parse_clock_token_secs("999999999999999999999:00:00"), None);
+        assert_eq!(parse_clock_token_secs("307445734561825860:00"), None);
+        assert_eq!(parse_clock_token_secs("18446744073709551615:59"), None);
+        // Real timestamps still parse.
+        assert_eq!(parse_clock_token_secs("01:15"), Some(75.0));
+        assert_eq!(parse_clock_token_secs("1:02:03"), Some(3723.0));
+        assert_eq!(parse_clock_token_secs("00:00"), Some(0.0));
+        // Rejects out-of-range minute/second fields and malformed input.
+        assert_eq!(parse_clock_token_secs("01:75"), None);
+        assert_eq!(parse_clock_token_secs("01:75:00"), None);
+        assert_eq!(parse_clock_token_secs("01:00:75"), None);
+        assert_eq!(parse_clock_token_secs("abc"), None);
+        assert_eq!(parse_clock_token_secs("1:2:3:4"), None);
+        assert_eq!(parse_clock_token_secs(""), None);
     }
 }

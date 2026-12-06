@@ -264,6 +264,96 @@ test.describe('E2E 06: M3 Workbenches (Review / Schedule / Benchmark) & Sidecar'
     expect(errors).toEqual([]);
   });
 
+  test('Schedule workbench: 热点插队 turns a benchmark idea into a 已排期 slot and pushes later 已排期 items by one day', async ({
+    page,
+  }) => {
+    const errors = attachErrorCollector(page);
+    const today = localCivilDay(0);
+    // Stay inside the month the calendar opens on, and leave room for the +1 shift.
+    const dayOfMonth = Number(today.slice(8, 10));
+    const offset = dayOfMonth <= 27 ? 2 : -2;
+    const targetDay = localCivilDay(offset);
+    const shiftedDay = localCivilDay(offset + 1);
+
+    const seed = buildM3FullWorkbenchSeed();
+    seed.benchmarkVideos = [
+      ...(seed.benchmarkVideos ?? []),
+      {
+        id: 'bvid-hotspot-1',
+        platform: 'B站',
+        sourceUrl: 'https://www.bilibili.com/video/BV1hotspot001',
+        canonicalId: 'BV1hotspot001',
+        author: '突发热点观察',
+        title: '突发热点：AI 剪辑新功能首发',
+        summaryText: '',
+        publishedAt: `${today}T08:00:00Z`,
+        views: 1200,
+        likes: 30,
+        comments: 4,
+        shares: 1,
+        collects: 9,
+        durationSeconds: 12,
+        localVideoFilename: null,
+        coverFilename: null,
+        playbackUrl: null,
+        coverUrl: null,
+        fileSizeBytes: null,
+        downloadState: 'pending',
+        downloadError: null,
+        notes: '热点刚起，先占一个坑位',
+        transcript: '',
+        aiBreakdown: '',
+        sourceBenchmarkAccountId: null,
+        addedAt: `${today}T08:10:00Z`,
+        updatedAt: `${today}T08:10:00Z`,
+      },
+    ];
+    // A 已排期 item on the target day so the +1 shift is observable.
+    seed.publishSchedules = [
+      ...(seed.publishSchedules ?? []),
+      {
+        id: 'sched-shift-1',
+        title: '原定当天要发的长文',
+        brand: '积微工坊',
+        platforms: ['B站'],
+        scheduledDay: targetDay,
+        status: '已排期',
+        notes: '',
+        benchmarkVideoId: null,
+        linkedWorkId: null,
+        createdAt: `${today}T08:00:00Z`,
+        updatedAt: `${today}T08:00:00Z`,
+      },
+    ];
+
+    await installMockBridge(page, seed);
+    await page.goto('/');
+    await page.getByTestId('nav-item-schedule').click();
+    await expect(page.getByTestId('schedule-page')).toBeVisible();
+
+    // The unlinked idea shows up in the 待分流选题 pool for the selected day.
+    await page.getByTestId(`calendar-cell-${targetDay}`).click();
+    await expect(page.getByTestId('schedule-idea-card-bvid-hotspot-1')).toBeVisible();
+    await page.getByTestId('schedule-idea-hotspot-bvid-hotspot-1').click();
+
+    // It becomes a 已排期 slot on the target day and leaves the pool.
+    const createdCard = page.locator('[data-testid^="day-scheduled-"]', {
+      hasText: '突发热点：AI 剪辑新功能首发',
+    });
+    await expect(createdCard).toBeVisible();
+    await expect(createdCard).toContainText('已排期');
+    await expect(page.getByTestId('schedule-idea-card-bvid-hotspot-1')).toHaveCount(0);
+    await expect(page.getByTestId('account-undo-toast')).toContainText('热点插队');
+
+    // The already-scheduled item on the same day is pushed to the next day.
+    await page.getByTestId(`calendar-cell-${shiftedDay}`).click();
+    await expect(
+      page.locator('[data-testid^="day-scheduled-"]', { hasText: '原定当天要发的长文' }),
+    ).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
+
   test('Benchmark workbench: link paste & download, playback controls & [mm:ss] seek, 5-module AI breakdown, convert to schedule, blogger add & detail', async ({
     page,
   }) => {

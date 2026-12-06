@@ -475,9 +475,11 @@ describe('Sidecar API & UI integration (FI-15b)', () => {
     expect(screen.queryByTestId(`account-health-dot-${wechat.id}`)).not.toBeInTheDocument();
     expect(screen.getByTestId(`row-wechat-scan-${wechat.id}`)).toBeInTheDocument();
 
-    // Clicking stale 刷新 triggers sidecar collect (since no gateway configured)
+    // Without a gateway, stale 刷新 opens only the account's own platform via the sidecar.
     fireEvent.click(screen.getByTestId(`row-refresh-${bili.id}`));
-    await waitFor(() => expect(collectSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(collectSpy).toHaveBeenCalledWith({
+      brand: '健康品牌', targetBrand: '健康品牌', only: ['bilibili'],
+    }));
 
     // Open sidecar card & run doctor -> marks 视频号 expired (amber dot + 扫码续期 replacing 扫码, zero collision)
     fireEvent.click(screen.getByTestId('accounts-toggle-sidecar-btn'));

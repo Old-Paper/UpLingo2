@@ -4,6 +4,7 @@ import { openSidecarDB } from './db.mjs';
 import { ChromeDriver } from './driver.mjs';
 import { createNotifier } from './feishu.mjs';
 import { scrapeFollowersForProfile } from './followers.mjs';
+import { loginWindowActive } from './login-window.mjs';
 import {
   accountPlatforms,
   fetchInchwiseAccounts,
@@ -25,6 +26,7 @@ export async function collectBrandTelemetry({
   skip = [],
   now = new Date(),
   accounts: givenAccounts = null,
+  loginWindowCheck = loginWindowActive,
 } = {}) {
   const profile = resolveBrandProfile(brand, config);
   const sendNote = notify || createNotifier(config);
@@ -36,15 +38,27 @@ export async function collectBrandTelemetry({
   if (!platforms.length) {
     return { brand: profile.brand, accountBrand, platforms, noAccounts: true, followers: {} };
   }
+  // A sign-in window is open: don't share its Chrome. Its tabs would land in the window the user is signing in on,
+  // and the run's own cleanup would close it (see the finally block). Skipping is what keeps that window intact.
+  if (await loginWindowCheck(db, profile)) {
+    return {
+      brand: profile.brand,
+      accountBrand,
+      platforms,
+      skipped: 'login_window',
+      note: '「' + profile.brand + '」正在登录，这次没有采集，免得把登录页顶掉',
+      followers: {},
+    };
+  }
   // The same Chrome a 填表 run may be using: take it in turn, so collecting never closes it under that run.
   const leaseOwner = `collect:${process.pid}:${Date.now()}`;
   if (db.acquireLease && !db.acquireLease(profile.key, leaseOwner)) {
     throw new Error(`品牌「${profile.brand}」的专用 Chrome 正被另一个任务使用，这次没有采集`);
   }
   const forget = onAbort(() => db.releaseLease?.(profile.key, leaseOwner));
-  const drv = (drvFactory || ((p) => new ChromeDriver(config, p)))({ ...profile, chromeBin: config.chromeBin });
-
+  let drv;
   try {
+    drv = (drvFactory || ((p) => new ChromeDriver(config, p)))({ ...profile, chromeBin: config.chromeBin });
     await drv.ensure();
 
     // 1. Scrape brand followers & queue strictly as pending agent snapshots in Inchwise
@@ -90,8 +104,15 @@ export async function collectBrandTelemetry({
 
     return { brand: profile.brand, accountBrand, platforms, followers: followerResults };
   } finally {
-    // Collecting runs unattended: don't leave a debugging port on the signed-in Chrome it opened.
-    await (drv.shutdownIfStarted ? drv.shutdownIfStarted() : drv.close()).catch(() => {});
+    // Collecting runs unattended: don't leave a debugging port on the signed-in Chrome it opened. But if the user
+    // is signing in right now, leave the browser up: closing it mid-sign-in is what made the login page they just
+    // opened disappear and come back as another platform.
+    const keepAlive = () => {
+      try { return Boolean(db.loginKeepAliveActive?.(profile.key)); } catch { return false; }
+    };
+    await (drv?.shutdownIfStarted
+      ? drv.shutdownIfStarted({ force: false, shouldKeepAlive: keepAlive })
+      : drv?.close())?.catch(() => {});
     db.releaseLease?.(profile.key, leaseOwner);
     forget();
   }
@@ -118,7 +139,12 @@ export async function collectAll({ config = loadConfig(), db = openSidecarDB(), 
       results[b] = { brand: b, skipped: '和另一个浏览器对上了积微里同一个账号分组，这次没有采集，免得写错账号', followers: {} };
       continue;
     }
-    results[b] = await collectBrandTelemetry({ config, db, brand: b, ...rest });
+    try {
+      results[b] = await collectBrandTelemetry({ config, db, brand: b, ...rest });
+    } catch (err) {
+      if (brand) throw err;
+      results[b] = { brand: b, error: err.message || String(err), followers: {} };
+    }
   }
   return results;
 }

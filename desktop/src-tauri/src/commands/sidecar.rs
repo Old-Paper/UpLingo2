@@ -1,7 +1,7 @@
 use super::emit_state_updated;
 use crate::sidecar::{
     build_install_url_with_base, ensure_brand_profile, ensure_sidecar_config, locate_node,
-    mask_token, parse_collect_report, parse_comments_report, probe_browser_ready, redact_token,
+    mask_token, parse_collect_report, parse_comments_report, redact_token,
     resolve_inchwise_bin_for_sidecar, resolve_sidecar_dir, resolve_widget_base_url,
     run_hub_command, ManagedSidecarState, NodeLocateOutcome, SidecarPaths,
 };
@@ -27,6 +27,7 @@ pub struct SidecarBrandInput {
 pub struct SidecarCollectInput {
     pub brand: Option<String>,
     pub target_brand: Option<String>,
+    pub only: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +51,9 @@ pub struct SidecarPlatformHealthDto {
     pub platform: String,
     pub slug: String,
     pub logged_in: bool,
+    /// The platform could not be checked (no rules, no browser). Neither signed in nor signed out: recording it as
+    /// signed out would show an "expired login" dot for a platform nothing was learnt about.
+    pub skipped: bool,
     pub detail: String,
 }
 
@@ -192,20 +196,28 @@ pub fn parse_doctor_platform_states(output: &str) -> Vec<SidecarPlatformHealthDt
             continue;
         };
         let rhs_trim = rhs.trim();
-        let (logged_in, detail) = if let Some(rest) = rhs_trim.strip_prefix('✅') {
+        let (logged_in, skipped, detail) = if let Some(rest) = rhs_trim.strip_prefix('✅') {
             let d = rest.trim();
-            (true, if d.is_empty() { "已登录".to_string() } else { d.to_string() })
+            (true, false, if d.is_empty() { "已登录".to_string() } else { d.to_string() })
         } else if let Some(rest) = rhs_trim.strip_prefix('❌') {
             let d = rest.trim();
-            (false, if d.is_empty() { "未登录".to_string() } else { d.to_string() })
+            (false, false, if d.is_empty() { "未登录".to_string() } else { d.to_string() })
+        } else if let Some(rest) = rhs_trim.strip_prefix('⚠') {
+            // "\u{26a0}\u{fe0f}" and a bare "\u{26a0}" both mean the same thing: not checked, not a failure. The emoji
+            // presentation selector has to go too, or it ends up inside the detail text.
+            let d = rest.trim_start_matches('\u{fe0f}').trim();
+            (false, true, if d.is_empty() { "暂不支持体检".to_string() } else { d.to_string() })
         } else if rhs_trim.contains('✅') {
-            (true, rhs_trim.replace('✅', "").trim().to_string())
+            (true, false, rhs_trim.replace('✅', "").trim().to_string())
         } else if rhs_trim.contains('❌') {
-            (false, rhs_trim.replace('❌', "").trim().to_string())
+            (false, false, rhs_trim.replace('❌', "").trim().to_string())
+        } else if rhs_trim.contains('⚠') {
+            let d = rhs_trim.replace(['⚠', '\u{fe0f}'], "").trim().to_string();
+            (false, true, d)
         } else if rhs_trim.starts_with("已登录") {
-            (true, rhs_trim.to_string())
+            (true, false, rhs_trim.to_string())
         } else if rhs_trim.starts_with("未登录") || rhs_trim.starts_with("登录检查失败") {
-            (false, rhs_trim.to_string())
+            (false, false, rhs_trim.to_string())
         } else {
             continue;
         };
@@ -213,6 +225,7 @@ pub fn parse_doctor_platform_states(output: &str) -> Vec<SidecarPlatformHealthDt
             platform: platform.to_string(),
             slug: slug.to_string(),
             logged_in,
+            skipped,
             detail,
         });
     }
@@ -273,7 +286,8 @@ fn prepare_brand_hub_command(
         args.push("--work".to_string());
         args.push(w.to_string());
     }
-    if let Some(only) = only.filter(|v| !v.is_empty()) {
+    // [FORK-FIX]: An explicitly empty login selection must not expand to all platforms.
+    if let Some(only) = only.filter(|v| subcommand == "login" || !v.is_empty()) {
         args.push("--only".to_string());
         args.push(only.join(","));
     }
@@ -353,7 +367,8 @@ pub async fn run_login_impl(
         &prep.paths,
         &prep.inchwise_bin,
         &args,
-        Duration::from_secs(45),
+        // [FORK-FIX]: Include the brand lease wait, browser startup and navigation deadlines.
+        Duration::from_secs(90),
         &prep.config.widget_token,
     )
     .await?;
@@ -425,6 +440,12 @@ pub async fn run_collect_impl(
         }
     }
 
+    // [FORK-FIX]: An account row refresh must only open that platform's page.
+    if let Some(only) = input.only {
+        args.push("--only".to_string());
+        args.push(only.join(","));
+    }
+
     let brand_count = if clean_brand.is_some() {
         1usize
     } else {
@@ -459,6 +480,10 @@ pub async fn run_collect_impl(
     })?;
 
     let parsed = parse_collect_report(&exec.stdout);
+    // [FORK-FIX]: A hub process can exit cleanly while no account produced usable data.
+    let ok = exec.ok && parsed.as_ref().is_none_or(|report| {
+        report.updated_days + report.pending_days + report.kept_days > 0 || report.problems.is_empty()
+    });
     let summary = if exec.ok {
         parsed
             .as_ref()
@@ -475,7 +500,7 @@ pub async fn run_collect_impl(
 
     sidecar_state.set_last_message(&summary);
     Ok(SidecarCollectResultDto {
-        ok: exec.ok,
+        ok,
         summary,
         updated_days: parsed.as_ref().map_or(0, |r| r.updated_days),
         pending_days: parsed.as_ref().map_or(0, |r| r.pending_days),
@@ -568,7 +593,14 @@ pub async fn build_widget_status_impl(
         NodeLocateOutcome::TooOld { version, .. } => (false, Some(version.clone())),
         NodeLocateOutcome::Missing => (false, None),
     };
-    let (browser_ready, browser_name) = probe_browser_ready();
+    #[cfg(not(windows))]
+    let (browser_ready, browser_name) = crate::sidecar::probe_browser_ready();
+    #[cfg(windows)]
+    let (browser_ready, browser_name) = {
+        let (config, dir) = crate::sidecar::windows_browser_probe_paths(&app_config.paths, resource_dir);
+        let browser = crate::commands::environment::discover_windows_browser(&config, &dir);
+        (browser.is_some(), browser.map(|(name, _, _)| name))
+    };
 
     let sidecar_dir_res = resolve_sidecar_dir(resource_dir);
     let sidecar_ready = sidecar_dir_res.is_ok();
@@ -963,6 +995,8 @@ B站：✅ 已登录
 小红书：❌ Cookie 已过期，请重新扫码
 视频号：✅ 已登录
 YouTube: ❌ 未登录
+X：⚠️ 该平台还没有配置登录检测规则
+Instagram：⚠️ 暂不支持体检
 未知行：忽略
 ";
         let states = parse_doctor_platform_states(sample);
@@ -973,25 +1007,43 @@ YouTube: ❌ 未登录
                     platform: "B站".to_string(),
                     slug: "bilibili".to_string(),
                     logged_in: true,
+                    skipped: false,
                     detail: "已登录".to_string(),
                 },
                 SidecarPlatformHealthDto {
                     platform: "小红书".to_string(),
                     slug: "xhs".to_string(),
                     logged_in: false,
+                    skipped: false,
                     detail: "Cookie 已过期，请重新扫码".to_string(),
                 },
                 SidecarPlatformHealthDto {
                     platform: "视频号".to_string(),
                     slug: "channels".to_string(),
                     logged_in: true,
+                    skipped: false,
                     detail: "已登录".to_string(),
                 },
                 SidecarPlatformHealthDto {
                     platform: "YouTube".to_string(),
                     slug: "youtube".to_string(),
                     logged_in: false,
+                    skipped: false,
                     detail: "未登录".to_string(),
+                },
+                SidecarPlatformHealthDto {
+                    platform: "X".to_string(),
+                    slug: "x".to_string(),
+                    logged_in: false,
+                    skipped: true,
+                    detail: "该平台还没有配置登录检测规则".to_string(),
+                },
+                SidecarPlatformHealthDto {
+                    platform: "Instagram".to_string(),
+                    slug: "instagram".to_string(),
+                    logged_in: false,
+                    skipped: true,
+                    detail: "暂不支持体检".to_string(),
                 },
             ]
         );

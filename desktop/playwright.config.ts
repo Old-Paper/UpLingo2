@@ -13,7 +13,12 @@ export default defineConfig({
   preserveOutput: 'failures-only',
   fullyParallel: false,
   workers: 1,
-  timeout: 30_000,
+  // The first test pays for Vite's cold dependency optimization (rolldown rewrites
+  // the whole dep graph on the first module request), which alone can exceed 30s on
+  // Windows. Playwright's webServer `url` poll only proves the HTML is served, not
+  // that the module graph is warm, so the old 30s budget failed the first test of
+  // every cold run regardless of app behaviour.
+  timeout: 60_000,
   expect: {
     timeout: 8_000,
   },

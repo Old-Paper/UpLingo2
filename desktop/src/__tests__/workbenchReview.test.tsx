@@ -700,7 +700,7 @@ describe('FI-14a ReviewPage & domain logic', () => {
       expect(await screen.findByTestId('review-page')).toBeInTheDocument();
 
       for (let i = 1; i <= 8; i++) {
-        fireEvent.click(screen.getByTestId(`review-row-rv-lru-${i}`));
+        fireEvent.click(await screen.findByTestId(`review-row-rv-lru-${i}`));
         await waitFor(() => {
           expect(screen.getByTestId('review-detail-title')).toHaveTextContent(`复盘LRU测试${i}`);
         });
@@ -857,8 +857,21 @@ describe('FI-14a ReviewPage & domain logic', () => {
     Object.assign(navigator, { clipboard: { writeText: writeTextSpy } });
 
     render(<App />);
-    // Click 30-day best work -> verify P25-P75 box, rate diagnostics, 30d badge, template fill, sibling strip, and ReviewShareCardModal
-    fireEvent.click(await screen.findByTestId('review-row-w-high-30d'));
+    // Click 30-day best work -> verify P25-P75 box, rate diagnostics, 30d badge, template fill, sibling strip, and ReviewShareCardModal.
+    // The review list can be re-rendered by a late snapshot update, so a click on a
+    // detached row is a silent no-op. Retry until the detail pane really shows it.
+    await waitFor(() => {
+      if (
+        !screen
+          .queryByTestId('review-detail-title')
+          ?.textContent?.includes('双平台同期发布代表作标题')
+      ) {
+        fireEvent.click(screen.getByTestId('review-row-w-high-30d'));
+      }
+      expect(screen.getByTestId('review-detail-title')).toHaveTextContent(
+        '双平台同期发布代表作标题',
+      );
+    });
     expect(await screen.findByTestId('review-p25-p75-box')).toBeInTheDocument();
     expect(screen.getByTestId('review-rate-diagnostics')).toBeInTheDocument();
     expect(screen.getByTestId('review-30d-high-badge')).toBeInTheDocument();
@@ -1003,7 +1016,18 @@ describe('FI-14a ReviewPage & domain logic', () => {
     localStorage.setItem(PREFERENCE_KEYS.activeTab, JSON.stringify('review'));
 
     render(<App />);
-    fireEvent.click(await screen.findByTestId('review-row-quad-hist-3'));
+    // Retry the row click until the detail pane reflects it: a late snapshot update
+    // can replace the list, making the first click land on a detached node.
+    await waitFor(() => {
+      if (
+        !screen
+          .queryByTestId('review-detail-title')
+          ?.textContent?.includes('历史基线3')
+      ) {
+        fireEvent.click(screen.getByTestId('review-row-quad-hist-3'));
+      }
+      expect(screen.getByTestId('review-detail-title')).toHaveTextContent('历史基线3');
+    });
 
     const qBtn = await screen.findByTestId('review-question-to-pool-btn-0');
     fireEvent.click(qBtn);

@@ -13,6 +13,7 @@ import {
 } from './inchwise-bridge.mjs';
 import { openSidecarDB } from './db.mjs';
 import { ChromeDriver } from './driver.mjs';
+import { loginWindowActive } from './login-window.mjs';
 
 /// The platforms whose comments the signed-in pages can read. 视频号, X and Instagram aren't read yet.
 export const COMMENT_PLATFORMS = ['bilibili', 'douyin', 'xhs', 'youtube'];
@@ -168,6 +169,7 @@ export async function collectComments({
   works: givenWorks = null,
   limits = DEFAULT_LIMITS,
   now = new Date(),
+  loginWindowCheck = loginWindowActive,
 } = {}) {
   const profile = resolveBrandProfile(brand, config);
   const accounts = givenAccounts || fetchInchwiseAccounts(config, { rootOverride });
@@ -185,6 +187,10 @@ export async function collectComments({
     .filter((id) => COMMENT_PLATFORMS.includes(id) && (!only || only.includes(id)) && (!workSlug || id === workSlug));
   const result = { brand: profile.brand, accountBrand, platforms: {} };
   if (!platforms.length) return { ...result, noAccounts: true };
+  // A sign-in window is open: its Chrome is the user's, not ours to open tabs in or close afterwards.
+  if (await loginWindowCheck(db, profile)) {
+    return { ...result, skipped: 'login_window', note: '「' + profile.brand + '」正在登录，这次没有拉评论，免得把登录页顶掉' };
+  }
 
   const root = resolveInchwiseRoot(config, rootOverride);
   const allWorks = givenWorks || fetchInchwiseAccountWorks(config, { rootOverride });
@@ -264,7 +270,15 @@ export async function collectComments({
     result.failed = all.every((p) => p.files === 0) && all.some((p) => p.errors.length > 0);
     return result;
   } finally {
-    if (drv) await (drv.shutdownIfStarted ? drv.shutdownIfStarted() : drv.close()).catch(() => {});
+    // Same rule as collecting: never close the browser under a live sign-in window.
+    const keepAlive = () => {
+      try { return Boolean(db.loginKeepAliveActive?.(profile.key)); } catch { return false; }
+    };
+    if (drv) {
+      await (drv.shutdownIfStarted
+        ? drv.shutdownIfStarted({ force: false, shouldKeepAlive: keepAlive })
+        : drv.close()).catch(() => {});
+    }
     db.releaseLease?.(profile.key, leaseOwner);
     forget();
   }

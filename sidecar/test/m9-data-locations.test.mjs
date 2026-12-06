@@ -33,7 +33,8 @@ test('loadConfig maps only built-in old defaults and leaves custom profile paths
       自定义: { key: 'custom', userDataDir: custom },
     },
   }));
-  const cfg = loadConfig(cfgFile, { supportRoot: support });
+  // [FORK-FIX]: Keep the isolated runner's root from overriding this config fixture.
+  const cfg = loadConfig(cfgFile, { supportRoot: support, env: {} });
   assert.equal(cfg.inchwiseRoot, '');
   assert.equal(cfg.profiles['墨点实验室'].userDataDir, path.join(support, 'Inchwise', 'sidecar', 'profiles', 'modian'));
   assert.equal(cfg.profiles['自定义'].userDataDir, custom);

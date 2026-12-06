@@ -65,6 +65,21 @@ describe('CommandPalette (⌘K) & Resizable Split Shell', () => {
     });
   });
 
+  it('shows and accepts Ctrl+K on Windows', async () => {
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32');
+    try {
+      render(<App />);
+      await screen.findByTestId('runtime-status');
+      const dialog = screen.getByTestId('command-palette-dialog');
+
+      fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      expect(dialog).toHaveAttribute('open');
+      expect(dialog.querySelector('.sketch-palette-footer')).toHaveTextContent('Ctrl+K');
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it('supports keyboard adjustment on SplitPaneResizer across sidebar and split studios', async () => {
     render(<App />);
     await screen.findByTestId('runtime-status');

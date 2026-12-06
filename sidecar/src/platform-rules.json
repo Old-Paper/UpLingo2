@@ -1,8 +1,15 @@
 {
-  "version": 1,
+  "version": 2,
   "platforms": {
     "bilibili": {
       "loginUrl": "https://member.bilibili.com/platform/upload/video/frame",
+      "loginCheck": {
+        "sessionCookies": ["SESSDATA", "DedeUserID"],
+        "domains": ["bilibili.com"],
+        "loggedOutUrlRegex": "passport\\.bilibili\\.com|\\/login",
+        "loggedOutTextRegex": "请先登录|登录后查看|扫码登录",
+        "loggedInSelector": ".header-avatar-wrap, .bili-avatar, [class*=\"avatar\"]"
+      },
       "follower": {
         "url": "https://member.bilibili.com/platform/home",
         "statApi": "/x/web/index/stat",
@@ -15,6 +22,13 @@
     },
     "xhs": {
       "loginUrl": "https://creator.xiaohongshu.com/publish/publish?source=official&target=video",
+      "loginCheck": {
+        "sessionCookies": ["web_session", "customerClientId"],
+        "domains": ["xiaohongshu.com"],
+        "loggedOutUrlRegex": "creator\\.xiaohongshu\\.com\\/login|redirectReason=401",
+        "loggedOutTextRegex": "短信登录|扫码登录|发送验证码|登录即同意",
+        "loggedInSelector": ".user-info, .avatar, [class*=\"avatar\"]"
+      },
       "follower": {
         "url": "https://creator.xiaohongshu.com/statistics/fans-data",
         "apiPath": "/api/galaxy/creator/data/fans/overall_new"
@@ -25,6 +39,13 @@
     },
     "douyin": {
       "loginUrl": "https://creator.douyin.com/creator-micro/content/upload",
+      "loginCheck": {
+        "sessionCookies": ["sessionid", "sid_tt", "sessionid_ss"],
+        "domains": ["douyin.com"],
+        "loggedOutUrlRegex": "creator\\.douyin\\.com\\/login|passport\\.douyin\\.com",
+        "loggedOutTextRegex": "扫码登录|验证码登录|手机号登录|登录后即可",
+        "loggedInSelector": ".avatar, [class*=\"avatar\"], .semi-avatar"
+      },
       "follower": {
         "url": "https://creator.douyin.com/creator-micro/home",
         "userApi": "/web/api/media/user/info/",
@@ -36,6 +57,13 @@
     },
     "channels": {
       "loginUrl": "https://channels.weixin.qq.com/platform/post/create",
+      "loginCheck": {
+        "sessionCookies": ["sessionid", "wxuin", "sessionid_channel"],
+        "domains": ["weixin.qq.com"],
+        "loggedOutUrlRegex": "\\/login\\.html|\\/login",
+        "loggedOutTextRegex": "登录视频号助手|微信扫码登录|请使用微信扫码",
+        "loggedInSelector": ".account-info, [class*=\"avatar\"], .finder-nickname"
+      },
       "follower": {
         "url": "https://channels.weixin.qq.com/platform/statistic/follower",
         "shadowHost": "wujie-app",
@@ -45,6 +73,13 @@
     },
     "youtube": {
       "loginUrl": "https://studio.youtube.com/",
+      "loginCheck": {
+        "sessionCookies": ["SAPISID", "SID", "SSID", "__Secure-3PSID", "LOGIN_INFO"],
+        "domains": ["youtube.com", "google.com"],
+        "loggedOutUrlRegex": "accounts\\.google\\.com|\\/signin",
+        "loggedOutTextRegex": "请使用您的 Google 账号登录|Sign in to YouTube|Email or phone",
+        "loggedInSelector": "#avatar-btn, ytcp-avatar, [id=\"avatar-btn\"]"
+      },
       "follower": {
         "url": "https://studio.youtube.com/",
         "subscribersRegex": "(?:当前订阅人数|Current subscribers)\\s*\\n?\\s*([\\d,.]+\\s*[万KM]?)",
@@ -57,13 +92,30 @@
     },
     "x": {
       "loginUrl": "https://x.com/home",
+      "loginCheck": {
+        "sessionCookies": ["auth_token", "ct0"],
+        "domains": ["x.com", "twitter.com"],
+        "loggedOutUrlRegex": "\\/i\\/flow\\/login|\\/login",
+        "loggedOutTextRegex": "使用手机号继续|登录或注册|Sign in to X|Create account",
+        "loggedInSelector": "a[data-testid=\"AppTabBar_Profile_Link\"], [data-testid=\"SideNav_AccountSwitcher_Button\"]",
+        "profileLinkSelector": "a[data-testid=\"AppTabBar_Profile_Link\"], a[href^=\"/\"][role=\"link\"]"
+      },
       "follower": {
         "urlTemplate": "https://x.com/{handle}",
+        "homeUrl": "https://x.com/home",
         "linkSelector": "a[href$=\"/verified_followers\"],a[href$=\"/followers\"]"
       }
     },
     "instagram": {
       "loginUrl": "https://www.instagram.com/",
+      "loginCheck": {
+        "sessionCookies": ["sessionid", "ds_user_id"],
+        "domains": ["instagram.com"],
+        "loggedOutUrlRegex": "\\/accounts\\/login|\\/accounts\\/signup",
+        "loggedOutTextRegex": "登录 Instagram|手机号、用户名或电子邮件地址|Log in",
+        "loggedInSelector": "a[href^=\"/\"][role=\"link\"] img[alt], svg[aria-label=\"Home\"]",
+        "profileLinkSelector": "a[href^=\"/\"] img[alt]"
+      },
       "follower": {
         "url": "https://www.instagram.com/",
         "avatarRegex": "的头像|profile picture",
@@ -73,6 +125,8 @@
     "tiktok": {
       "loginUrl": "https://www.tiktok.com/tiktokstudio",
       "loginCheck": {
+        "sessionCookies": ["sessionid", "sid_tt", "sessionid_ss", "sid_guard"],
+        "domains": ["tiktok.com"],
         "loggedOutUrlRegex": "\\/(login|passport|signin)",
         "loggedOutTextRegex": "Log in to TikTok|Use QR code|扫码登录|Sign up for TikTok",
         "loggedInSelector": "[data-e2e=\"profile-icon\"], [data-e2e=\"upload-icon\"], a[href^=\"/@\"]",

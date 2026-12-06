@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { refreshAccountData, type AccountDto } from '../api';
-import { sidecarCollect, sidecarLogin } from '../api/sidecar';
+import { platformToSidecarSlug, sidecarCollect, sidecarLogin } from '../api/sidecar';
 import { getLocalTodayDay } from '../domain/followerTrends';
 import {
   AccountConnectModal,
@@ -28,7 +28,7 @@ import {
   useResizablePaneWidth,
 } from '../components/sketchbook';
 import { useNavigation } from '../state/navigation';
-import { clearBrandExpiredHealth } from '../state/sidecarHealth';
+import { recordDoctorPlatformStates } from '../state/sidecarHealth';
 import { useToast } from '../state/toast';
 import { useWorkspace } from '../state/workspace';
 
@@ -214,12 +214,20 @@ export function AccountsPage() {
           message: `已刷新「${acc.brand} · ${plat}」最新数据`,
         });
       } else {
+        const slug = platformToSidecarSlug(acc.platform);
+        if (!slug) {
+          showToast({ kind: 'error', message: `浏览器助手暂不支持刷新 ${plat}` });
+          return;
+        }
         const res = await sidecarCollect({
           brand: acc.brand,
           targetBrand: acc.brand,
+          only: [slug],
         });
-        if (res.ok && res.problems.length === 0) {
-          clearBrandExpiredHealth(acc.brand);
+        if (res.ok && res.updatedDays + res.pendingDays + res.keptDays > 0) {
+          recordDoctorPlatformStates(acc.brand, [{
+            platform: plat, slug, loggedIn: true, detail: '已通过同步验证',
+          }]);
         }
         await refreshSnapshot();
         showToast({

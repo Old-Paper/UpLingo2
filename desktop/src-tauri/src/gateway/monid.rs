@@ -82,6 +82,8 @@ pub struct MonidRunOutcome {
     pub upstream_code: Option<i64>,
     pub outer_message: Option<String>,
     pub inner_message: Option<String>,
+    /// 上游错误体里的 `request_id`，客服排查用。
+    pub request_id: Option<String>,
     pub payload: Value,
 }
 
@@ -956,6 +958,7 @@ fn decode_terminal_run(
                     };
                     let (envelope_code, upstream_code, outer_msg, inner_msg, unwrapped) =
                         unwrap_monid_payload(parsed);
+                    let request_id = find_request_id(&unwrapped);
                     let outer_msg = friendly_detail.or(outer_msg);
                     let inner_msg = if outer_msg.is_none() && inner_msg.is_none() {
                         readable_error_detail(&unwrapped).or(inner_msg)
@@ -971,6 +974,7 @@ fn decode_terminal_run(
                         upstream_code,
                         outer_message: outer_msg,
                         inner_message: inner_msg,
+                        request_id,
                         payload: unwrapped,
                     });
                 }
@@ -1022,6 +1026,7 @@ fn decode_terminal_run(
         upstream_code,
         outer_message,
         inner_message,
+        request_id: None,
         payload: unwrapped,
     })
 }
@@ -1193,6 +1198,7 @@ impl EndpointInvoker for MonidGateway {
                 upstream_code: outcome.upstream_code,
                 outer_message: outcome.outer_message,
                 inner_message: outcome.inner_message,
+                request_id: outcome.request_id,
                 payload: Some(outcome.payload),
             })
         })

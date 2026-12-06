@@ -1,19 +1,15 @@
 import { useEffect, useRef } from 'react';
-import {
-  isTauriRuntime,
-  openLocalDirectory,
-  setTrayVisible,
-  subscribeSystemThemeChanged,
-} from '../../api';
+import { isTauriRuntime, openLocalDirectory, setTrayVisible } from '../../api';
+import { formatPrimaryShortcut } from '../../domain/shortcuts';
 import { isMacOverlayRuntime, useDesktopWindowPolish } from '../../hooks/useDesktopWindowPolish';
 import { createPreloadableLazy } from '../../hooks/usePreloadableLazy';
 import { TodayPage } from '../../pages/TodayPage';
 import { useAccountUndo } from '../../state/accountUndo';
 import { useNavigation } from '../../state/navigation';
-import { readUiPreferences, useUiPreferences, type NavTab } from '../../state/preferences';
+import { useUiPreferences, type NavTab } from '../../state/preferences';
 import { useToast } from '../../state/toast';
 import { useWorkspace } from '../../state/workspace';
-import { applyBackendSystemTheme, setThemeOverride } from '../../styles/theme';
+import { startDesktopSystemThemeSync } from '../../styles/desktopSystemTheme';
 import { PageBackdrop, SketchButton } from '../sketchbook';
 import { Sidebar } from './Sidebar';
 import { StartupDiagnosticBanner } from './StartupDiagnosticBanner';
@@ -106,28 +102,7 @@ export function AppShell() {
     }
   }, [preferences.trayIconEnabled]);
 
-  // Sync system theme changes pushed by Windows registry watcher when following system theme
-  useEffect(() => {
-    let cancelled = false;
-    let stopBackendTheme: (() => void) | undefined;
-    void subscribeSystemThemeChanged((payload) => {
-      applyBackendSystemTheme(payload.theme);
-      const latest = readUiPreferences();
-      if (latest.themeOverride === 'system') {
-        setThemeOverride('system');
-      }
-    }).then((unlisten) => {
-      if (cancelled) {
-        unlisten();
-      } else {
-        stopBackendTheme = unlisten;
-      }
-    });
-    return () => {
-      cancelled = true;
-      stopBackendTheme?.();
-    };
-  }, []);
+  useEffect(() => startDesktopSystemThemeSync().stop, []);
 
   // Idle-preheat non-first-paint tab & modal chunks after initial paint completes
   useEffect(() => {
@@ -362,7 +337,7 @@ export function AppShell() {
                   disabled={undoing}
                   data-testid="account-undo-btn"
                 >
-                  {undoing ? '撤销中…' : '撤销 (⌘Z)'}
+                  {undoing ? '撤销中…' : `撤销 (${formatPrimaryShortcut('Z')})`}
                 </SketchButton>
                 <SketchButton
                   variant="quiet"

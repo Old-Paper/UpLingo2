@@ -10,6 +10,7 @@ export interface SidecarBrandInput {
 export interface SidecarCollectInput {
   brand?: string | null;
   targetBrand?: string | null;
+  only?: string[] | null;
 }
 
 export interface SidecarCommentsInput {
@@ -29,6 +30,8 @@ export interface SidecarPlatformHealthDto {
   platform: string;
   slug: string;
   loggedIn: boolean;
+  /** Not checked (no rules, no browser): neither signed in nor signed out. */
+  skipped?: boolean;
   detail: string;
 }
 

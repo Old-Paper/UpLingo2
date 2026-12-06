@@ -7,6 +7,7 @@ pub mod scheduler;
 pub mod sidecar;
 pub mod state;
 pub mod tray;
+mod process_tree;
 
 use serde::Serialize;
 use state::{validate_workspace_root, EnvRoots};
@@ -730,8 +731,11 @@ pub fn run() {
             tray::show_main_window,
             tray::open_account_from_tray,
             tray::open_tab_from_tray,
-            tray::hide_tray_card,
-            tray::set_app_theme
+            tray::set_app_theme,
+            // [FORK-FIX]: Register Windows tray readiness and initial app theme.
+            tray::tray_card_ready,
+            tray::get_windows_system_theme,
+            tray::hide_tray_card
         ])
         .build(tauri::generate_context!())
         .expect("error while building Inchwise desktop application")
@@ -753,6 +757,9 @@ pub fn run() {
                 let sidecar_state = app_handle.state::<sidecar::ManagedSidecarState>();
                 sidecar_state.stop_widget_server_blocking();
                 sidecar::terminate_active_hub_jobs_blocking();
+                // [FORK-FIX]: Cover Windows exits initiated outside the tray menu as well.
+                #[cfg(windows)]
+                process_tree::terminate_all_jobs();
             }
             _ => {}
         });

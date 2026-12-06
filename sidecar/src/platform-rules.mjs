@@ -143,6 +143,31 @@ export function getPlatformRules({
   }
 }
 
+const normalizeDomain = (value) => String(value || '').toLowerCase().replace(/^\./, '');
+
+/// A platform's `loginCheck` block, or null when it has none (the platform is then reported as unsupported).
+export function platformLoginCheck(slug, rules = null) {
+  const platforms = (rules || loadBuiltInPlatformRules()).platforms || {};
+  return platforms?.[slug]?.loginCheck || null;
+}
+
+/// The session cookies proving `slug` is signed in. Empty means "no proof", never "signed out": a platform can rename
+/// its cookie, so callers that need certainty read the page too.
+export function sessionCookieHits(slug, cookies, rules = null) {
+  const check = platformLoginCheck(slug, rules);
+  if (!check || !Array.isArray(cookies)) return [];
+  const names = new Set((check.sessionCookies || []).map((name) => String(name).toLowerCase()));
+  if (!names.size) return [];
+  const domains = (check.domains || []).map(normalizeDomain).filter(Boolean);
+  return cookies.filter((cookie) => {
+    if (!names.has(String(cookie?.name || '').toLowerCase())) return false;
+    if (!String(cookie?.value || '')) return false;
+    if (!domains.length) return true;
+    const domain = normalizeDomain(cookie?.domain);
+    return domains.some((want) => domain === want || domain.endsWith(`.${want}`));
+  });
+}
+
 export function buildLoginPages(rules = loadBuiltInPlatformRules()) {
   const out = {};
   const platforms = rules?.platforms || {};

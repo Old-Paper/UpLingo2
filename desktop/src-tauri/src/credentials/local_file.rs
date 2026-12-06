@@ -1,6 +1,8 @@
 use super::{CredentialError, MAX_LOCAL_PLAIN_BYTES};
 #[cfg(windows)]
 use super::MAX_WINDOWS_ENVELOPE_BYTES;
+#[cfg(windows)]
+use crate::state::persistence::{rename_with_retry, retry_windows_file_op};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -329,9 +331,14 @@ impl Drop for DpapiBlobGuard {
 }
 
 #[cfg(windows)]
-fn is_access_denied_win_err(err: &windows::core::Error) -> bool {
-    let code = err.code().0 as u32;
-    code == 0x8007_0005 || code == 5
+fn is_user_dpapi_unavailable(err: &windows::core::Error) -> bool {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_SUCH_LOGON_SESSION};
+
+    // [FORK-FIX]: a noninteractive session may lack the logon session for CurrentUser DPAPI.
+    let code = err.code();
+    code == ERROR_ACCESS_DENIED.to_hresult()
+        || code.0 as u32 == ERROR_ACCESS_DENIED.0
+        || code == ERROR_NO_SUCH_LOGON_SESSION.to_hresult()
 }
 
 #[cfg(windows)]
@@ -395,7 +402,7 @@ fn dpapi_protect(
 
     match dpapi_protect_with_flags(plain, CRYPTPROTECT_UI_FORBIDDEN) {
         Ok(cipher) => Ok((cipher, DPAPI_SCHEME_USER_V1)),
-        Err(err) if is_isolated_root && is_access_denied_win_err(&err) => {
+        Err(err) if is_isolated_root && is_user_dpapi_unavailable(&err) => {
             let cipher = dpapi_protect_with_flags(
                 plain,
                 CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
@@ -474,59 +481,25 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, CredentialError> {
 }
 
 #[cfg(windows)]
-fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut last_err = None;
-    for attempt in 0..4 {
-        match std::fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
-                last_err = Some(err);
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
-    }))
-}
-
-#[cfg(windows)]
 pub(crate) fn read_local_credentials(
     path: &Path,
     is_isolated_root: bool,
 ) -> Result<Option<BTreeMap<String, String>>, CredentialError> {
     use base64::Engine;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
 
     let _ = validate_parent_dir(path, false)?;
 
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CredentialError::SymlinkRejected(
-                    "credentials.json is a symlink".into(),
-                ));
-            }
-            if !meta.is_file() {
-                return Err(CredentialError::InsecurePermissions(
-                    "credentials.json is not a regular file".into(),
-                ));
-            }
-            if meta.len() > MAX_WINDOWS_ENVELOPE_BYTES as u64 {
-                return Err(CredentialError::Io(
-                    "credentials.json exceeds 128 KiB envelope limit".into(),
-                ));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(CredentialError::Io(format!(
-                "unable to inspect credentials.json: {err}"
-            )));
-        }
-    }
-
-    let mut file = match OpenOptions::new().read(true).open(path) {
+    // [FORK-FIX]: inspect the opened file itself before reading, including its reparse attributes.
+    let file = match retry_windows_file_op(|| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -539,15 +512,24 @@ pub(crate) fn read_local_credentials(
     let meta = file
         .metadata()
         .map_err(|err| CredentialError::Io(format!("unable to stat credentials.json: {err}")))?;
-    if !meta.is_file() || meta.len() > MAX_WINDOWS_ENVELOPE_BYTES as u64 {
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(CredentialError::SymlinkRejected(
+            "credentials.json is a reparse point".into(),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(CredentialError::InsecurePermissions(
+            "credentials.json is not a regular file".into(),
+        ));
+    }
+    if meta.len() > MAX_WINDOWS_ENVELOPE_BYTES as u64 {
         return Err(CredentialError::Io(
-            "credentials.json is not a valid regular file within size limits".into(),
+            "credentials.json exceeds 128 KiB envelope limit".into(),
         ));
     }
 
     let mut raw = Vec::new();
-    (&mut file)
-        .take((MAX_WINDOWS_ENVELOPE_BYTES + 1) as u64)
+    file.take((MAX_WINDOWS_ENVELOPE_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|err| CredentialError::Io(format!("unable to read credentials.json: {err}")))?;
     if raw.is_empty() || raw.len() > MAX_WINDOWS_ENVELOPE_BYTES {
@@ -603,7 +585,7 @@ pub(crate) fn write_local_credentials(
     check_target_not_symlink(path)?;
 
     if map.is_empty() {
-        match std::fs::remove_file(path) {
+        match retry_windows_file_op(|| std::fs::remove_file(path)) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -637,9 +619,15 @@ pub(crate) fn write_local_credentials(
     let mut encoded = serde_json::to_vec_pretty(&envelope)
         .map_err(|_| CredentialError::Io("unable to serialize DPAPI envelope".into()))?;
     encoded.push(b'\n');
+    // [FORK-FIX]: enforce the same envelope limit before replacing the readable copy.
+    if encoded.len() > MAX_WINDOWS_ENVELOPE_BYTES {
+        return Err(CredentialError::Io(
+            "credentials.json exceeds 128 KiB envelope limit".into(),
+        ));
+    }
 
     let tmp_path = make_temp_path(parent);
-    let mut cleanup = TempFileCleanup(Some(tmp_path.clone()));
+    let mut cleanup = TempFileCleanup(None);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -647,10 +635,13 @@ pub(crate) fn write_local_credentials(
         .map_err(|err| {
             CredentialError::Io(format!("unable to create temporary credential file: {err}"))
         })?;
+    cleanup.0 = Some(tmp_path.clone());
 
-    file.write_all(&encoded).and_then(|()| file.sync_all()).map_err(|err| {
-        CredentialError::Io(format!("unable to write temporary credential file: {err}"))
-    })?;
+    file.write_all(&encoded)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| {
+            CredentialError::Io(format!("unable to write temporary credential file: {err}"))
+        })?;
     drop(file);
 
     rename_with_retry(&tmp_path, path)

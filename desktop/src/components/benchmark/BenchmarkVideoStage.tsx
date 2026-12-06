@@ -28,7 +28,10 @@ import {
   formatFileSize,
   type BenchmarkTimestamp,
 } from '../../domain/benchmark';
+import { formatPrimaryShortcut } from '../../domain/shortcuts';
 import { isEditableElement } from '../../state/navigation';
+
+const TIMESTAMP_SHORTCUT = formatPrimaryShortcut('T');
 
 const SPEED_OPTIONS = [0.5, 1, 1.25, 1.5, 2] as const;
 const MAX_CACHED_BLOB_URLS = 8;
@@ -1730,14 +1733,14 @@ export function BenchmarkVideoStage({
                 <SketchButton
                   variant="primaryInk"
                   size="sm"
-                  title="插入当前时间码到拆解笔记 (⌘T / Ctrl+T)"
+                  title={`插入当前时间码到拆解笔记 (${TIMESTAMP_SHORTCUT})`}
                   onClick={() => {
                     const sec = videoRef.current?.currentTime ?? currentTime;
                     onInsertTimestamp(sec);
                   }}
                   data-testid="benchmark-insert-timestamp-btn"
                 >
-                  打点 ⌘T
+                  插时间码
                 </SketchButton>
 
                 {/* Shortcuts Disclosure [?] */}
@@ -1774,7 +1777,7 @@ export function BenchmarkVideoStage({
                         <span>逐帧微调</span>
                       </div>
                       <div className="wb-director-shortcut-row">
-                        <span>⌘T / Ctrl+T</span>
+                        <span>{TIMESTAMP_SHORTCUT}</span>
                         <span>插入当前时间码</span>
                       </div>
                       <div className="wb-director-shortcut-row">

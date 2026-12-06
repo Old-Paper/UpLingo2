@@ -1,4 +1,4 @@
-import { ALL_PLATFORMS } from './config.mjs';
+import { ALL_PLATFORMS, SLUG_TO_CN } from './config.mjs';
 import { sleepJitter } from './driver.mjs';
 import {
   douyinFansPage,
@@ -8,7 +8,7 @@ import {
   youtubeTotals,
 } from './follower-pages.mjs';
 import { parseMetricNumber } from './metrics.mjs';
-import { getPlatformRules } from './platform-rules.mjs';
+import { getPlatformRules, sessionCookieHits } from './platform-rules.mjs';
 
 const dayOf = (d) => {
   const x = new Date(d);
@@ -59,9 +59,21 @@ export const followerCollectors = {
     const apiPath = f.apiPath || '/api/galaxy/creator/data/fans/overall_new';
     const r = await drv.withTab(f.url || 'https://creator.xiaohongshu.com/statistics/fans-data', async (t) => {
       await sleep(3000);
-      return drv.evaluate(t, `${get(apiPath)}.then(x=>{const d=x.data.thirty,m=(a)=>Object.fromEntries((a||[]).map(i=>[i.date,i.count]));const g=m(d.rise_fans_list),l=m(d.leave_fans_list);return {total:d.fans_count,list:(d.fans_list||[]).map(i=>({date:i.date,total:i.count,gain:g[i.date],loss:l[i.date]}))}})`);
+      return drv.evaluate(t, `fetch(${JSON.stringify(apiPath)},{credentials:'include'})
+        .then(r=>r.status === 401 ? {__unauthorized:true} : r.json().catch(()=>({__badJson:true})))
+        .then(x=>{
+          if (x?.__unauthorized) return { error: '接口返回 HTTP 401', unauthorized: true };
+          if (x && (x.__badJson || x.success === false)) return { error: String(x.msg || x.message || '接口返回失败') };
+          const d = x && x.data && x.data.thirty;
+          if (!d) return null;
+          const m = (a) => Object.fromEntries((a || []).map(i => [i.date, i.count]));
+          const g = m(d.rise_fans_list), l = m(d.leave_fans_list);
+          return { total: d.fans_count, list: (d.fans_list || []).map(i => ({ date: i.date, total: i.count, gain: g[i.date], loss: l[i.date] })) };
+        })`);
     });
-    return r && r.total != null ? {
+    if (r?.unauthorized) throw new Error('小红书没有登录，先在「账号」页打开登录页');
+    if (r?.error) throw new Error(`小红书采集失败：${r.error}`);
+    return r?.total != null ? {
       total: r.total,
       history: (r.list || []).map((x) => ({ day: dayOf(x.date), total: x.total })),
     } : null;
@@ -152,11 +164,30 @@ export const followerCollectors = {
   },
 
   async x(drv, profile) {
-    if (!profile?.xHandle) return null;
     const f = ruleFor('x');
     const sleep = pauseFn(drv);
-    const url = (f.urlTemplate || 'https://x.com/{handle}').replace('{handle}', profile.xHandle);
     const sel = f.linkSelector || 'a[href$="/verified_followers"],a[href$="/followers"]';
+    // The handle comes from the config when it's set, else from the signed-in session: the app never asked for it, so
+    // requiring it here made X return nothing on every install.
+    let handle = String(profile?.xHandle || '').replace(/^@/, '').trim();
+    if (!handle) {
+      const fromSession = await drv.withTab(f.homeUrl || 'https://x.com/home', async (t) => {
+        for (let i = 0; i < 5; i++) {
+          await sleep(2000);
+          const found = await drv.evaluate(t, `(() => {
+            const a = document.querySelector(${JSON.stringify(f.profileLinkSelector || 'a[data-testid="AppTabBar_Profile_Link"]')});
+            const href = a ? String(a.getAttribute('href') || '') : '';
+            const m = href.match(/^\\/@?([A-Za-z0-9_]{1,15})(?:$|[\\/?#])/);
+            return m ? m[1] : '';
+          })()`).catch(() => '');
+          if (found) return found;
+        }
+        return '';
+      }, { wait: 6000 });
+      handle = String(fromSession || '');
+    }
+    if (!handle) return null;
+    const url = (f.urlTemplate || 'https://x.com/{handle}').replace('{handle}', handle);
     const s = await drv.withTab(url, async (t) => {
       for (let i = 0; i < 6; i++) {
         await sleep(2000);
@@ -166,7 +197,7 @@ export const followerCollectors = {
       return '';
     }, { wait: 9000 });
     const total = parseMetricNumber(String(s || '').replace(/\n/g, ' '));
-    return total != null ? { total, history: [] } : null;
+    return total != null ? { total, handle, history: [] } : null;
   },
 
   async instagram(drv) {
@@ -300,18 +331,53 @@ export function resolveFollowerSeries(rawResult, todayDay = localTodayDay()) {
 
 export async function scrapeFollowersForProfile(drv, profile, { only = null, skip = [] } = {}) {
   const out = {};
-  for (const slug of ALL_PLATFORMS) {
-    if ((only && !only.includes(slug)) || skip.includes(slug)) continue;
+  const targets = ALL_PLATFORMS.filter((slug) => followerCollectors[slug]
+    && !(only && !only.includes(slug)) && !skip.includes(slug));
+
+  // A signed-out platform is settled by one cheap cookie read; only a platform that is (or may be) signed in pays for
+  // a scrape. Without this, every signed-out platform still loaded its creator console for 10-25s to learn nothing.
+  const loginStates = new Map();
+  if (typeof drv.checkPlatformLogin === 'function' && targets.length > 1) {
+    const cookies = typeof drv.readAllCookies === 'function' ? await drv.readAllCookies().catch(() => null) : undefined;
+    for (const slug of targets) {
+      if (sessionCookieHits(slug, cookies).length) continue;
+      loginStates.set(slug, await drv.checkPlatformLogin(slug, { cookies }).catch(() => null));
+    }
+  }
+
+  for (const slug of targets) {
     const fn = followerCollectors[slug];
-    if (!fn) continue;
+    const state = loginStates.get(slug);
+    if (state?.ok === false && !state.skipped) {
+      out[slug] = await explainEmptyRead(drv, slug, state);
+      continue;
+    }
     try {
       const r = await fn(drv, profile);
       // When the count was read (a reader that reads history after it says so itself), and that moment's local day.
       const observedAt = (r && r.observedAt) || new Date().toISOString();
-      out[slug] = r ? { ...r, series: resolveFollowerSeries(r, dayOf(observedAt)), observedAt } : null;
+      if (r) {
+        out[slug] = { ...r, series: resolveFollowerSeries(r, dayOf(observedAt)), observedAt };
+      } else {
+        out[slug] = await explainEmptyRead(drv, slug, state);
+      }
     } catch (e) {
       out[slug] = { error: e.message };
     }
   }
   return out;
+}
+
+/// Why a collector came back empty, in words the 账号 page can show. A cheap cookie read first (no page load), so the
+/// common case — signed out — costs one round trip rather than another scrape.
+async function explainEmptyRead(drv, slug, state) {
+  const name = SLUG_TO_CN[slug] || slug;
+  if (state === undefined && typeof drv.checkPlatformLogin === 'function') {
+    state = await drv.checkPlatformLogin(slug).catch(() => null);
+  }
+  if (state?.ok === false && !state.skipped) {
+    return { error: `${name} 没有登录，先在「账号」页打开登录页`, notLoggedIn: true };
+  }
+  if (state?.ok) return { error: `${name} 已登录但没读到粉丝数，页面结构可能变了` };
+  return { error: state?.reason ? `${name} 没有读到粉丝数（${state.reason}）` : `${name} 没有读到粉丝数` };
 }

@@ -15,7 +15,8 @@ use inchwise_desktop_lib::sidecar::{
     SidecarPaths,
 };
 use inchwise_desktop_lib::state::{
-    AccountSnapshotStatus, FollowerWork, RecordSnapshotParams, WorksListState, WorkspaceStore,
+    AccountCsvMapping, AccountSnapshotStatus, FollowerWork, RecordSnapshotParams, WorksListState,
+    WorkspaceStore,
 };
 use inchwise_desktop_lib::{AppConfig, AppPaths, ManagedWorkspaceStore};
 use serde_json::{json, Value};
@@ -144,6 +145,7 @@ if (cmd === 'doctor') {
     : 'B站、视频号';
   console.log(`已在品牌「${opt('--brand')}」专用 Chrome（端口 9335）打开 ${names} 的登录页`);
 } else if (cmd === 'collect') {
+  fs.writeFileSync(path.join(root, 'last_collect_args.json'), JSON.stringify({ only: opt('--only') }));
   // Simulate dropping an inbox file for scan_agent_inbox and updating state.json on disk
   const statePath = path.join(root, 'state.json');
   const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -592,10 +594,16 @@ async fn end_to_end_sidecar_commands_collect_reload_comments_and_widget_lifecycl
         SidecarCollectInput {
             brand: Some("测试品牌".into()),
             target_brand: None,
+            only: Some(vec!["bilibili".into()]),
         },
     )
     .await
     .unwrap();
+    let collect_args: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("last_collect_args.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(collect_args["only"], "bilibili");
     assert!(collect.ok);
     assert_eq!(collect.updated_days, 1);
     assert_eq!(collect.inbox_imported, 1);
@@ -792,6 +800,323 @@ fn headless_cli_rejects_unprefixed_and_traversal_sources_without_modifying_state
         .account_snapshots()
         .iter()
         .any(|s| s.source == "agent:maitian-chrome" && s.status == AccountSnapshotStatus::Pending));
+}
+
+// [FORK-FIX]: `account import` used to ignore the documented JSON path, reject a mapping *name*
+// and drop `--source`. Both formats must honour the flags the docs promise.
+#[test]
+fn headless_cli_account_import_honours_json_csv_mapping_name_and_source() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("cli-import-root");
+    let mut store = WorkspaceStore::open(&root, true).unwrap();
+    let acc = store
+        .create_account("导入品牌", "B站", "导入主号", None, None, Some("3001"))
+        .unwrap();
+    let other = store
+        .create_account("另一品牌", "小红书", "另一主号", None, None, None)
+        .unwrap();
+    store
+        .save_csv_mapping(AccountCsvMapping {
+            name: "B站导出默认映射".into(),
+            platform: "B站".into(),
+            date_column: "日期".into(),
+            followers_column: "粉丝数".into(),
+            views_column: "播放量".into(),
+            likes_column: "点赞数".into(),
+            works_column: "作品数".into(),
+        })
+        .unwrap();
+    store.persist("seed_import_test").unwrap();
+
+    let paths = AppPaths {
+        root_dir: root.clone(),
+        state_file: root.join("state.json"),
+        is_isolated_root: true,
+    };
+
+    // --- 1. JSON batch payload, `--source` overrides the per-entry source. ---
+    let json_path = root.join("payload.json");
+    fs::write(
+        &json_path,
+        r#"{
+            "snapshots": [
+                {"accountId": "ACC_ID", "date": "2026-11-25", "followers": "1.2万", "views": "3.4万"},
+                {"accountId": "ACC_ID", "date": "2026-11-26", "followers": 13000}
+            ]
+        }"#
+        .replace("ACC_ID", &acc.id),
+    )
+    .unwrap();
+
+    // Dry run must not touch state.json at all.
+    let before_bytes = fs::read(root.join("state.json")).unwrap();
+    let dry = maybe_run_headless_cli(
+        [
+            "inchwise-desktop",
+            "account",
+            "import",
+            "--file",
+            json_path.to_str().unwrap(),
+            "--source",
+            "agent:batch-sync",
+            "--dry-run",
+        ],
+        &paths,
+    );
+    assert_eq!(dry, Some(0));
+    assert_eq!(
+        fs::read(root.join("state.json")).unwrap(),
+        before_bytes,
+        "--dry-run must not modify state.json"
+    );
+
+    let code = maybe_run_headless_cli(
+        [
+            "inchwise-desktop",
+            "account",
+            "import",
+            "--file",
+            json_path.to_str().unwrap(),
+            "--source",
+            "agent:batch-sync",
+        ],
+        &paths,
+    );
+    assert_eq!(code, Some(0));
+
+    store.reload().unwrap();
+    let snaps = store.state().account_snapshots();
+    assert!(
+        snaps
+            .iter()
+            .any(|s| s.date == "2026-11-25" && s.followers == 12000 && s.source == "agent:batch-sync"),
+        "JSON import must apply the --source override, got {snaps:?}"
+    );
+    assert!(
+        snaps.iter().any(|s| s.date == "2026-11-26" && s.followers == 13000),
+        "second batch entry must be imported"
+    );
+    assert!(
+        snaps
+            .iter()
+            .filter(|s| s.date.starts_with("2026-11-2"))
+            .all(|s| s.status == AccountSnapshotStatus::Pending),
+        "agent: imports must stay pending for review"
+    );
+
+    // --- 2. Single-object JSON with `--account` as the default account. ---
+    let single_path = root.join("single.json");
+    fs::write(
+        &single_path,
+        r#"{"date": "2026-11-27", "followers": 14000, "source": "agent:single-shot"}"#,
+    )
+    .unwrap();
+    let single = maybe_run_headless_cli(
+        [
+            "inchwise-desktop",
+            "account",
+            "import",
+            "--file",
+            single_path.to_str().unwrap(),
+            "--account",
+            &other.id,
+        ],
+        &paths,
+    );
+    assert_eq!(single, Some(0));
+    store.reload().unwrap();
+    assert!(
+        store
+            .state()
+            .account_snapshots()
+            .iter()
+            .any(|s| s.account_id == other.id && s.date == "2026-11-27" && s.followers == 14000),
+        "--account must act as the default account for a single-object payload"
+    );
+
+    // --- 3. CSV import resolving `--mapping` by its saved *name*. ---
+    let csv_path = root.join("bilibili.csv");
+    fs::write(
+        &csv_path,
+        "日期,粉丝数,播放量,点赞数,作品数\n2026-11-28,\"12,345\",40000,900,12\n",
+    )
+    .unwrap();
+    let csv_code = maybe_run_headless_cli(
+        [
+            "inchwise-desktop",
+            "account",
+            "import",
+            "--file",
+            csv_path.to_str().unwrap(),
+            "--account",
+            &acc.id,
+            "--mapping",
+            "B站导出默认映射",
+            "--source",
+            "agent:csv-watcher",
+        ],
+        &paths,
+    );
+    assert_eq!(
+        csv_code,
+        Some(0),
+        "--mapping must resolve a saved mapping by name"
+    );
+    store.reload().unwrap();
+    assert!(
+        store.state().account_snapshots().iter().any(|s| {
+            s.date == "2026-11-28" && s.followers == 12345 && s.source == "agent:csv-watcher"
+        }),
+        "CSV import must use the saved mapping columns and the --source override"
+    );
+
+    // --- 4. Unknown mapping name fails instead of silently guessing columns. ---
+    let unknown = maybe_run_headless_cli(
+        [
+            "inchwise-desktop",
+            "account",
+            "import",
+            "--file",
+            csv_path.to_str().unwrap(),
+            "--account",
+            &acc.id,
+            "--mapping",
+            "并不存在的映射",
+        ],
+        &paths,
+    );
+    assert_eq!(unknown, Some(1));
+
+    // --- 5. An unprefixed `--source` is rejected before any write. ---
+    let before_bad = fs::read(root.join("state.json")).unwrap();
+    let bad_source = maybe_run_headless_cli(
+        [
+            "inchwise-desktop",
+            "account",
+            "import",
+            "--file",
+            json_path.to_str().unwrap(),
+            "--source",
+            "evil-unprefixed",
+        ],
+        &paths,
+    );
+    assert_eq!(bad_source, Some(1));
+    assert_eq!(
+        fs::read(root.join("state.json")).unwrap(),
+        before_bad,
+        "a rejected --source must not modify state.json"
+    );
+}
+
+// [FORK-FIX]: overlapping starts share one process and stop cancels startup before readiness.
+#[cfg(windows)]
+#[tokio::test]
+async fn widget_serializes_start_and_cancels_before_ready() {
+    use std::time::Duration;
+
+    let _env_guard = ENV_LOCK.lock().await;
+    let NodeLocateOutcome::Found { path: node, .. } = locate_node(None) else { return; };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("widget-lifecycle");
+    let dir = tmp.path().join("mock-sidecar");
+    write_mock_sidecar_dir(&dir);
+    let paths = SidecarPaths::resolve(&make_isolated_config(&root).paths, &dir);
+    let cli = tmp.path().join("unused-cli.exe");
+    let cfg = ensure_sidecar_config(&paths, &dir, &cli).unwrap();
+    let script = dir.join("src/widget-server.mjs");
+    let marker = root.join("starts.txt");
+    fs::write(&script, r#"
+import fs from 'node:fs';
+import path from 'node:path';
+const root = process.env.INCHWISE_ROOT;
+fs.appendFileSync(path.join(root, 'starts.txt'), process.pid + '\n');
+if (!fs.existsSync(path.join(root, 'hold-start'))) {
+  setTimeout(() => console.log('小组件网关已启动'), 300);
+}
+setInterval(() => {}, 1000);
+"#).unwrap();
+
+    let state = ManagedSidecarState::new();
+    let start = || state.start_widget_server(&node, &dir, &paths, &cfg, &cli);
+    let (first, second) = tokio::join!(start(), start());
+    assert_eq!(first.unwrap(), second.unwrap());
+    assert_eq!(fs::read_to_string(&marker).unwrap().lines().count(), 1);
+    assert!(state.stop_widget_server().await);
+    fs::remove_file(&marker).unwrap();
+    fs::write(root.join("hold-start"), "").unwrap();
+
+    let (starting, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(start(), async {
+            while !marker.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            state.stop_widget_server().await;
+        })
+    }).await.expect("stop should interrupt readiness wait");
+    assert!(starting.is_err());
+    assert!(state.widget_runtime_info().await.is_none());
+}
+
+// [FORK-FIX]: Login descendants survive a Node failure, while collection descendants are reaped.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_login_child_outlives_hub_failure_but_collection_child_does_not() {
+    use inchwise_desktop_lib::sidecar::run_hub_command;
+    use std::time::Duration;
+
+    let _env_guard = ENV_LOCK.lock().await;
+    let NodeLocateOutcome::Found { path: node, .. } = locate_node(None) else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let paths = SidecarPaths::resolve(&make_isolated_config(tmp.path()).paths, tmp.path());
+    let cli = tmp.path().join("unused-cli.exe");
+    fs::write(
+        src.join("hub.mjs"),
+        r#"
+import { spawn } from 'node:child_process';
+const child = spawn(process.execPath, ['-e', `
+  const fs = require('node:fs');
+  const deadline = Date.now() + 5000;
+  const timer = setInterval(() => {
+    if (fs.existsSync('continue')) {
+      fs.writeFileSync(process.argv[1] + '.alive', '');
+      clearInterval(timer);
+    } else if (Date.now() > deadline) {
+      clearInterval(timer);
+    }
+  }, 20);
+`, process.argv[2]], { detached: true, stdio: 'ignore', windowsHide: true });
+child.unref();
+if (!child.pid) throw new Error('mock browser failed to spawn');
+console.log('spawned child');
+process.exitCode = 1;
+"#,
+    )
+    .unwrap();
+
+    for command in ["login", "collect"] {
+        let result = run_hub_command(
+            &node, tmp.path(), &paths, &cli, &[command.into()], Duration::from_secs(5), "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.stdout, "spawned child");
+    }
+    fs::write(tmp.path().join("continue"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tmp.path().join("login.alive").is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("login child must run after the hub command ends");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!tmp.path().join("collect.alive").exists());
 }
 
 #[test]

@@ -3,7 +3,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { onAbort } from './abort.mjs';
 import { createChromeShim } from './chrome-shim.mjs';
-import { getPlatformRules } from './platform-rules.mjs';
+import { ALL_PLATFORMS, SLUG_TO_CN } from './config.mjs';
+import { getPlatformRules, platformLoginCheck, sessionCookieHits } from './platform-rules.mjs';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -216,49 +217,93 @@ export class ChromeDriver {
     }
   }
 
-  async checkTikTokLogin() {
-    const tkRules = getPlatformRules().platforms?.tiktok || {};
-    const url = tkRules.loginUrl || 'https://www.tiktok.com/tiktokstudio';
-    const check = tkRules.loginCheck || {};
-    const loggedOutUrlRe = new RegExp(check.loggedOutUrlRegex || '\\/(login|passport|signin)', 'i');
-    const loggedOutTextRe = new RegExp(check.loggedOutTextRegex || 'Log in to TikTok|Use QR code|扫码登录|Sign up for TikTok', 'i');
-    const loggedInTextRe = new RegExp(check.loggedInTextRegex || 'TikTok Studio|Upload|Analytics|Followers|上传|数据概览|粉丝', 'i');
-    const loggedInSel = check.loggedInSelector || '[data-e2e="profile-icon"], [data-e2e="upload-icon"], a[href^="/@"]';
-    const sleepFn = this.deps.sleep || ((ms) => sleepJitter(ms, 0.25));
-    const t = await this.shim.chrome.tabs.create({ url, active: false });
-    const forget = onAbort(() => this.shim.chrome.tabs.remove(t.id));
+  /// Every cookie this Chrome holds, in one round trip, whatever tab is open (`Network.getAllCookies` is
+  /// browser-scoped). `null` when the command is unavailable, so a caller can tell "no cookies" from "can't tell".
+  async readAllCookies(tabId) {
+    const dbg = this.shim.chrome?.debugger;
+    if (typeof dbg?.sendCommand !== 'function') return null;
+    const send = (id) => dbg.sendCommand({ tabId: id }, 'Network.getAllCookies', {});
     try {
-      for (let i = 0; i < 8; i++) {
-        await sleepFn(2500);
-        const tabInfo = this.shim.chrome.tabs.get
-          ? await this.shim.chrome.tabs.get(t.id).catch(() => null)
-          : null;
-        const tabUrl = String(tabInfo?.url || '');
-        if (loggedOutUrlRe.test(tabUrl)) {
-          return { ok: false, reason: 'TikTok 没有登录（跳到了登录页）' };
-        }
-        const state = await this.evaluate(t.id, `(() => {
-          const href = String(location.href || '');
-          const text = (document.body && document.body.innerText) || '';
-          const hasStudio = Boolean(document.querySelector(${JSON.stringify(loggedInSel)}));
-          return { href, text, hasStudio };
-        })()`).catch(() => null);
-        if (!state) continue;
-        if (loggedOutUrlRe.test(state.href || '')) {
-          return { ok: false, reason: 'TikTok 没有登录（跳到了登录页）' };
-        }
-        if (loggedOutTextRe.test(state.text || '')) {
-          return { ok: false, reason: 'TikTok 没有登录（页面显示登录框）' };
-        }
-        if (state.hasStudio || loggedInTextRe.test(state.text || '')) {
-          return { ok: true };
-        }
-      }
-      return { ok: false, reason: 'TikTok 登录状态超时未确认' };
-    } finally {
-      forget();
-      await this.shim.chrome.tabs.remove(t.id).catch(() => {});
+      if (tabId != null) return (await send(tabId))?.cookies || [];
+    } catch {
+      // A tab that is gone (or was never attached) still tells us the browser is reachable: retry on a blank one.
     }
+    let probe = null;
+    try {
+      probe = await this.shim.chrome.tabs.create({ url: 'about:blank', active: false });
+      return (await send(probe.id))?.cookies || [];
+    } catch {
+      return null;
+    } finally {
+      if (probe) await this.shim.chrome.tabs.remove(probe.id).catch(() => {});
+    }
+  }
+
+  /// Login state of one platform: use the cookie jar first, then look for evidence on the page.
+  async checkPlatformLogin(slug, { cookies: knownCookies } = {}) {
+    const name = SLUG_TO_CN[slug] || slug;
+    const rules = getPlatformRules();
+    const check = platformLoginCheck(slug, rules);
+    if (!check) return { ok: false, skipped: true, reason: '该平台还没有配置登录检测规则' };
+    const url = rules.platforms?.[slug]?.loginUrl;
+    if (!url) return { ok: false, skipped: true, reason: '该平台还没有配置登录页' };
+
+    const sleepFn = this.deps.sleep || ((ms) => sleepJitter(ms, 0.25));
+    const loggedOutUrlRe = check.loggedOutUrlRegex ? new RegExp(check.loggedOutUrlRegex, 'i') : null;
+    const loggedOutTextRe = check.loggedOutTextRegex ? new RegExp(check.loggedOutTextRegex, 'i') : null;
+    const loggedInTextRe = check.loggedInTextRegex ? new RegExp(check.loggedInTextRegex, 'i') : null;
+
+    const cookies = knownCookies === undefined ? await this.readAllCookies() : knownCookies;
+    const hits = sessionCookieHits(slug, cookies, rules);
+    if (hits.length) return { ok: true, via: 'cookie', cookieNames: hits.map((c) => c.name) };
+
+    // No session cookie: open the page once and decide from where it lands and what it shows.
+    let t = null;
+    try {
+      t = await this.shim.chrome.tabs.create({ url, active: false });
+      const forget = onAbort(() => this.shim.chrome.tabs.remove(t.id));
+      try {
+        let pageRead = false;
+        for (let i = 0; i < 6; i++) {
+          await sleepFn(i === 0 ? 2500 : 1800);
+          const state = await this.evaluate(t.id, `(() => {
+            if (location.origin === 'null') return null;
+            const text = (document.body && document.body.innerText) || '';
+            const sel = ${JSON.stringify(check.loggedInSelector || '')};
+            return {
+              href: String(location.href || ''),
+              text: text.slice(0, 4000),
+              hasLoggedInMark: sel ? Boolean(document.querySelector(sel)) : false,
+            };
+          })()`).catch(() => null);
+          if (!state) continue;
+          pageRead = true;
+          if (loggedOutUrlRe?.test(state.href)) {
+            return { ok: false, reason: `${name} 没有登录（跳到了登录页）` };
+          }
+          if (loggedOutTextRe?.test(state.text)) {
+            return { ok: false, reason: `${name} 没有登录（页面显示登录框）` };
+          }
+          if (state.hasLoggedInMark || loggedInTextRe?.test(state.text)) {
+            return { ok: true, via: 'page' };
+          }
+        }
+        return {
+          ok: false,
+          skipped: true,
+          reason: pageRead ? `${name} 暂时无法确认登录状态` : `${name} 登录状态读不到（网页内容不可用）`,
+        };
+      } finally {
+        forget();
+        await this.shim.chrome.tabs.remove(t.id).catch(() => {});
+      }
+    } catch (e) {
+      return { ok: false, skipped: true, reason: `${name} 登录检查失败：${String(e.message || e).slice(0, 120)}` };
+    }
+  }
+
+  async checkTikTokLogin() {
+    return this.checkPlatformLogin('tiktok');
   }
 
   async checkLogin(ids) {
@@ -271,20 +316,17 @@ export class ChromeDriver {
       ? await libs.pub.preflight(pluginIds, { keepTabs: false })
       : {};
     for (const id of nativeIds) {
-      if (id === 'tiktok') {
-        out[id] = await this.checkTikTokLogin();
-      } else {
-        out[id] = { ok: false, skipped: true, reason: '外部发布插件暂不支持该平台登录体检' };
-      }
+      // Every platform we ship rules for answers for itself now; an unknown id stays skipped rather than alarming.
+      out[id] = ALL_PLATFORMS.includes(id)
+        ? await this.checkPlatformLogin(id)
+        : { ok: false, skipped: true, reason: '外部发布插件暂不支持该平台登录体检' };
     }
     return out;
   }
 
   async openForLogin(urls) {
     await this.ensure({ foreground: true });
-    for (const u of urls) {
-      await this.shim.chrome.tabs.create({ url: u, active: true });
-    }
+    return Promise.allSettled(urls.map((url) => this.shim.chrome.tabs.create({ url, active: true })));
   }
 
   async close() {
@@ -292,8 +334,10 @@ export class ChromeDriver {
   }
 
   /// Quits the Chrome only if this run started it (see chrome-shim `shutdownIfLaunched`).
-  async shutdownIfStarted() {
-    if (this.shim.shutdownIfLaunched) await this.shim.shutdownIfLaunched();
-    else this.shim.closeConnection();
+  /// `force: false` leaves it running while `shouldKeepAlive()` says a sign-in window is live.
+  async shutdownIfStarted({ force = true, shouldKeepAlive = null } = {}) {
+    if (this.shim.shutdownIfLaunched) return this.shim.shutdownIfLaunched({ force, shouldKeepAlive });
+    this.shim.closeConnection();
+    return true;
   }
 }

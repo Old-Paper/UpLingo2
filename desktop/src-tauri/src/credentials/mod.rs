@@ -1584,7 +1584,8 @@ mod tests {
     #[test]
     fn isolated_root_disables_keychain_and_preserves_swift_flat_json_compat() {
         let tmp = make_temp_test_dir("isolation_and_compat");
-        let isolated = tmp.join("isolated_ws");
+        // [FORK-FIX]: exercise native Unicode paths during DPAPI round trips.
+        let isolated = tmp.join("积微 测试隔离区");
         let keychain = MockKeychain::with_items(vec![
             (CredentialProvider::Monid, "monid_live_mock_placeholder_9902"),
             (CredentialProvider::TikHub, "tikhub_should_never_read"),

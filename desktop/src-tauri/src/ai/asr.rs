@@ -2,6 +2,7 @@ use super::client::{validate_wav_container, AsrTranscription};
 use super::{AiError, DeepSeekClient};
 use crate::media::downloader::find_binary;
 use crate::media::DownloadCancelToken;
+use crate::process_tree::{self, Command};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -415,6 +416,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+#[allow(clippy::needless_bool)] // The early `return false` keeps the symlink guard next to the chmod it protects.
 fn ensure_safe_asr_cache_dir(cache_dir: &Path) -> bool {
     if cache_dir.as_os_str().is_empty() {
         return false;
@@ -425,6 +427,8 @@ fn ensure_safe_asr_cache_dir(cache_dir: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(cache_dir) else {
         return false;
     };
+    // Checked before the chmod below: `set_permissions` follows symlinks, so tightening a
+    // linked path would change the target instead of this cache directory.
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return false;
     }
@@ -509,15 +513,15 @@ async fn detect_silence_split_points(
         null_sink.into(),
     ];
 
-    let mut cmd = tokio::process::Command::new(executable);
+    let mut cmd = Command::new(executable);
     cmd.args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    crate::sidecar::configure_subprocess_platform(&mut cmd);
+        .stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().ok()?;
+    // [FORK-FIX]: the silencedetect probe stops as one process tree too.
+    let (mut child, mut tree) = process_tree::spawn(&mut cmd).ok()?;
+
     let stderr = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
@@ -530,17 +534,18 @@ async fn detect_silence_split_points(
 
     let wait_res = tokio::select! {
         _ = cancel.cancelled() => {
-            let _ = child.kill().await;
+            tree.kill(&mut child, false).await;
             let _ = stderr_task.await;
             return None;
         }
         _ = tokio::time::sleep(Duration::from_secs(30)) => {
-            let _ = child.kill().await;
+            tree.kill(&mut child, false).await;
             let _ = stderr_task.await;
             return None;
         }
         st = child.wait() => st.ok()?,
     };
+    tree.finish();
     let stderr_text = stderr_task.await.unwrap_or_default();
     if !wait_res.success() {
         return None;
@@ -746,24 +751,15 @@ async fn run_ffmpeg_segment(
     args: &[String],
     cancel: &DownloadCancelToken,
 ) -> Result<(), AiError> {
-    #[cfg(windows)]
-    use crate::sidecar::{WindowsJobGuard, WindowsJobPolicy};
-
-    let mut cmd = tokio::process::Command::new(executable);
+    let mut cmd = Command::new(executable);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
 
-    crate::sidecar::configure_subprocess_platform(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
+    // [FORK-FIX]: FFmpeg and its helpers share a process tree.
+    let (mut child, mut tree) = process_tree::spawn(&mut cmd)
         .map_err(|err| AiError::ExternalTool(format!("无法启动 FFmpeg：{err}")))?;
-
-    #[cfg(windows)]
-    let job_guard = WindowsJobGuard::create_and_assign(&child, WindowsJobPolicy::KillOnClose);
 
     let stderr = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
@@ -780,18 +776,12 @@ async fn run_ffmpeg_segment(
 
     let status = tokio::select! {
         _ = cancel.cancelled() => {
-            #[cfg(windows)]
-            crate::sidecar::kill_child_tree(&mut child, false, job_guard.as_ref()).await;
-            #[cfg(not(windows))]
-            crate::sidecar::kill_child_tree(&mut child, false).await;
+            tree.kill(&mut child, false).await;
             let _ = stderr_task.await;
             return Err(AiError::Cancelled);
         }
         _ = &mut sleep_timeout => {
-            #[cfg(windows)]
-            crate::sidecar::kill_child_tree(&mut child, false, job_guard.as_ref()).await;
-            #[cfg(not(windows))]
-            crate::sidecar::kill_child_tree(&mut child, false).await;
+            tree.kill(&mut child, false).await;
             let _ = stderr_task.await;
             return Err(AiError::Timeout("FFmpeg 音频切分超时。".into()));
         }
@@ -800,6 +790,7 @@ async fn run_ffmpeg_segment(
         }
     };
 
+    tree.finish();
     let stderr_msg = stderr_task.await.unwrap_or_default();
     if !status.success() {
         let code = status.code().unwrap_or(-1);

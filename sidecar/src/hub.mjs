@@ -1,30 +1,36 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
-import { ALL_PLATFORMS, LOGIN_PAGES, SLUG_TO_CN, ensureBrandProfile, loadConfig, resolveBrandProfile } from './config.mjs';
+import { onAbort } from './abort.mjs';
+import { ALL_PLATFORMS, SLUG_TO_CN, ensureBrandProfile, loadConfig, resolveBrandProfile } from './config.mjs';
 import { openSidecarDB } from './db.mjs';
 import { ChromeDriver, sleep } from './driver.mjs';
 import { createNotifier } from './feishu.mjs';
 import { accountPlatforms, fetchInchwiseAccounts, resolveTargetBrand } from './inchwise-bridge.mjs';
+import { clearLoginWindow, loginWindowActive, loginWindowMs, markLoginWindow } from './login-window.mjs';
+import { buildLoginPages, getPlatformRules } from './platform-rules.mjs';
 
-export function createHub({ config = loadConfig(), db = openSidecarDB(), createDriver, notify, fetchAccounts } = {}) {
+// Give an active read time to release the brand's Chrome before starting navigation.
+const LOGIN_LEASE_WAIT_MS = 30 * 1000;
+
+export function createHub({ config = loadConfig(), db = openSidecarDB(), createDriver, notify, fetchAccounts, loginWindowCheck = loginWindowActive } = {}) {
   const sendNote = notify || createNotifier(config);
   const drvFactory = createDriver || ((profileCfg) => new ChromeDriver(config, profileCfg));
   const loadAccounts = fetchAccounts || (() => fetchInchwiseAccounts(config));
 
-  /// The platforms a brand's browser is for: the ones it has accounts on in 积微 (`only` narrows it further). When
-  /// 积微 can't be read at all, every platform, as before, so logging in never waits on it.
+  // [FORK-FIX]: Failed account reads must not turn a scoped login into every platform.
   function accountScope(profile, { targetBrand = null, only = null } = {}) {
-    let platforms = ALL_PLATFORMS;
+    let platforms = [];
     let accountBrand = targetBrand || profile.brand;
-    let known = false;
+    let error = null;
     try {
       const accounts = loadAccounts();
       accountBrand = targetBrand || resolveTargetBrand(accounts, profile.brand) || profile.brand;
       platforms = accountPlatforms(accounts, accountBrand);
-      known = true;
-    } catch {}
+    } catch (err) {
+      error = err;
+    }
     if (only) platforms = platforms.filter((id) => only.includes(id));
-    return { platforms, accountBrand, known };
+    return { platforms, accountBrand, error };
   }
 
   const noAccountsText = (scope) => `积微里「${scope.accountBrand}」还没有添加浏览器助手能打开的平台账号（${ALL_PLATFORMS.map((id) => SLUG_TO_CN[id]).join('、')}），先在「账号」页添加`;
@@ -32,7 +38,7 @@ export function createHub({ config = loadConfig(), db = openSidecarDB(), createD
   async function doctor({ brand, targetBrand = null, only = null, notify: shouldNotify = false } = {}) {
     const profile = resolveBrandProfile(brand, config);
     const scope = accountScope(profile, { targetBrand, only });
-    if (!scope.known) {
+    if (scope.error) {
       // Without 积微's accounts every platform would be checked, and the ones this brand doesn't use would raise
       // login alerts for nothing.
       const text = '没读到积微的账号列表，这次没有检查登录（打开积微后再试）。';
@@ -43,6 +49,13 @@ export function createHub({ config = loadConfig(), db = openSidecarDB(), createD
       const text = `${noAccountsText(scope)}，没有检查登录。`;
       console.log(`[${profile.brand}:${profile.chromePort}]\n${text}`);
       return { brand: profile.brand, profile, ok: true, bad: [], lines: [text], platforms: [] };
+    }
+    // A sign-in window is live: its Chrome is the user's. 体检 opens its own tabs in that same window (cookies are
+    // read browser-wide), so it waits for the sign-in to be over rather than disturb the page being signed in on.
+    if (await loginWindowCheck(db, profile)) {
+      const text = `「${profile.brand}」正在登录，这次没有检查登录，免得把登录页顶掉。`;
+      console.log(`[${profile.brand}:${profile.chromePort}]\n${text}`);
+      return { brand: profile.brand, profile, ok: true, bad: [], lines: [text], platforms: [], skipped: 'login_window' };
     }
     const drv = drvFactory({ ...profile, chromeBin: config.chromeBin });
     try {
@@ -68,17 +81,54 @@ export function createHub({ config = loadConfig(), db = openSidecarDB(), createD
   async function login({ brand, targetBrand = null, only = null } = {}) {
     const profile = resolveBrandProfile(brand, config);
     const scope = accountScope(profile, { targetBrand, only });
+    if (scope.error) throw new Error(`读取「${scope.accountBrand}」的积微账号列表失败：${scope.error.message}`);
     const result = { brand: profile.brand, chromePort: profile.chromePort, userDataDir: profile.userDataDir, platforms: scope.platforms };
     if (!scope.platforms.length) {
-      console.log(`${noAccountsText(scope)}，没有打开登录页。`);
-      return result;
+      const error = only
+        ? `「${scope.accountBrand}」没有匹配所选平台的可用账号，没有打开登录页。`
+        : `${noAccountsText(scope)}，没有打开登录页。`;
+      return { ...result, error };
     }
     const drv = drvFactory({ ...profile, chromeBin: config.chromeBin });
-    await drv.openForLogin(scope.platforms.map((id) => LOGIN_PAGES[id]));
-    const names = scope.platforms.map((id) => SLUG_TO_CN[id]).join('、');
-    console.log(`已在品牌「${profile.brand}」专用 Chrome（端口 ${profile.chromePort}）打开 ${names} 的登录页，只开积微里录入了账号的平台`);
-    await drv.close();
-    return result;
+    // Take the brand's Chrome in turn: a collect or comments run already driving it would have its tabs in the same
+    // window, and its cleanup would close the window we are about to open. The user just clicked 登录, so wait for
+    // a running job to finish instead of refusing: a collect run takes a few seconds to a minute.
+    const windowMs = loginWindowMs(config);
+    const leaseOwner = `login:${process.pid}:${Date.now()}`;
+    const deadline = Date.now() + LOGIN_LEASE_WAIT_MS;
+    while (db.acquireLease && !db.acquireLease(profile.key, leaseOwner, windowMs)) {
+      if (Date.now() >= deadline) {
+        throw new Error(`品牌「${profile.brand}」的专用 Chrome 正在被采集或拉评论的任务使用，等它跑完再点登录`);
+      }
+      await sleep(500);
+    }
+    const forgetLease = onAbort(() => db.releaseLease?.(profile.key, leaseOwner));
+    const opened = [];
+    const failures = [];
+    const hadLoginWindow = Boolean(db.loginKeepAliveActive?.(profile.key));
+    try {
+      markLoginWindow(db, profile.key, Date.now() + windowMs);
+      const pages = buildLoginPages(getPlatformRules());
+      const results = await drv.openForLogin(scope.platforms.map((id) => pages[id]));
+      for (const [index, navigation] of results.entries()) {
+        const slug = scope.platforms[index];
+        if (navigation.status === 'fulfilled') opened.push(slug);
+        else failures.push(`${SLUG_TO_CN[slug]}：${navigation.reason?.message || navigation.reason}`);
+      }
+      if (!opened.length) throw new Error(failures.join('；'));
+    } catch (err) {
+      if (!hadLoginWindow) clearLoginWindow(db, profile.key);
+      await drv.shutdownIfStarted?.().catch(() => {});
+      throw err;
+    } finally {
+      await drv.close().catch(() => {});
+      db.releaseLease?.(profile.key, leaseOwner);
+      forgetLease();
+    }
+    const names = opened.map((id) => SLUG_TO_CN[id]).join('、');
+    const message = `已在品牌「${profile.brand}」专用浏览器打开 ${names} 的登录页`;
+    console.log(failures.length ? `${message}\n未打开：${failures.join('；')}` : message);
+    return { ...result, platforms: opened, failures };
   }
 
   return { doctor, login, db, config, sleep };
@@ -114,7 +164,9 @@ async function main() {
     if (cmd === 'doctor') {
       await hub.doctor({ brand: opt('--brand'), targetBrand: opt('--target-brand'), only: opt('--only') ? opt('--only').split(',') : null, notify: args.includes('--notify') });
     } else if (cmd === 'login') {
-      await hub.login({ brand: opt('--brand'), targetBrand: opt('--target-brand'), only: opt('--only') ? opt('--only').split(',') : null });
+      const only = opt('--only');
+      const result = await hub.login({ brand: opt('--brand'), targetBrand: opt('--target-brand'), only: only === null ? null : only.split(',').filter(Boolean) });
+      if (result.error) throw new Error(result.error);
     } else if (cmd === 'collect') {
       // The app stops a run that takes too long: quit the Chrome this run started on the way out.
       const { killLaunchedChrome } = await import('./chrome-shim.mjs');
@@ -124,7 +176,11 @@ async function main() {
       }
       const { collectAll } = await import('./collectors.mjs').catch(() => ({ collectAll: null }));
       if (!collectAll) throw new Error('collectors 模块尚未初始化');
-      const res = await collectAll({ config: cfg, db, brand: opt('--brand'), targetBrand: opt('--target-brand') });
+      const only = opt('--only');
+      const res = await collectAll({
+        config: cfg, db, brand: opt('--brand'), targetBrand: opt('--target-brand'),
+        only: only === null ? null : only.split(',').filter(Boolean),
+      });
       console.log(JSON.stringify(res, null, 2));
     } else if (cmd === 'comments') {
       const { killLaunchedChrome } = await import('./chrome-shim.mjs');
