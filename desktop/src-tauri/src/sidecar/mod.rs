@@ -1297,6 +1297,10 @@ pub fn parse_collect_report(output: &str) -> Option<CollectReportSummary> {
             .or_else(|| result.get("brand"))
             .and_then(|v| v.as_str())
             .unwrap_or(key.as_str());
+        if let Some(error) = result.get("error").and_then(|v| v.as_str()) {
+            problems.push(format!("{brand}：{error}"));
+            continue;
+        }
         if result.get("noAccounts").and_then(|v| v.as_bool()) == Some(true) {
             problems.push(format!("{brand}：积微里还没有这个品牌的平台账号，没有打开浏览器"));
             continue;
@@ -1351,10 +1355,9 @@ pub fn parse_collect_report(output: &str) -> Option<CollectReportSummary> {
                 };
                 problems.push(format!("{brand} · {name}：{text}"));
             } else if let Some(error) = item.get("error").and_then(|v| v.as_str()) {
-                let prefix: String = error.chars().take(60).collect();
-                problems.push(format!("{brand} · {name}：没取到（{prefix}）"));
+                problems.push(format!("{brand} · {name}：没取到（{error}）"));
             } else {
-                problems.push(format!("{brand} · {name}：没取到，可能没登录"));
+                problems.push(format!("{brand} · {name}：没有读到粉丝数据"));
             }
         }
     }

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ALL_PLATFORMS, loadConfig } from '../src/config.mjs';
+import { loadConfig } from '../src/config.mjs';
 import { collectBrandTelemetry } from '../src/collectors.mjs';
 import { collectComments } from '../src/comments.mjs';
 import { accountPlatforms, matchAccountId, platformSlug } from '../src/inchwise-bridge.mjs';
@@ -47,7 +47,10 @@ function hubWith(fetchAccounts) {
     loginWindowCheck: markerOnly,
     createDriver: () => ({
       async ensure() {},
-      async openForLogin(urls) { opened.push(...urls); },
+      async openForLogin(urls) {
+        opened.push(...urls);
+        return urls.map(() => ({ status: 'fulfilled' }));
+      },
       async checkLogin(ids) { checked.push(...ids); return Object.fromEntries(ids.map((id) => [id, { ok: true }])); },
       async close() {},
     }),
@@ -156,7 +159,7 @@ test('a live 登录 window does not leak into another brand', async () => {
   } finally { h.done(); }
 });
 
-test('a brand with no accounts opens nothing; an unreadable 积微 still lets you log in everywhere', async () => {
+test('a brand with no accounts or an unreadable account list opens nothing', async () => {
   const none = hubWith(() => []);
   try {
     const res = await none.hub.login({ brand: '墨点实验室' });
@@ -168,8 +171,8 @@ test('a brand with no accounts opens nothing; an unreadable 积微 still lets yo
   } finally { none.done(); }
   const broken = hubWith(() => { throw new Error('找不到积微可执行文件'); });
   try {
-    const res = await broken.hub.login({ brand: '墨点实验室' });
-    assert.equal(res.platforms.length, ALL_PLATFORMS.length);
+    await assert.rejects(broken.hub.login({ brand: '墨点实验室' }), /找不到积微可执行文件/);
+    assert.deepEqual(broken.opened, []);
   } finally { broken.done(); }
 });
 

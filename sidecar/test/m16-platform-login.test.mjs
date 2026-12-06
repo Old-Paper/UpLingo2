@@ -129,7 +129,8 @@ test('checkPlatformLogin never throws: a broken page read becomes a readable fai
   const drv = makeDriver({ cookies: [], evaluateFails: true });
   const res = await drv.checkPlatformLogin('youtube');
   assert.equal(res.ok, false);
-  assert.match(res.reason, /没有登录|读不到/);
+  assert.equal(res.skipped, true);
+  assert.match(res.reason, /读不到/);
 });
 
 test('a platform with no logged-in marker is never called signed in just because the page has a body', async () => {
@@ -142,7 +143,8 @@ test('a platform with no logged-in marker is never called signed in just because
   });
   const res = await drv.checkPlatformLogin('youtube');
   assert.equal(res.ok, false);
-  assert.match(res.reason, /没有登录/);
+  assert.equal(res.skipped, true);
+  assert.match(res.reason, /暂时无法确认登录状态/);
 });
 
 test('checkLogin now runs a native check for every shipped platform instead of skipping them', async () => {
@@ -192,7 +194,7 @@ test('the 小红书 reader reports a signed-out API payload as a login problem, 
         pub: { ADAPTERS: {} },
         cdp: {
           async evaluate() {
-            return { error: '没有读到粉丝数据（多半是没有登录）' };
+            return { error: '接口返回 HTTP 401', unauthorized: true };
           },
         },
       },

@@ -27,6 +27,7 @@ pub struct SidecarBrandInput {
 pub struct SidecarCollectInput {
     pub brand: Option<String>,
     pub target_brand: Option<String>,
+    pub only: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -285,7 +286,8 @@ fn prepare_brand_hub_command(
         args.push("--work".to_string());
         args.push(w.to_string());
     }
-    if let Some(only) = only.filter(|v| !v.is_empty()) {
+    // [FORK-FIX]: An explicitly empty login selection must not expand to all platforms.
+    if let Some(only) = only.filter(|v| subcommand == "login" || !v.is_empty()) {
         args.push("--only".to_string());
         args.push(only.join(","));
     }
@@ -365,7 +367,8 @@ pub async fn run_login_impl(
         &prep.paths,
         &prep.inchwise_bin,
         &args,
-        Duration::from_secs(45),
+        // [FORK-FIX]: Include the brand lease wait, browser startup and navigation deadlines.
+        Duration::from_secs(90),
         &prep.config.widget_token,
     )
     .await?;
@@ -437,6 +440,12 @@ pub async fn run_collect_impl(
         }
     }
 
+    // [FORK-FIX]: An account row refresh must only open that platform's page.
+    if let Some(only) = input.only {
+        args.push("--only".to_string());
+        args.push(only.join(","));
+    }
+
     let brand_count = if clean_brand.is_some() {
         1usize
     } else {
@@ -471,6 +480,10 @@ pub async fn run_collect_impl(
     })?;
 
     let parsed = parse_collect_report(&exec.stdout);
+    // [FORK-FIX]: A hub process can exit cleanly while no account produced usable data.
+    let ok = exec.ok && parsed.as_ref().is_none_or(|report| {
+        report.updated_days + report.pending_days + report.kept_days > 0 || report.problems.is_empty()
+    });
     let summary = if exec.ok {
         parsed
             .as_ref()
@@ -487,7 +500,7 @@ pub async fn run_collect_impl(
 
     sidecar_state.set_last_message(&summary);
     Ok(SidecarCollectResultDto {
-        ok: exec.ok,
+        ok,
         summary,
         updated_days: parsed.as_ref().map_or(0, |r| r.updated_days),
         pending_days: parsed.as_ref().map_or(0, |r| r.pending_days),

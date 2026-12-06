@@ -127,8 +127,9 @@ test('hub CLI auto-provisions unknown --brand into SIDECAR_CONFIG', (t) => {
     },
   }));
 
-  const stdout = execFileSync(process.execPath, [path.join(SIDECAR_ROOT, 'src', 'hub.mjs'), 'login', '--brand', 'CLI新品牌'], {
+  assert.throws(() => execFileSync(process.execPath, [path.join(SIDECAR_ROOT, 'src', 'hub.mjs'), 'login', '--brand', 'CLI新品牌'], {
     encoding: 'utf8',
+    stdio: 'pipe',
     env: {
       ...process.env,
       SIDECAR_CONFIG: configPath,
@@ -136,8 +137,11 @@ test('hub CLI auto-provisions unknown --brand into SIDECAR_CONFIG', (t) => {
       INCHWISE_BIN: stubBin,
       INCHWISE_ROOT: path.join(dir, 'root'),
     },
+  }), (error) => {
+    assert.equal(error.status, 1);
+    assert.match(error.stderr, /没有打开登录页/);
+    return true;
   });
-  assert.match(stdout, /没有打开登录页/);
   const updated = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   assert.ok(updated.profiles['CLI新品牌']);
   assert.match(updated.profiles['CLI新品牌'].key, /^cli-[0-9a-f]{8}$/);

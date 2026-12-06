@@ -145,6 +145,7 @@ if (cmd === 'doctor') {
     : 'B站、视频号';
   console.log(`已在品牌「${opt('--brand')}」专用 Chrome（端口 9335）打开 ${names} 的登录页`);
 } else if (cmd === 'collect') {
+  fs.writeFileSync(path.join(root, 'last_collect_args.json'), JSON.stringify({ only: opt('--only') }));
   // Simulate dropping an inbox file for scan_agent_inbox and updating state.json on disk
   const statePath = path.join(root, 'state.json');
   const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -593,10 +594,16 @@ async fn end_to_end_sidecar_commands_collect_reload_comments_and_widget_lifecycl
         SidecarCollectInput {
             brand: Some("测试品牌".into()),
             target_brand: None,
+            only: Some(vec!["bilibili".into()]),
         },
     )
     .await
     .unwrap();
+    let collect_args: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("last_collect_args.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(collect_args["only"], "bilibili");
     assert!(collect.ok);
     assert_eq!(collect.updated_days, 1);
     assert_eq!(collect.inbox_imported, 1);

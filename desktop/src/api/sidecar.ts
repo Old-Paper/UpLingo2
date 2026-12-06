@@ -10,6 +10,7 @@ export interface SidecarBrandInput {
 export interface SidecarCollectInput {
   brand?: string | null;
   targetBrand?: string | null;
+  only?: string[] | null;
 }
 
 export interface SidecarCommentsInput {

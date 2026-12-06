@@ -317,17 +317,21 @@ export function createChromeShim(profileCfg, deps = {}) {
     }
   }
 
-  function raw(method, params = {}, sessionId) {
+  function raw(method, params = {}, sessionId, timeoutMs = 180000) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
-      waiting.set(id, { resolve, reject });
-      ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-      setTimeout(() => {
-        if (waiting.has(id)) {
-          waiting.delete(id);
-          reject(new Error(`${method} 超时`));
-        }
-      }, 180000).unref();
+      const timer = setTimeout(() => {
+        waiting.delete(id);
+        reject(new Error(`${method} 超时`));
+      }, timeoutMs).unref();
+      waiting.set(id, { resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      } catch (err) {
+        clearTimeout(timer);
+        waiting.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -335,10 +339,17 @@ export function createChromeShim(profileCfg, deps = {}) {
     await launchChrome();
     const v = await version();
     const sock = new WebSocketImpl(v.webSocketDebuggerUrl);
-    await new Promise((res, rej) => {
-      sock.onopen = res;
-      sock.onerror = () => rej(new Error(`连不上「${profileCfg.brand}」Chrome 调试端口 ${port}`));
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        const failed = () => reject(new Error(`连不上「${profileCfg.brand}」Chrome 调试端口 ${port}`));
+        const timer = setTimeout(failed, 5000).unref();
+        sock.onopen = () => { clearTimeout(timer); resolve(); };
+        sock.onerror = sock.onclose = () => { clearTimeout(timer); failed(); };
+      });
+    } catch (err) {
+      try { sock.close(); } catch {}
+      throw err;
+    }
     ws = sock;
     ws.onmessage = (ev) => {
       // A malformed or non-JSON frame must never escape this handler: an exception here
@@ -354,6 +365,7 @@ export function createChromeShim(profileCfg, deps = {}) {
       if (m.id && waiting.has(m.id)) {
         const w = waiting.get(m.id);
         waiting.delete(m.id);
+        clearTimeout(w.timer);
         m.error ? w.reject(new Error(m.error.message || String(m.error))) : w.resolve(m.result);
         return;
       }
@@ -379,22 +391,19 @@ export function createChromeShim(profileCfg, deps = {}) {
         }
       }
     };
-    ws.onclose = () => {
-      ws = null;
-      // A new connection may reach a different Chrome on the same port: check its owner again.
-      verified = false;
-      for (const w of waiting.values()) w.reject(new Error('专用 Chrome 连接已断开'));
-      waiting.clear();
-      tabs.clear();
-      byTarget.clear();
-      sessionToTab.clear();
-    };
-    await raw('Target.setDiscoverTargets', { discover: true });
+    ws.onclose = () => resetConnection(sock);
+    try {
+      await raw('Target.setDiscoverTargets', { discover: true }, undefined, 5000);
+    } catch (err) {
+      closeConnection();
+      throw err;
+    }
   }
 
   function connect() {
+    if (connecting) return connecting;
     if (ws && ws.readyState === 1) return Promise.resolve();
-    return (connecting ||= doConnect().finally(() => { connecting = null; }));
+    return (connecting = doConnect().finally(() => { connecting = null; }));
   }
 
   function tabOf(id) {
@@ -406,9 +415,9 @@ export function createChromeShim(profileCfg, deps = {}) {
   async function session(id) {
     const t = tabOf(id);
     if (!t.sessionId) {
-      t.sessionId = (await raw('Target.attachToTarget', { targetId: t.targetId, flatten: true })).sessionId;
+      t.sessionId = (await raw('Target.attachToTarget', { targetId: t.targetId, flatten: true }, undefined, 5000)).sessionId;
       sessionToTab.set(t.sessionId, id);
-      await raw('Page.enable', {}, t.sessionId).catch(() => {});
+      await raw('Page.enable', {}, t.sessionId, 5000).catch(() => {});
     }
     return t.sessionId;
   }
@@ -423,14 +432,25 @@ export function createChromeShim(profileCfg, deps = {}) {
     tabs: {
       async create({ url, active = false }) {
         await connect();
-        const { targetId } = await raw('Target.createTarget', { url: url || 'about:blank', background: !active });
+        const { targetId } = await raw('Target.createTarget', { url: 'about:blank', background: !active }, undefined, 5000);
         const id = nextTab++;
         tabs.set(id, { targetId });
         byTarget.set(targetId, id);
+        // [FORK-FIX]: Target.createTarget only confirms the tab exists, even if the site lands on a Chrome error page.
+        if (url && url !== 'about:blank') {
+          try {
+            const sid = await session(id);
+            const nav = await raw('Page.navigate', { url }, sid, 15000);
+            if (nav.errorText) throw new Error(nav.errorText);
+            if (nav.isDownload) throw new Error('地址返回了下载，无法打开网页');
+          } catch (err) {
+            await chrome.tabs.remove(id);
+            throw new Error(`网页打开失败（${err.message}）`);
+          }
+        }
         return { id, url, windowId: port };
       },
       async get(id) {
-        await connect();
         const { targetInfo } = await raw('Target.getTargetInfo', { targetId: tabOf(id).targetId });
         return { id, url: targetInfo.url, title: targetInfo.title, windowId: port };
       },
@@ -438,17 +458,16 @@ export function createChromeShim(profileCfg, deps = {}) {
         return [];
       },
       async update(id, { active } = {}) {
-        await connect();
-        if (active) await raw('Target.activateTarget', { targetId: tabOf(id).targetId });
+        const t = tabOf(id);
+        if (active) await raw('Target.activateTarget', { targetId: t.targetId });
         return { id };
       },
       async remove(ids) {
-        await connect();
         for (const id of [].concat(ids)) {
+          if (ws?.readyState !== 1) break;
           const t = tabs.get(id);
           if (!t) continue;
-          await session(id).catch(() => {});
-          await raw('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+          await raw('Target.closeTarget', { targetId: t.targetId }, undefined, 3000).catch(() => {});
         }
       },
     },
@@ -463,7 +482,6 @@ export function createChromeShim(profileCfg, deps = {}) {
         },
       },
       async attach({ tabId }) {
-        await connect();
         await session(tabId);
       },
       async detach({ tabId } = {}) {
@@ -473,7 +491,6 @@ export function createChromeShim(profileCfg, deps = {}) {
         }
       },
       async sendCommand({ tabId }, method, params) {
-        await connect();
         const sid = await session(tabId);
         return raw(method, params, sid);
       },
@@ -509,10 +526,25 @@ export function createChromeShim(profileCfg, deps = {}) {
     return out;
   }
 
+  function resetConnection(sock) {
+    if (ws !== sock) return;
+    ws = null;
+    verified = false;
+    for (const w of waiting.values()) {
+      clearTimeout(w.timer);
+      w.reject(new Error('专用 Chrome 连接已断开'));
+    }
+    waiting.clear();
+    tabs.clear();
+    byTarget.clear();
+    sessionToTab.clear();
+  }
+
   function closeConnection() {
-    if (ws) {
-      try { ws.close(); } catch {}
-      ws = null;
+    const sock = ws;
+    if (sock) {
+      resetConnection(sock);
+      try { sock.close(); } catch {}
     }
   }
 

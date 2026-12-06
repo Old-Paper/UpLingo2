@@ -55,11 +55,11 @@ export function fetchInchwiseAccounts(config, opts = {}) {
 export function platformSlug(name) {
   const key = String(name || '').trim().toLowerCase();
   const aliases = {
-    bilibili: ['bilibili', 'b站'],
+    bilibili: ['bilibili', 'b站', 'b'],
     youtube: ['youtube', 'yt'],
     douyin: ['douyin', '抖音'],
     xhs: ['xiaohongshu', 'xhs', '小红书'],
-    channels: ['shipinhao', 'channels', '视频号'],
+    channels: ['shipinhao', 'channels', '视频号', 'wechatchannels', 'wechat_channels'],
     x: ['x', 'twitter'],
     instagram: ['instagram', 'ig'],
     tiktok: ['tiktok'],

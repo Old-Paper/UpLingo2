@@ -239,9 +239,9 @@ export class ChromeDriver {
     }
   }
 
-  /// Login state of one platform: its session cookies first (one cheap round trip, no page load), then the page
-  /// itself only when the cookies are inconclusive. Never throws: a failure reads as "not signed in, here's why".
-  async checkPlatformLogin(slug) {
+  /// Login state of one platform: use the cookie jar first, then look for evidence on the page.
+  async checkPlatformLogin(slug, { cookies: knownCookies } = {}) {
+    const name = SLUG_TO_CN[slug] || slug;
     const rules = getPlatformRules();
     const check = platformLoginCheck(slug, rules);
     if (!check) return { ok: false, skipped: true, reason: '该平台还没有配置登录检测规则' };
@@ -253,7 +253,7 @@ export class ChromeDriver {
     const loggedOutTextRe = check.loggedOutTextRegex ? new RegExp(check.loggedOutTextRegex, 'i') : null;
     const loggedInTextRe = check.loggedInTextRegex ? new RegExp(check.loggedInTextRegex, 'i') : null;
 
-    const cookies = await this.readAllCookies();
+    const cookies = knownCookies === undefined ? await this.readAllCookies() : knownCookies;
     const hits = sessionCookieHits(slug, cookies, rules);
     if (hits.length) return { ok: true, via: 'cookie', cookieNames: hits.map((c) => c.name) };
 
@@ -263,48 +263,42 @@ export class ChromeDriver {
       t = await this.shim.chrome.tabs.create({ url, active: false });
       const forget = onAbort(() => this.shim.chrome.tabs.remove(t.id));
       try {
-        let last = null;
+        let pageRead = false;
         for (let i = 0; i < 6; i++) {
           await sleepFn(i === 0 ? 2500 : 1800);
-          const tabInfo = this.shim.chrome.tabs.get
-            ? await this.shim.chrome.tabs.get(t.id).catch(() => null)
-            : null;
           const state = await this.evaluate(t.id, `(() => {
+            if (location.origin === 'null') return null;
             const text = (document.body && document.body.innerText) || '';
             const sel = ${JSON.stringify(check.loggedInSelector || '')};
             return {
               href: String(location.href || ''),
               text: text.slice(0, 4000),
-              // No selector means the platform declared no marker: that is "no evidence", not "signed in".
               hasLoggedInMark: sel ? Boolean(document.querySelector(sel)) : false,
             };
           })()`).catch(() => null);
           if (!state) continue;
-          last = { ...state, tabUrl: String(tabInfo?.url || '') };
-          if (loggedOutUrlRe && (loggedOutUrlRe.test(state.href) || loggedOutUrlRe.test(last.tabUrl))) {
-            return { ok: false, reason: `${SLUG_TO_CN[slug] || slug} 没有登录（跳到了登录页）` };
+          pageRead = true;
+          if (loggedOutUrlRe?.test(state.href)) {
+            return { ok: false, reason: `${name} 没有登录（跳到了登录页）` };
           }
-          if (loggedOutTextRe && loggedOutTextRe.test(state.text)) {
-            return { ok: false, reason: `${SLUG_TO_CN[slug] || slug} 没有登录（页面显示登录框）` };
+          if (loggedOutTextRe?.test(state.text)) {
+            return { ok: false, reason: `${name} 没有登录（页面显示登录框）` };
           }
-          // The page settled somewhere real and holds a logged-in marker: signed in, cookie name just changed.
           if (state.hasLoggedInMark || loggedInTextRe?.test(state.text)) {
             return { ok: true, via: 'page' };
           }
         }
-        if (cookies == null) {
-          return { ok: false, reason: `${SLUG_TO_CN[slug] || slug} 登录状态读不到（浏览器调试通道不可用）` };
-        }
         return {
           ok: false,
-          reason: `${SLUG_TO_CN[slug] || slug} 没有登录（没找到会话 Cookie${last?.href ? `，页面停在 ${last.href}` : ''}）`,
+          skipped: true,
+          reason: pageRead ? `${name} 暂时无法确认登录状态` : `${name} 登录状态读不到（网页内容不可用）`,
         };
       } finally {
         forget();
         await this.shim.chrome.tabs.remove(t.id).catch(() => {});
       }
     } catch (e) {
-      return { ok: false, reason: `${SLUG_TO_CN[slug] || slug} 登录检查失败：${String(e.message || e).slice(0, 120)}` };
+      return { ok: false, skipped: true, reason: `${name} 登录检查失败：${String(e.message || e).slice(0, 120)}` };
     }
   }
 
@@ -332,9 +326,7 @@ export class ChromeDriver {
 
   async openForLogin(urls) {
     await this.ensure({ foreground: true });
-    for (const u of urls) {
-      await this.shim.chrome.tabs.create({ url: u, active: true });
-    }
+    return Promise.allSettled(urls.map((url) => this.shim.chrome.tabs.create({ url, active: true })));
   }
 
   async close() {

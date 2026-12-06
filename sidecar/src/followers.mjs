@@ -59,25 +59,21 @@ export const followerCollectors = {
     const apiPath = f.apiPath || '/api/galaxy/creator/data/fans/overall_new';
     const r = await drv.withTab(f.url || 'https://creator.xiaohongshu.com/statistics/fans-data', async (t) => {
       await sleep(3000);
-      // Signed out, the creator console answers 401 and `data` is absent: read the payload defensively so the failure
-      // says "not signed in" instead of a TypeError from inside the page.
       return drv.evaluate(t, `fetch(${JSON.stringify(apiPath)},{credentials:'include'})
-        .then(r=>r.json().catch(()=>({__badJson:true})))
+        .then(r=>r.status === 401 ? {__unauthorized:true} : r.json().catch(()=>({__badJson:true})))
         .then(x=>{
+          if (x?.__unauthorized) return { error: '接口返回 HTTP 401', unauthorized: true };
           if (x && (x.__badJson || x.success === false)) return { error: String(x.msg || x.message || '接口返回失败') };
           const d = x && x.data && x.data.thirty;
-          if (!d) return { error: '没有读到粉丝数据（多半是没有登录）' };
+          if (!d) return null;
           const m = (a) => Object.fromEntries((a || []).map(i => [i.date, i.count]));
           const g = m(d.rise_fans_list), l = m(d.leave_fans_list);
           return { total: d.fans_count, list: (d.fans_list || []).map(i => ({ date: i.date, total: i.count, gain: g[i.date], loss: l[i.date] })) };
         })`);
     });
-    if (!r || r.error) {
-      const reason = r?.error || '没有读到粉丝数据';
-      if (/登录|login|401|未登录/i.test(reason)) throw new Error(`小红书没有登录，先在「账号」页点登录打开小红书登录页`);
-      throw new Error(`小红书采集失败：${reason}`);
-    }
-    return r.total != null ? {
+    if (r?.unauthorized) throw new Error('小红书没有登录，先在「账号」页打开登录页');
+    if (r?.error) throw new Error(`小红书采集失败：${r.error}`);
+    return r?.total != null ? {
       total: r.total,
       history: (r.list || []).map((x) => ({ day: dayOf(x.date), total: x.total })),
     } : null;
@@ -187,7 +183,7 @@ export const followerCollectors = {
           if (found) return found;
         }
         return '';
-      }, { wait: 6000 }).catch(() => '');
+      }, { wait: 6000 });
       handle = String(fromSession || '');
     }
     if (!handle) return null;
@@ -340,26 +336,20 @@ export async function scrapeFollowersForProfile(drv, profile, { only = null, ski
 
   // A signed-out platform is settled by one cheap cookie read; only a platform that is (or may be) signed in pays for
   // a scrape. Without this, every signed-out platform still loaded its creator console for 10-25s to learn nothing.
-  const signedOut = new Map();
+  const loginStates = new Map();
   if (typeof drv.checkPlatformLogin === 'function' && targets.length > 1) {
-    const cookies = typeof drv.readAllCookies === 'function' ? await drv.readAllCookies().catch(() => null) : null;
+    const cookies = typeof drv.readAllCookies === 'function' ? await drv.readAllCookies().catch(() => null) : undefined;
     for (const slug of targets) {
-      if (cookies) {
-        // Proving a login costs nothing from the jar; absence of a cookie proves nothing, so fall through to the page.
-        if (sessionCookieHits(slug, cookies).length) continue;
-      }
-      const state = await drv.checkPlatformLogin(slug).catch(() => null);
-      if (state && state.ok === false && !state.skipped) {
-        signedOut.set(slug, `${SLUG_TO_CN[slug] || slug} 没有登录，先在「账号」页点登录打开${SLUG_TO_CN[slug] || slug}登录页`);
-      }
+      if (sessionCookieHits(slug, cookies).length) continue;
+      loginStates.set(slug, await drv.checkPlatformLogin(slug, { cookies }).catch(() => null));
     }
   }
 
   for (const slug of targets) {
     const fn = followerCollectors[slug];
-    const known = signedOut.get(slug);
-    if (known) {
-      out[slug] = { error: known, notLoggedIn: true };
+    const state = loginStates.get(slug);
+    if (state?.ok === false && !state.skipped) {
+      out[slug] = await explainEmptyRead(drv, slug, state);
       continue;
     }
     try {
@@ -369,8 +359,7 @@ export async function scrapeFollowersForProfile(drv, profile, { only = null, ski
       if (r) {
         out[slug] = { ...r, series: resolveFollowerSeries(r, dayOf(observedAt)), observedAt };
       } else {
-        // Nothing came back: say whether it was the login or the page, instead of a bare null nobody can act on.
-        out[slug] = { error: await explainEmptyRead(drv, slug), notLoggedIn: true };
+        out[slug] = await explainEmptyRead(drv, slug, state);
       }
     } catch (e) {
       out[slug] = { error: e.message };
@@ -381,18 +370,14 @@ export async function scrapeFollowersForProfile(drv, profile, { only = null, ski
 
 /// Why a collector came back empty, in words the 账号 page can show. A cheap cookie read first (no page load), so the
 /// common case — signed out — costs one round trip rather than another scrape.
-async function explainEmptyRead(drv, slug) {
+async function explainEmptyRead(drv, slug, state) {
   const name = SLUG_TO_CN[slug] || slug;
-  if (typeof drv.checkPlatformLogin !== 'function') return `${name} 没有读到粉丝数`;
-  let state = null;
-  try {
-    state = await drv.checkPlatformLogin(slug);
-  } catch {
-    state = null;
+  if (state === undefined && typeof drv.checkPlatformLogin === 'function') {
+    state = await drv.checkPlatformLogin(slug).catch(() => null);
   }
-  if (state && state.ok === false && !state.skipped) {
-    return `${name} 没有登录，先在「账号」页点登录打开${name}登录页`;
+  if (state?.ok === false && !state.skipped) {
+    return { error: `${name} 没有登录，先在「账号」页打开登录页`, notLoggedIn: true };
   }
-  if (state && state.skipped) return `${name} 没有读到粉丝数（${state.reason}）`;
-  return `${name} 已登录但没读到粉丝数，页面结构可能变了`;
+  if (state?.ok) return { error: `${name} 已登录但没读到粉丝数，页面结构可能变了` };
+  return { error: state?.reason ? `${name} 没有读到粉丝数（${state.reason}）` : `${name} 没有读到粉丝数` };
 }

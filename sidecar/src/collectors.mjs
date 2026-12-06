@@ -56,9 +56,9 @@ export async function collectBrandTelemetry({
     throw new Error(`品牌「${profile.brand}」的专用 Chrome 正被另一个任务使用，这次没有采集`);
   }
   const forget = onAbort(() => db.releaseLease?.(profile.key, leaseOwner));
-  const drv = (drvFactory || ((p) => new ChromeDriver(config, p)))({ ...profile, chromeBin: config.chromeBin });
-
+  let drv;
   try {
+    drv = (drvFactory || ((p) => new ChromeDriver(config, p)))({ ...profile, chromeBin: config.chromeBin });
     await drv.ensure();
 
     // 1. Scrape brand followers & queue strictly as pending agent snapshots in Inchwise
@@ -110,9 +110,9 @@ export async function collectBrandTelemetry({
     const keepAlive = () => {
       try { return Boolean(db.loginKeepAliveActive?.(profile.key)); } catch { return false; }
     };
-    await (drv.shutdownIfStarted
+    await (drv?.shutdownIfStarted
       ? drv.shutdownIfStarted({ force: false, shouldKeepAlive: keepAlive })
-      : drv.close()).catch(() => {});
+      : drv?.close())?.catch(() => {});
     db.releaseLease?.(profile.key, leaseOwner);
     forget();
   }
@@ -139,7 +139,12 @@ export async function collectAll({ config = loadConfig(), db = openSidecarDB(), 
       results[b] = { brand: b, skipped: '和另一个浏览器对上了积微里同一个账号分组，这次没有采集，免得写错账号', followers: {} };
       continue;
     }
-    results[b] = await collectBrandTelemetry({ config, db, brand: b, ...rest });
+    try {
+      results[b] = await collectBrandTelemetry({ config, db, brand: b, ...rest });
+    } catch (err) {
+      if (brand) throw err;
+      results[b] = { brand: b, error: err.message || String(err), followers: {} };
+    }
   }
   return results;
 }

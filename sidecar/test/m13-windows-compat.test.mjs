@@ -782,6 +782,7 @@ test('a malformed CDP frame never wedges the connection: later frames still reso
   const okFetch = async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9333/x' }) });
 
   let sock = null;
+  const commands = [];
   class FakeWebSocket {
     constructor() {
       this.readyState = 1;
@@ -791,10 +792,17 @@ test('a malformed CDP frame never wedges the connection: later frames still reso
     }
     send(payload) {
       const msg = JSON.parse(payload);
+      commands.push(msg);
       // Answer every command, but first push a frame that is not JSON at all.
       queueMicrotask(() => {
         this.onmessage({ data: 'not json at all <<<' });
-        this.onmessage({ data: JSON.stringify({ id: msg.id, result: { ok: true, echoed: msg.method } }) });
+        const replies = {
+          'Target.createTarget': { targetId: `target-${msg.id}` },
+          'Target.attachToTarget': { sessionId: `session-${msg.id}` },
+          'Page.navigate': msg.params.url === 'https://unavailable.invalid/' ? { errorText: 'net::ERR_NAME_NOT_RESOLVED' } : {},
+        };
+        const result = replies[msg.method] || { ok: true, echoed: msg.method };
+        this.onmessage({ data: JSON.stringify({ id: msg.id, result }) });
       });
     }
     close() {}
@@ -824,4 +832,12 @@ test('a malformed CDP frame never wedges the connection: later frames still reso
   // A live round trip proves the listener survived the malformed frame above.
   const echoed = await shim.chrome.debugger.sendCommand({ tabId: created.id }, 'Page.enable', {});
   assert.deepEqual(echoed, { ok: true, echoed: 'Page.enable' });
+
+  await assert.rejects(shim.chrome.tabs.create({ url: 'https://unavailable.invalid/' }), /ERR_NAME_NOT_RESOLVED/);
+  assert.equal(commands.at(-3).method, 'Page.enable');
+  assert.equal(commands.at(-2).method, 'Page.navigate');
+  const failedTarget = commands.findLast((msg) => msg.method === 'Target.createTarget');
+  assert.deepEqual(commands.at(-1).params, { targetId: `target-${failedTarget.id}` });
+  assert.equal(commands.at(-1).method, 'Target.closeTarget');
+  shim.closeConnection();
 });
