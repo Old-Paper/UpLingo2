@@ -149,10 +149,17 @@ export function BenchmarkBloggerDetail({
       onOpenVideo(existing.id);
       return;
     }
+    const resolvedUrl = resolveBenchmarkWorkUrl(work, account.platform);
+    if (!resolvedUrl) {
+      // Inventing a placeholder URL here used to create a benchmark video that could never be
+      // downloaded: the backend link parser rejects any host it does not recognise, so the entry
+      // just sat in 拉片库 in a failed state. Tell the user instead of writing garbage.
+      setErrorMsg(
+        '这条作品没有可用的原链接，无法下载拉片。请在原平台复制作品链接后手动添加。',
+      );
+      return;
+    }
     const gen = ++actionGenRef.current;
-    const resolvedUrl =
-      resolveBenchmarkWorkUrl(work, account.platform) ??
-      `https://example.com/${encodeURIComponent(account.platform)}/${encodeURIComponent(work.id)}`;
     setBusyWorkId(work.id);
     setErrorMsg(null);
     try {
@@ -289,7 +296,11 @@ export function BenchmarkBloggerDetail({
           ) : null}
 
           {errorMsg ? (
-            <div className="sketch-feedback sketch-feedback--error" role="alert">
+            <div
+              className="sketch-feedback sketch-feedback--error"
+              role="alert"
+              data-testid="blogger-error"
+            >
               {errorMsg}
             </div>
           ) : null}
