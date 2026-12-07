@@ -7,6 +7,8 @@ pub mod scheduler;
 pub mod sidecar;
 pub mod state;
 pub mod tray;
+// [FORK-FIX]: one running instance per workspace on Windows.
+mod instance;
 mod process_tree;
 
 use serde::Serialize;
@@ -561,6 +563,14 @@ pub fn run() {
         std::process::exit(exit_code);
     }
 
+    // [FORK-FIX]: a second launch only wakes the running one instead of starting a copy that
+    // cannot take the workspace lock. Checked after the headless CLI so those still run.
+    let instance = match instance::claim(&paths.root_dir) {
+        instance::Startup::Secondary => return,
+        instance::Startup::Primary(guard) => Some(guard),
+        instance::Startup::Unmanaged => None,
+    };
+
     let config = AppConfig {
         paths,
         version: env!("CARGO_PKG_VERSION"),
@@ -621,6 +631,25 @@ pub fn run() {
         .manage(tray::ManagedTrayState::new())
         .setup(move |app| {
             tray::setup_tray(app.handle())?;
+            // [FORK-FIX]: a launch that found this instance running asks it to come forward.
+            // The wake is acknowledged only after the window is actually in front, because the
+            // waiting launch is what holds the foreground permission for us.
+            if let Some(guard) = instance {
+                let handle = app.handle().clone();
+                guard.listen(move || {
+                    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+                    let target = handle.clone();
+                    let scheduled = target.clone().run_on_main_thread(move || {
+                        if let Err(err) = tray::wake_and_focus_main_window(&target) {
+                            eprintln!("inchwise-desktop: wake existing window failed: {err}");
+                        }
+                        let _ = done_tx.send(());
+                    });
+                    if scheduled.is_ok() {
+                        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+                    }
+                });
+            }
             let executor = Arc::new(commands::scheduler::DesktopRefreshExecutor::new(
                 app.handle().clone(),
                 Arc::clone(&router_for_setup),

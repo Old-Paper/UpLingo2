@@ -140,6 +140,7 @@ git push origin main
 | 媒体协议 | [协议实现](desktop/src-tauri/src/media/protocol.rs) 用同一文件句柄读取元数据和内容，确保替换期间单个响应的 Range、长度和字节来自同一版本。 |
 | 托盘与主题 | [托盘](desktop/src-tauri/src/tray/mod.rs) 和 [Windows 定位](desktop/src-tauri/src/tray/win_popup.rs) 使用通知区图标的屏幕坐标、所在显示器的 DPI 与工作区，等待 WebView 首帧后显示速览卡。Windows 下左键显示速览卡，右键菜单可打开主窗口或退出积微。托盘启用时，关闭主窗口会隐藏它。托盘和应用通过 [Windows 主题监听](desktop/src-tauri/src/tray/win_theme.rs) 跟随 `AppsUseLightTheme`。 |
 | 快捷键与凭据 | [快捷键](desktop/src/domain/shortcuts.ts) 按平台显示和处理主修饰键。凭据通过 Windows DPAPI 加密，文件与返回状态继续使用已有协议。 |
+| 单实例启动 | Windows 没有 macOS 的 `RunEvent::Reopen`，用 [单实例守卫](desktop/src-tauri/src/instance.rs) 按工作区路径哈希创建命名事件。已有实例时第二次启动不再另建窗口和应用状态（因而不会落到工作区锁失败的前端横幅），而是授权前台权限、唤醒实例并等待其把主窗口提到前面后静默退出。headless CLI 不受影响，不同工作区互不干扰。 |
 
 ## 通用缺陷修复
 
