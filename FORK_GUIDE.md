@@ -167,6 +167,7 @@ git push origin main
 - 独占打开文件的外部程序可阻止原子替换。重试结束仍被占用时，关闭占用者再发起新的写入。继续保持 `%APPDATA%\Inchwise\state.json` v2 兼容，新特性优先用独立存储或带默认值的可选字段。
 - 生产 Windows 凭据使用当前用户 DPAPI。在缺少当前用户 DPAPI 会话的非交互测试中，隔离工作区可以使用应用原有的机器范围封装兼容分支。验证加密时同时检查磁盘、返回值和捕获的应用输出。
 - 托盘混合 DPI 验收需要连接多台显示器。观察各显示器上的通知区图标、弹窗尺寸与工作区边界，并切换焦点和 Windows 应用主题验证收起与图标更新。
+- 发布版必须用 `npx tauri build`（或 `cargo build --release --features custom-protocol`）。直接 `cargo build --release` 不打开 `custom-protocol`，tauri 的 `build.rs` 会认为这是开发构建，二进制只保留 `devUrl`，双击后 WebView2 去连 `http://localhost:1420` 并显示「无法访问此页面 / ERR_CONNECTION_REFUSED」。判断办法：`Select-String` 或字符串搜索二进制里有没有 `/assets/`，有内嵌资源才是可发布的构建。
 
 ### 隔离启动
 
