@@ -6,6 +6,9 @@
 use std::path::Path;
 
 /// What the current process should do after coordinating with other instances.
+// Only the Windows `claim` builds `Primary`/`Secondary`; elsewhere they are matched but never
+// constructed, which `-D warnings` reports as dead code on macOS and Linux CI.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 pub enum Startup {
     /// This process owns the workspace; keep the guard for the rest of its lifetime.
