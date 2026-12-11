@@ -105,7 +105,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # 这组测试是纯 Node，没有架构相关代码，用 Intel 镜像即可，同时把压力挪出
+        # 长期拥堵的 macOS arm64 池；arm64 的原生覆盖由下面的 rust job 负责。
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
     defaults:
       run:
         working-directory: sidecar

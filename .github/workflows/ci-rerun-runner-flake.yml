@@ -17,10 +17,11 @@ permissions:
 
 jobs:
   retry:
-    # 最多重跑两次，避免抢不到机器时空转。
+    # macOS arm64 池的容量抖动可以持续一小时以上；每次 attempt 约 15 分钟，
+    # 5 次才够跨过一个高峰。再多就是拿重跑赌运气了，所以留一个明确的上限。
     if: >-
       github.event.workflow_run.conclusion == 'failure' &&
-      github.event.workflow_run.run_attempt < 3
+      github.event.workflow_run.run_attempt < 5
     runs-on: ubuntu-latest
     steps:
       - name: Rerun only when every failure is runner acquisition
