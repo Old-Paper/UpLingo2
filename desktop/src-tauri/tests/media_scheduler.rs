@@ -818,12 +818,16 @@ async fn benchmark_downloader_engine2_process_tree_cancellation_kills_grandchild
     #[cfg(windows)]
     let script_path = {
         let p = dir.path().join("mock-yt-dlp.cmd");
+        // The mock runs under cmd.exe, where PowerShell's CLI flag parsing is slow to start
+        // and `Start-Process` plus a second `powershell.exe` makes the grandchild appear well
+        // past the 5s budget on a loaded CI runner. `ping` keeps the child alive for ~30s
+        // (Windows' sleep with sub-second granularity), and the PID comes from .NET instead.
         let ps_cmd = format!(
-            "$proc = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 30' -PassThru; Set-Content -Path '{}' -Value $proc.Id; Wait-Process -Id $proc.Id",
+            "$child = Start-Process -FilePath 'ping.exe' -ArgumentList '-n','31','127.0.0.1' -PassThru -WindowStyle Hidden; Set-Content -Path '{}' -Value $child.Id; Wait-Process -Id $child.Id",
             pid_file.display()
         );
         let body = format!(
-            "@echo off\r\necho [download]  25.0%% of 10.00MiB\r\npowershell -NoProfile -Command \"{}\"\r\n",
+            "@echo off\r\necho [download]  25.0%% of 10.00MiB\r\npowershell -NoProfile -NonInteractive -Command \"{}\"\r\n",
             ps_cmd
         );
         std::fs::write(&p, body).unwrap();
