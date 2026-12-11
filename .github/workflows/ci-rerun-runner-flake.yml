@@ -10,6 +10,9 @@ on:
 
 permissions:
   actions: write
+  # The runner-acquisition reason is only visible as a check-run annotation, and every
+  # permission left out of this block is granted as none.
+  checks: read
   contents: read
 
 jobs:
