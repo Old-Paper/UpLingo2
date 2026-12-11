@@ -36,7 +36,11 @@ jobs:
             exit 1
           fi
           MONID_PREFIX="monid""_live_"
-          PATTERN="(${MONID_PREFIX}[A-Za-z0-9_-]{24,}|/Users/[A-Za-z0-9._-]+/|C:\\+Users\\+[A-Za-z0-9._-]+\\+|/\\.config/inchwise-dev/)"
+          # The four backslashes here are load-bearing: this string is double-quoted, so bash
+          # collapses \\\\ to \\ and only then does grep see the ERE "one or more literal
+          # backslashes". Writing \\ here makes grep receive \+ (a literal plus), which matches
+          # nothing at all and silently turns this check into a no-op.
+          PATTERN="(${MONID_PREFIX}[A-Za-z0-9_-]{24,}|/Users/[A-Za-z0-9._-]+/|C:\\\\+Users\\\\+[A-Za-z0-9._-]+\\\\+|/\\.config/inchwise-dev/)"
           MATCHES=$(grep -rnE "$PATTERN" \
             .github \
             desktop/src \
