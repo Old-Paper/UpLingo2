@@ -63,4 +63,5 @@ jobs:
             }
 
             core.info(`Rerunning attempt ${run.run_attempt} -> ${run.run_attempt + 1}.`);
-            await github.rest.actions.rerunFailedJobs({ owner, repo, run_id: run.id });
+            // Octokit spells this reRunWorkflowFailedJobs; rerunFailedJobs does not exist.
+            await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: run.id });
