@@ -21,103 +21,6 @@ permissions:
   contents: read
 
 jobs:
-  build-macos:
-    name: Build (macos-universal)
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
-      - name: Install desktop frontend dependencies
-        working-directory: desktop
-        run: npm ci
-
-      - name: Prepare macOS adaptive Assets.car & Info.icon.plist overlay
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcrun --find actool
-          bash desktop/scripts/prepare-macos-icon.sh
-
-          ICON_OUT_DIR="${GITHUB_WORKSPACE}/desktop/src-tauri/target/macos-icon"
-          test -s "${ICON_OUT_DIR}/Assets.car"
-          grep -q 'CFBundleIconName' "${ICON_OUT_DIR}/Info.icon.plist"
-          test -f "${ICON_OUT_DIR}/tauri.macos-icon.conf.json"
-
-      - name: Build macOS Universal .dmg (conditional signing & notarization)
-        working-directory: desktop
-        shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
-        run: |
-          set -euo pipefail
-          for var in \
-            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
-            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID \
-            APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH; do
-            if [ -z "${!var:-}" ]; then
-              unset "$var"
-            fi
-          done
-
-          if [ -n "${APPLE_CERTIFICATE:-}" ]; then
-            echo "macOS code signing secret detected; Tauri bundler will sign (and notarize if credentials are set)."
-          else
-            echo "APPLE_CERTIFICATE not set; building unsigned macOS Universal .dmg."
-          fi
-
-          npx tauri build \
-            --target universal-apple-darwin \
-            --bundles app,dmg \
-            --ci \
-            --config src-tauri/target/macos-icon/tauri.macos-icon.conf.json
-
-          mkdir -p "${GITHUB_WORKSPACE}/release-assets"
-          shopt -s nullglob
-          dmgs=("${GITHUB_WORKSPACE}"/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
-          if [ "${#dmgs[@]}" -eq 0 ]; then
-            echo "error: missing macOS Universal .dmg output" >&2
-            exit 1
-          fi
-          for dmg in "${dmgs[@]}"; do
-            test -s "$dmg"
-            cp "$dmg" "${GITHUB_WORKSPACE}/release-assets/"
-          done
-          ls -lh "${GITHUB_WORKSPACE}/release-assets/"
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: inchwise-macos-universal
-          path: release-assets/*
-          if-no-files-found: error
-          retention-days: 14
-
   build-windows:
     name: Build (windows-x64)
     runs-on: windows-latest
@@ -231,17 +134,17 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-macos, build-windows]
+    needs: build-windows
     if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.tag_name != '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all release artifacts
+      - name: Download Windows release artifacts
         uses: actions/download-artifact@v4
         with:
+          name: inchwise-windows-x64
           path: dist-artifacts
-          merge-multiple: true
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -251,4 +154,7 @@ jobs:
           draft: false
           prerelease: ${{ contains(startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name, '-') }}
           generate_release_notes: true
-          files: dist-artifacts/*
+          files: |
+            dist-artifacts/*.exe
+            dist-artifacts/*.msi
+          fail_on_unmatched_files: true
