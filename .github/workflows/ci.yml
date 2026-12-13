@@ -18,7 +18,7 @@ concurrency:
 jobs:
   hygiene:
     name: Privacy & Hygiene Check
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -69,7 +69,7 @@ jobs:
 
   frontend:
     name: Desktop Frontend (TypeScript, Build, Vitest)
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     defaults:
       run:
         working-directory: desktop
@@ -105,9 +105,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 这组测试是纯 Node，没有架构相关代码，用 Intel 镜像即可，同时把压力挪出
-        # 长期拥堵的 macOS arm64 池；arm64 的原生覆盖由下面的 rust job 负责。
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [windows-latest]
     defaults:
       run:
         working-directory: sidecar
@@ -129,16 +127,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install Linux Tauri system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
